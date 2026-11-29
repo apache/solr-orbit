@@ -199,6 +199,75 @@ class TestConvertOpensearchWorkload(unittest.TestCase):
             self.assertEqual(os.path.abspath(dst), result["output_dir"])
 
 
+class TestOperationNamesUseFacet(unittest.TestCase):
+    """Operations named with the token `agg` are renamed to `facet`, and so is every reference to them."""
+
+    def _convert(self, files):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(src, rel)) or src, exist_ok=True)
+            with open(os.path.join(src, rel), "w") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        out = {}
+        for root, _, entries in os.walk(dst):
+            for entry in entries:
+                with open(os.path.join(root, entry)) as f:
+                    out[os.path.relpath(os.path.join(root, entry), dst)] = f.read()
+        return out
+
+    def test_definition_schedule_parameters_and_value_source_are_renamed(self):
+        out = self._convert({
+            "workload.json": json.dumps({
+                "indices": [],
+                "operations": [{"name": "country_agg_cached", "operation-type": "search",
+                                "body": {"query": {"match_all": {}}}}],
+                "test_procedures": [{"name": "default", "schedule": [{
+                    "operation": "country_agg_cached",
+                    "iterations": "{{ country_agg_cached_iterations | default(10) }}"}]}],
+            }),
+            "workload.py": "def register(registry):\n"
+                           "    registry.register_standard_value_source(\"country_agg_cached\", \"f\", None)\n",
+        })
+        self.assertNotIn("country_agg_cached", out["workload.json"] + out["workload.py"])
+        self.assertIn('"name": "country_facet_cached"', out["workload.json"])
+        self.assertIn('"operation": "country_facet_cached"', out["workload.json"])
+        self.assertIn("country_facet_cached_iterations", out["workload.json"])
+        self.assertIn('register_standard_value_source("country_facet_cached"', out["workload.py"])
+
+    def test_hyphenated_names_and_longest_name_first(self):
+        out = self._convert({"workload.json": json.dumps({
+            "indices": [],
+            "operations": [{"name": "x-agg", "operation-type": "search", "body": {"query": {"match_all": {}}}},
+                           {"name": "x-agg-cached", "operation-type": "search", "body": {"query": {"match_all": {}}}}],
+            "test_procedures": [{"name": "default", "schedule": [{"operation": "x-agg"}, {"operation": "x-agg-cached"}]}],
+        })})
+        self.assertIn('"operation": "x-facet"', out["workload.json"])
+        self.assertIn('"operation": "x-facet-cached"', out["workload.json"])
+
+    def test_agg_inside_a_word_and_test_procedure_names_are_left_alone(self):
+        out = self._convert({"workload.json": json.dumps({
+            "indices": [],
+            "operations": [{"name": "aggs-query-large", "operation-type": "search", "body": {"query": {"match_all": {}}}}],
+            "test_procedures": [{"name": "streaming-agg-clickbench", "schedule": [{"operation": "aggs-query-large"}]}],
+        })})
+        self.assertIn('"name": "aggs-query-large"', out["workload.json"])
+        self.assertIn('"name": "streaming-agg-clickbench"', out["workload.json"])
+
+    def test_a_parameter_spells_a_hyphenated_name_with_underscores(self):
+        out = self._convert({"workload.json": json.dumps({
+            "indices": [],
+            "operations": [{"name": "numeric-term-cardinality-agg-high", "operation-type": "search",
+                            "body": {"query": {"match_all": {}}}}],
+            "test_procedures": [{"name": "default", "schedule": [{
+                "operation": "numeric-term-cardinality-agg-high",
+                "iterations": "{{ numeric_term_cardinality_agg_high_iterations | default(10) }}"}]}],
+        })})
+        self.assertIn('"operation": "numeric-term-cardinality-facet-high"', out["workload.json"])
+        self.assertIn("numeric_term_cardinality_facet_high_iterations", out["workload.json"])
+        self.assertNotIn("agg", out["workload.json"])
+
+
 class TestTranslateToSolrJsonDsl(unittest.TestCase):
     """Tests for translate_to_solr_json_dsl() in query.py."""
 

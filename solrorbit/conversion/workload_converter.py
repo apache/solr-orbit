@@ -209,6 +209,10 @@ _UNSUPPORTED_OPS = {
     "delete-pipeline",
 }
 
+# Solr calls an aggregation a facet: an operation named with the separate token `agg` is renamed
+_AGG_TOKEN = re.compile(r"(?<![A-Za-z0-9])agg(?![A-Za-z0-9])")
+_renamed_operations = {}
+
 # An index-stats operation polling this condition path is a wait-for-merges in Solr
 _MERGE_WAIT_CONDITION_PATH = "merges.current"
 _MERGE_WAIT_RETRY_WAIT_PERIOD = 2.0
@@ -287,6 +291,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
           - ``issues``: list of warning strings about approximations or limitations
           - ``skipped``: list of operation names that were removed (unsupported ops)
     """
+    _renamed_operations.clear()
     issues = []
     skipped = []
 
@@ -325,6 +330,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
+    _rename_operation_references(output_dir, _renamed_operations)
 
     # --- Write CONVERTED.md marker ---
     _write_converted_marker(output_dir, source_dir, skipped, issues)
@@ -548,6 +554,31 @@ def _convert_task(task, workload, source_dir, output_dir, issues, skipped):
         return
 
 
+def _rename_operation_references(output_dir: str, renames: dict):
+    """Rewrite references to renamed operations: schedules, `<name>_*` parameters, `workload.py` keys.
+
+    A parameter spells a hyphenated name with underscores, so both spellings are rewritten. Textual,
+    because a test procedure whose Jinja2 cannot be parsed is copied as text; longest name first.
+    """
+    spellings = dict(renames)
+    spellings.update({old.replace("-", "_"): new.replace("-", "_") for old, new in renames.items()})
+    patterns = [(re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(old)}(?![A-Za-z0-9])"), spellings[old])
+                for old in sorted(spellings, key=len, reverse=True)]
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith((".json", ".py")):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = text
+                for pattern, new in patterns:
+                    new_text = pattern.sub(new, new_text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+
+
 def _find_operation(workload, op_name):
     """Find an operation definition by name in workload["operations"]."""
     for op in workload.get("operations", []):
@@ -652,6 +683,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """
     op_type = op.get("operation-type") or op.get("type", "")
     op_name = op.get("name", op_type)
+    if "name" in op and _AGG_TOKEN.search(op["name"]):
+        op["name"] = _renamed_operations.setdefault(op["name"], _AGG_TOKEN.sub("facet", op["name"]))
 
     if op_type == "index-stats" and _is_merge_wait(op):
         _convert_merge_wait(op)
