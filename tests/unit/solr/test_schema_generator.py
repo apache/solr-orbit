@@ -46,6 +46,10 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         # No copy fields for simple fields
         self.assertEqual(0, len(copy_fields))
 
+    def test_geo_point_becomes_location_rpt(self):
+        field_defs, _copy_fields = translate_opensearch_mapping({"location": {"type": "geo_point"}})
+        self.assertEqual("location_rpt", field_defs["location"]["type"])
+
     def test_half_float_becomes_pdouble(self):
         field_defs, _copy_fields = translate_opensearch_mapping({"tip_amount": {"type": "half_float"}})
         self.assertEqual("pdouble", field_defs["tip_amount"]["type"])

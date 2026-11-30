@@ -87,7 +87,7 @@ OPENSEARCH_TO_SOLR_TYPES = {
     "binary": "binary",
 
     # Spatial
-    "geo_point": "string",    # Stored as "lat,lon" string (converted during indexing)
+    "geo_point": "location_rpt",    # LatLonPointSpatialField with docValues filters exactly like OpenSearch's geo_point
 }
 
 
