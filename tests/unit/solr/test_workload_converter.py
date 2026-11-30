@@ -1015,6 +1015,10 @@ class TestSetupStepsForm(unittest.TestCase):
         self.assertIn('"replication-factor": {{ replication_factor | default(1) }}', out["common_operations/create_index.json"])
         self.assertFalse(any("number_of_shards" in i for i in issues), issues)
 
+    def test_every_token_restore_writes_a_raw_expression_unquoted(self):
+        from solrorbit.conversion.workload_converter import _jinja_restore, _raw
+        self.assertEqual('{"n": {{ x | default(1) }}}', _jinja_restore(json.dumps({"n": _raw("{{ x | default(1) }}")}), []))
+
     def test_with_several_collections_the_setup_steps_stay_bare(self):
         out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
         self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])

@@ -107,7 +107,7 @@ def _jinja_restore(json_text: str, tokens: list) -> str:
         else:
             # Was bare {{expr}} or {%…%} — replace the entire quoted placeholder
             json_text = json_text.replace(placeholder_json, original)
-    return json_text
+    return _unquote_raw(json_text)
 
 
 def _parse_jinja_fragment(text: str, wrap_array: bool = False):
@@ -142,7 +142,7 @@ def _serialise_jinja_fragment(data, tokens: list, wrap_array: bool = False) -> s
         text = text.strip()
         if text.startswith("[") and text.endswith("]"):
             text = text[1:-1].strip()
-    return _unquote_raw(_jinja_restore(text, tokens))
+    return _jinja_restore(text, tokens)
 
 
 def _load_workload_json(workload_path: str) -> dict:
