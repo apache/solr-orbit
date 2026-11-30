@@ -87,7 +87,10 @@ OPENSEARCH_TO_SOLR_TYPES = {
     "binary": "binary",
 
     # Spatial
-    "geo_point": "string",    # Stored as "lat,lon" string (converted during indexing)
+    # location_rpt as in solr-orbit-workloads. LatLonPointSpatialField with docValues indexes the same Lucene
+    # LatLonPoint and LatLonDocValuesField as OpenSearch's geo_point and filters exactly; RPT's grid cells add
+    # documents near the edge of a {!geofilt} circle (207 of 19,329 at 500 km on geonames).
+    "geo_point": "location_rpt",
 }
 
 
