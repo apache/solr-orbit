@@ -1793,3 +1793,21 @@ class CreateCollectionParamSourceTests(TestCase):
         wl = workload.Workload(name="unit-test", collections=[col])
         ps = params.param_source_for_operation("create-collection", wl, {}, "create-collection")
         self.assertIsInstance(ps, params.CreateCollectionParamSource)
+
+
+class CommitParamSourceTests(TestCase):
+    def test_bare_refresh_and_commit_target_the_workload_collection(self):
+        wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
+        for op_type in ("refresh", "commit"):
+            p = params.param_source_for_operation(op_type, wl, {}, op_type).params()
+            self.assertEqual("my-col", p["collection"], op_type)
+
+    def test_a_stated_collection_is_kept(self):
+        wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
+        p = params.param_source_for_operation("refresh", wl, {"collection": "other"}, "refresh").params()
+        self.assertEqual("other", p["collection"])
+
+    def test_no_default_with_several_collections(self):
+        wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="a"), workload.Collection(name="b")])
+        p = params.param_source_for_operation("refresh", wl, {}, "refresh").params()
+        self.assertNotIn("collection", p)
