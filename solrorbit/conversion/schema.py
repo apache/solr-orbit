@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 OPENSEARCH_TO_SOLR_TYPES = {
     # Numeric types
     "scaled_float": "pdouble",      # Note: loses scaling_factor precision control
-    "half_float": "pdouble",        # Solr has no half-precision type; solr-orbit-workloads uses pdouble
+    "half_float": "pdouble",        # Solr has no half-precision type
     "float": "pfloat",
     "double": "pdouble",
     "byte": "pint",
