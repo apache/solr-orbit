@@ -199,6 +199,22 @@ class TestConvertOpensearchWorkload(unittest.TestCase):
             self.assertEqual(os.path.abspath(dst), result["output_dir"])
 
 
+class TestTermsFacetLimit(unittest.TestCase):
+    """A terms facet carries a limit only when the aggregation states a size: both engines default to 10."""
+
+    def test_no_size_no_limit(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country"}}}})
+        self.assertEqual({"type": "terms", "field": "country"}, body["facet"]["c"])
+
+    def test_a_stated_size_becomes_the_limit(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country", "size": 50000}}}})
+        self.assertEqual(50000, body["facet"]["c"]["limit"])
+
+    def test_a_stated_size_of_ten_is_kept(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country", "size": 10}}}})
+        self.assertEqual(10, body["facet"]["c"]["limit"])
+
+
 class TestTranslateToSolrJsonDsl(unittest.TestCase):
     """Tests for translate_to_solr_json_dsl() in query.py."""
 
@@ -634,7 +650,7 @@ class TestSearchBodiesWithoutAQuery(unittest.TestCase):
                                                                   "aggs": {"total": {"sum": {"field": "population"}}}}}})
         self.assertEqual("*:*", body["query"])
         self.assertEqual(0, body["limit"])
-        self.assertEqual({"type": "terms", "field": "country_code_raw", "limit": 10, "facet": {"total": "sum(population)"}},
+        self.assertEqual({"type": "terms", "field": "country_code_raw", "facet": {"total": "sum(population)"}},
                          body["facet"]["by_country"])
 
     def test_size_only_body_is_translated(self):
