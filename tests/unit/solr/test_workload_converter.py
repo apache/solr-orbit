@@ -1032,3 +1032,66 @@ class TestOperationsInUnparsedProcedures(unittest.TestCase):
         out = _convert_operations_text(text, [], [])
         self.assertEqual([{"operation": {"operation-type": "bulk-index"}}], json.loads(out)["schedule"])
 
+
+class TestSetupStepsForm(unittest.TestCase):
+    """Setup steps written the way solr-orbit-workloads writes them."""
+
+    def _convert_with_setup_steps(self, indices, index_body):
+        """A workload whose procedure deletes, creates and refreshes through shared fragments, as the OpenSearch Benchmark workloads do."""
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            shared = os.path.join(tmpdir, "common_operations")
+            os.makedirs(shared)
+            with open(os.path.join(shared, "delete_index.json"), "w") as f:
+                f.write('{\n    "operation": "delete-index"\n}')
+            with open(os.path.join(shared, "create_index.json"), "w") as f:
+                f.write('{\n    "operation": {\n        "operation-type": "create-index",\n'
+                        '        "settings": {{index_settings | default(default_index_settings | default({})) | tojson}}\n    }\n}')
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "index.json"), "w") as f:
+                f.write(index_body)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": n, "body": "index.json"} for n in indices], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{\n  "name": "default",\n  "schedule": [\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/delete_index.json") }},\n'
+                        '    {% with default_index_settings={} %}\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/create_index.json") }},\n'
+                        '    {% endwith %}\n'
+                        '    {"name": "refresh-after-index", "operation": "refresh"}\n  ]\n}')
+            result = convert_opensearch_workload(src, dst)
+            out = {}
+            for rel in ("common_operations/delete_index.json", "common_operations/create_index.json", "test_procedures/default.json"):
+                with open(os.path.join(dst, rel)) as f:
+                    out[rel] = f.read()
+            return out, result["issues"]
+
+    def test_setup_steps_name_the_collection_as_solr_orbit_workloads_does(self):
+        out, issues = self._convert_with_setup_steps(
+            ["c"], '{"settings": {"index.number_of_shards": {{number_of_shards | default(5)}}, '
+                   '"index.number_of_replicas": {{number_of_replicas | default(1)}}}}')
+        delete = json.loads(out["common_operations/delete_index.json"])["operation"]
+        self.assertEqual({"operation-type": "delete-collection", "collection": "c", "delete-configset": True, "ignore-missing": True}, delete)
+        create = out["common_operations/create_index.json"]
+        self.assertIn('"collection": "c"', create)
+        self.assertIn('"configset-path": "configsets/c"', create)
+        self.assertIn('"num-shards": {{ num_shards | default(1) }}', create)
+        self.assertIn('"replication-factor": {{ replication_factor | default(2) }}', create)
+        self.assertNotIn("settings", create)
+        self.assertIn('"operation": {"operation-type": "commit", "collection": "c"}', out["test_procedures/default.json"])
+        self.assertTrue(any("defaults number_of_shards to 5" in i for i in issues), issues)
+
+    def test_no_replicas_upstream_is_a_replication_factor_of_one(self):
+        out, issues = self._convert_with_setup_steps(
+            ["c"], '{"settings": {"index.number_of_shards": 1, "index.number_of_replicas": 0}}')
+        self.assertIn('"replication-factor": {{ replication_factor | default(1) }}', out["common_operations/create_index.json"])
+        self.assertFalse(any("number_of_shards" in i for i in issues), issues)
+
+    def test_every_token_restore_writes_a_raw_expression_unquoted(self):
+        from solrorbit.conversion.workload_converter import _jinja_restore, _raw
+        self.assertEqual('{"n": {{ x | default(1) }}}', _jinja_restore(json.dumps({"n": _raw("{{ x | default(1) }}")}), []))
+
+    def test_with_several_collections_the_setup_steps_stay_bare(self):
+        out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
+        self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])
+        self.assertIn('"operation": "refresh"', out["test_procedures/default.json"])
