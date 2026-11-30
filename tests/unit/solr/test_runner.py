@@ -263,6 +263,43 @@ class TestSolrBulkIndex(unittest.TestCase):
         self.assertEqual(3, len(added_docs))
 
 
+class TestSolrBulkIndexUpdateActions(unittest.TestCase):
+    """An `update` action sends its `{"doc": ...}` fields as an atomic update of the existing document."""
+
+    def _sent(self, lines):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        result = _run(SolrBulkIndex()(mock_sc, {"collection": "test", "corpus": lines, "bulk-size": 500}))
+        return result, mock_sc.add.call_args[0][1]
+
+    def test_update_fields_become_atomic_set_operations(self):
+        result, docs = self._sent([
+            '{"update": {"_id": "7"}}',
+            '{"doc": {"passenger_count": 2, "vendor_id": "1"}}',
+        ])
+        self.assertTrue(result["success"])
+        self.assertEqual([{"id": "7", "passenger_count": {"set": 2}, "vendor_id": {"set": "1"}}], docs)
+
+    def test_update_fields_get_the_same_value_conversions_as_indexed_documents(self):
+        _, docs = self._sent([
+            '{"update": {"_id": "7"}}',
+            '{"doc": {"pickup_location": [-73.98, 40.75], "pickup_datetime": "2015-01-04 10:01:12"}}',
+        ])
+        self.assertEqual({"set": "40.75,-73.98"}, docs[0]["pickup_location"])
+        self.assertEqual({"set": "2015-01-04T10:01:12Z"}, docs[0]["pickup_datetime"])
+        self.assertNotIn("doc", docs[0])
+
+    def test_index_actions_in_the_same_batch_are_unchanged(self):
+        _, docs = self._sent([
+            '{"index": {"_id": "1"}}',
+            '{"pickup_location": [-73.98, 40.75]}',
+            '{"update": {"_id": "1"}}',
+            '{"doc": {"pickup_location": [-73.99, 40.76]}}',
+        ])
+        self.assertEqual({"id": "1", "pickup_location": "40.75,-73.98"}, docs[0])
+        self.assertEqual({"id": "1", "pickup_location": {"set": "40.76,-73.99"}}, docs[1])
+
+
 class TestSolrSearch(unittest.TestCase):
     def _base_params(self):
         return {

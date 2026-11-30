@@ -1184,7 +1184,7 @@ class SolrBulkIndexParamSource(BulkIndexParamSource):
 
 class SolrOptimizeParamSource(ParamSource):
     """
-    Param source for Solr optimize operations.
+    Param source for Solr optimize, commit and refresh operations.
 
     Resolves the target collection via get_target() when not explicitly specified,
     mirroring Solr Orbit's default-index mechanism.
@@ -1204,3 +1204,5 @@ class SolrOptimizeParamSource(ParamSource):
 register_param_source_for_name("solr-search", SolrSearchParamSource)
 register_param_source_for_name("bulk-index", SolrBulkIndexParamSource)
 register_param_source_for_name("optimize", SolrOptimizeParamSource)
+register_param_source_for_name("commit", SolrOptimizeParamSource)
+register_param_source_for_name("refresh", SolrOptimizeParamSource)

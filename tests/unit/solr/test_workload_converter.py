@@ -268,6 +268,22 @@ class TestOperationNamesUseFacet(unittest.TestCase):
         self.assertNotIn("agg", out["workload.json"])
 
 
+class TestTermsFacetLimit(unittest.TestCase):
+    """A terms facet carries a limit only when the aggregation states a size: both engines default to 10."""
+
+    def test_no_size_no_limit(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country"}}}})
+        self.assertEqual({"type": "terms", "field": "country"}, body["facet"]["c"])
+
+    def test_a_stated_size_becomes_the_limit(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country", "size": 50000}}}})
+        self.assertEqual(50000, body["facet"]["c"]["limit"])
+
+    def test_a_stated_size_of_ten_is_kept(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country", "size": 10}}}})
+        self.assertEqual(10, body["facet"]["c"]["limit"])
+
+
 class TestTranslateToSolrJsonDsl(unittest.TestCase):
     """Tests for translate_to_solr_json_dsl() in query.py."""
 
@@ -703,7 +719,7 @@ class TestSearchBodiesWithoutAQuery(unittest.TestCase):
                                                                   "aggs": {"total": {"sum": {"field": "population"}}}}}})
         self.assertEqual("*:*", body["query"])
         self.assertEqual(0, body["limit"])
-        self.assertEqual({"type": "terms", "field": "country_code_raw", "limit": 10, "facet": {"total": "sum(population)"}},
+        self.assertEqual({"type": "terms", "field": "country_code_raw", "facet": {"total": "sum(population)"}},
                          body["facet"]["by_country"])
 
     def test_size_only_body_is_translated(self):
@@ -902,6 +918,23 @@ class TestMergeWaitConversion(unittest.TestCase):
             self.assertNotIn("index-stats", out)
             self.assertIn('"operation-type": "wait-for-merges"', out)
             self.assertIn('"max-wait-seconds": 600', out)
+            self.assertNotIn("max-num-segments", out)
+            self.assertIn('"max-segments": {{ max_num_segments | tojson }}', out)
+
+    def test_create_index_settings_are_dropped(self):
+        """create-collection's runner never reads OpenSearch index settings."""
+        issues = []
+        op = {"operation-type": "create-index", "settings": {"index.codec": "best_compression", "index.refresh_interval": "30s"}}
+        _convert_operation(op, issues, [], "", "")
+        self.assertEqual({"operation-type": "create-collection"}, op)
+        self.assertEqual(1, len(issues))
+
+    def test_create_index_without_settings_is_left_alone(self):
+        issues = []
+        op = {"operation-type": "create-index"}
+        _convert_operation(op, issues, [], "", "")
+        self.assertEqual({"operation-type": "create-collection"}, op)
+        self.assertEqual([], issues)
 
     def test_conversion_end_to_end(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:

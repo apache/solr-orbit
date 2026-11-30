@@ -734,6 +734,12 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     if op_type == "force-merge" and "max-num-segments" in op:
         op["max-segments"] = op.pop("max-num-segments")
 
+    # OpenSearch index settings (codec, refresh_interval, translog) have no meaning for
+    # create-collection, whose runner never reads them
+    if op_type == "create-index" and "settings" in op:
+        del op["settings"]
+        issues.append("create-collection: OpenSearch index settings dropped, Solr does not read them")
+
     # Translate search body from OpenSearch DSL to Solr JSON DSL
     if op_type in ("search", "paginated-search", "scroll-search"):
         body = op.get("body")
@@ -883,6 +889,8 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
         except ValueError:
             # Complex Jinja2 — fall back to text substitution for known op-type strings
             result = _convert_merge_wait_text(raw)
+            # the parsed path renames this key in _convert_operation; do the same here
+            result = re.sub(r'"max-num-segments"(\s*:)', r'"max-segments"\1', result)
             for old_op, new_op in _OP_MAP.items():
                 if old_op != new_op:
                     result = re.sub(
