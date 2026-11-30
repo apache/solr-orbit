@@ -750,6 +750,27 @@ def _convert_merge_wait_text(text: str) -> str:
     return _MERGE_WAIT_OBJECT.sub(replace, text)
 
 
+def _convert_scroll(op: dict) -> None:
+    """
+    Rewrite a search with ``pages`` as a ``paginated-search``, which pages with Solr's cursorMark.
+
+    The query becomes ``q`` (and its filters ``fq``); no ``fl`` is set, so every stored field comes back as OpenSearch
+    returns ``_source``. A cursor needs a sort ending with the uniqueKey: upstream's sort gets ``id asc`` appended, and a
+    search without one is sorted by ``id asc``. OpenSearch's scroll orders by score and then index order, which a cursor
+    cannot use (``_docid_`` is refused).
+    """
+    body = op.pop("body")
+    translated = translate_to_solr_json_dsl(body)
+    op["operation-type"] = "paginated-search"
+    op["q"] = translated["query"]
+    if translated.get("filter"):
+        op["fq"] = translated["filter"]
+    sort = translated.get("sort")
+    op["sort"] = "id asc" if not sort else (sort if re.search(r"(^|,)\s*id\s+(asc|desc)\s*$", sort) else sort + ",id asc")
+    if "index" in op:
+        op["collection"] = op.pop("index")
+
+
 def _is_opensearch_body(body):
     """A search body written in OpenSearch DSL: a dict whose `query`, if it has one, is an object.
 
@@ -827,6 +848,11 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         setup = _setup_operation(op_type)
         if setup:
             op.update(setup)
+
+    # A search paged with pages / results-per-page is OpenSearch Benchmark's scroll: Solr pages with a cursor
+    if op_type == "search" and "pages" in op and _is_opensearch_body(op.get("body")):
+        _convert_scroll(op)
+        return True
 
     # Translate search body from OpenSearch DSL to Solr JSON DSL
     if op_type in ("search", "paginated-search", "scroll-search"):
