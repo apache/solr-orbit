@@ -1024,6 +1024,10 @@ def _stream_bulk_pairs(first_action_line, lines_iter):
             action_line = next(lines_iter, "").strip()
             continue
 
+        # An update action carries the fields to change as {"doc": {...}}; Solr would read that object as a
+        # child document, so the fields are sent as an atomic update of the existing document instead.
+        fields = doc.get("doc") if "update" in action and isinstance(doc.get("doc"), dict) else None
+
         id_found = False
         for key in ("index", "create", "update", "delete"):
             if key in action:
@@ -1036,13 +1040,17 @@ def _stream_bulk_pairs(first_action_line, lines_iter):
         if not id_found:
             doc["id"] = str(abs(hash(json.dumps(doc, sort_keys=True))))
 
-        for key, value in list(doc.items()):
+        target = doc if fields is None else fields
+        for key, value in list(target.items()):
             if isinstance(value, list) and len(value) == 2:
                 if all(isinstance(v, (int, float)) for v in value):
-                    doc[key] = f"{value[1]},{value[0]}"
+                    target[key] = f"{value[1]},{value[0]}"
             elif isinstance(value, str) and len(value) == 19 and value[10] == ' ':
                 if value[4] == '-' and value[7] == '-' and value[13] == ':' and value[16] == ':':
-                    doc[key] = value.replace(' ', 'T') + 'Z'
+                    target[key] = value.replace(' ', 'T') + 'Z'
+
+        if fields is not None:
+            doc = {"id": doc["id"], **{key: {"set": value} for key, value in fields.items() if key != "id"}}
 
         yield doc
         action_line = next(lines_iter, "").strip()
