@@ -833,6 +833,23 @@ class TestMergeWaitConversion(unittest.TestCase):
             self.assertNotIn("index-stats", out)
             self.assertIn('"operation-type": "wait-for-merges"', out)
             self.assertIn('"max-wait-seconds": 600', out)
+            self.assertNotIn("max-num-segments", out)
+            self.assertIn('"max-segments": {{ max_num_segments | tojson }}', out)
+
+    def test_create_index_settings_are_dropped(self):
+        """create-collection's runner never reads OpenSearch index settings."""
+        issues = []
+        op = {"operation-type": "create-index", "settings": {"index.codec": "best_compression", "index.refresh_interval": "30s"}}
+        _convert_operation(op, issues, [], "", "")
+        self.assertEqual({"operation-type": "create-collection"}, op)
+        self.assertEqual(1, len(issues))
+
+    def test_create_index_without_settings_is_left_alone(self):
+        issues = []
+        op = {"operation-type": "create-index"}
+        _convert_operation(op, issues, [], "", "")
+        self.assertEqual({"operation-type": "create-collection"}, op)
+        self.assertEqual([], issues)
 
     def test_conversion_end_to_end(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
