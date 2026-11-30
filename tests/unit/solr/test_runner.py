@@ -28,6 +28,7 @@ from solrorbit.worker_coordinator.runner import (
     RawRequest,
     _translate_ndjson_batch,
     SolrBulkIndex,
+    SolrClusterHealth,
     SolrOptimize,
     SolrSearch,
     SolrCreateCollection,
@@ -539,3 +540,43 @@ class TestRawRequest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _cluster(health, *states):
+    """CLUSTERSTATUS of one collection "c" with the given Solr health and one shard of replicas in the given states."""
+    reps = {"r%d" % i: {"state": st} for i, st in enumerate(states or ("active",))}
+    return {"cluster": {"collections": {"c": {"health": health, "shards": {"shard1": {"replicas": reps}}}}}}
+
+
+class TestSolrClusterHealth(unittest.TestCase):
+    def _check(self, cluster, request_params, collection="c"):
+        sc = MagicMock()
+        sc.get_clusterstatus.return_value = cluster
+        return _run(SolrClusterHealth()(sc, {"collection": collection, "request-params": request_params}))
+
+    def test_solr_health_maps_to_the_three_levels(self):
+        for solr, status in (("GREEN", "green"), ("YELLOW", "yellow"), ("ORANGE", "yellow"), ("RED", "red")):
+            self.assertEqual(status, self._check(_cluster(solr), {})["cluster-status"], solr)
+
+    def test_green_is_needed_for_green(self):
+        self.assertTrue(self._check(_cluster("GREEN"), {"wait_for_status": "green"})["success"])
+        self.assertFalse(self._check(_cluster("YELLOW"), {"wait_for_status": "green"})["success"])
+
+    def test_orange_still_has_a_leader_so_it_is_yellow(self):
+        self.assertTrue(self._check(_cluster("ORANGE"), {"wait_for_status": "yellow"})["success"])
+        self.assertFalse(self._check(_cluster("RED"), {"wait_for_status": "yellow"})["success"])
+
+    def test_a_missing_collection_is_red(self):
+        r = self._check(_cluster("GREEN"), {"wait_for_status": "green"}, collection="other")
+        self.assertEqual("red", r["cluster-status"])
+        self.assertFalse(r["success"])
+
+    def test_a_recovering_replica_counts_as_relocating(self):
+        cluster = _cluster("YELLOW", "active", "recovering")
+        self.assertFalse(self._check(cluster, {"wait_for_status": "yellow", "wait_for_no_relocating_shards": "true"})["success"])
+        self.assertTrue(self._check(cluster, {"wait_for_status": "yellow"})["success"])
+
+    def test_no_expectation_succeeds(self):
+        self.assertTrue(self._check(_cluster("RED"), {})["success"])
+
+

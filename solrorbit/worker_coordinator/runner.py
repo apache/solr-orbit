@@ -66,6 +66,7 @@ def register_default_runners():
     register_runner("create-collection", SolrCreateCollection(), async_runner=True)
     register_runner("delete-collection", SolrDeleteCollection(), async_runner=True)
     register_runner("raw-request", RawRequest(), async_runner=True)
+    register_runner("cluster-health", Retry(SolrClusterHealth()), async_runner=True)
     _paginated_runner = SolrPaginatedSearch()
     register_runner("paginated-search", _paginated_runner, async_runner=True)
     register_runner("scroll-search", _paginated_runner, async_runner=True)
@@ -1383,6 +1384,65 @@ class SolrOptimize(SolrRunner):
 
     def __str__(self):
         return "solr-optimize"
+
+
+# ---------------------------------------------------------------------------
+# Runner: cluster-health
+# ---------------------------------------------------------------------------
+
+_HEALTH_ORDER = {"red": 0, "yellow": 1, "green": 2}
+# Solr's own collection health (CLUSTERSTATUS, SOLR-15300); YELLOW and ORANGE both still have a leader
+_SOLR_HEALTH = {"GREEN": "green", "YELLOW": "yellow", "ORANGE": "yellow", "RED": "red"}
+
+
+class SolrClusterHealth(SolrRunner):
+    """
+    Check a collection's health the way OpenSearch Benchmark's ``cluster-health`` checks an index.
+
+    Params:
+      - ``collection`` (default: every collection in the cluster)
+      - ``request-params``: ``wait_for_status`` (``green``, ``yellow`` or ``red``; default: no
+        expectation) and ``wait_for_no_relocating_shards``
+      - ``retry-until-success``: repeat until the expectation holds (handled by ``Retry``)
+
+    The status is the ``health`` CLUSTERSTATUS reports for each collection, which Solr computes after
+    marking the replicas of dead nodes down: GREEN is green, YELLOW and ORANGE are yellow, RED is red.
+    A missing collection is red, and a recovering replica counts as a relocating shard.
+    """
+
+    async def __call__(self, client, params):
+        request_params = params.get("request-params", {})
+        expected = str(request_params.get("wait_for_status", "red")).lower()
+        if expected not in _HEALTH_ORDER:
+            raise exceptions.DataError("Unknown wait_for_status [%s]" % expected)
+        no_relocating = "wait_for_no_relocating_shards" in request_params
+        target = params.get("collection") or params.get("index")
+
+        start = time.perf_counter()
+        collections = (await _run_in_executor(client.get_clusterstatus))["cluster"].get("collections", {})
+        if target:
+            collections = {target: collections[target]} if target in collections else {}
+
+        status = "green" if collections else "red"
+        recovering = 0
+        for coll in collections.values():
+            status = min(status, _SOLR_HEALTH.get(coll.get("health"), "red"), key=_HEALTH_ORDER.get)
+            recovering += sum(1 for shard in coll.get("shards", {}).values()
+                              for replica in shard.get("replicas", {}).values()
+                              if replica.get("state") == "recovering")
+        elapsed = time.perf_counter() - start
+
+        return {
+            "weight": 1,
+            "unit": "ops",
+            "took": elapsed,
+            "success": _HEALTH_ORDER[status] >= _HEALTH_ORDER[expected] and not (no_relocating and recovering),
+            "cluster-status": status,
+            "relocating-shards": recovering,
+        }
+
+    def __str__(self):
+        return "solr-cluster-health"
 
 
 # ---------------------------------------------------------------------------
