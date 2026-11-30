@@ -543,7 +543,7 @@ def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
     Convert OpenSearch aggregations to Solr JSON Facet API format.
 
     Supported aggregation types:
-      - ``terms``          → ``{"type":"terms","field":...,"limit":n}``
+      - ``terms``          → ``{"type":"terms","field":...}``, plus ``"limit"`` when a ``size`` is given
       - ``date_histogram`` → ``{"type":"range","field":...,"gap":"..."}``
       - ``histogram``      → ``{"type":"range","field":...,"gap":n}``
       - ``avg``            → ``"avg(field)"`` function expression
@@ -602,11 +602,10 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
         if not field:
             logger.warning("terms agg '%s' has no field — skipping", agg_name)
             return None
-        facet_def = {
-            "type": "terms",
-            "field": field,
-            "limit": terms_conf.get("size", 10),
-        }
+        facet_def = {"type": "terms", "field": field}
+        # Solr's default limit is OpenSearch's default size (10), so only a stated size is carried over
+        if "size" in terms_conf:
+            facet_def["limit"] = terms_conf["size"]
         nested = agg_def.get("aggs") or agg_def.get("aggregations")
         if nested:
             sub = _convert_aggregations_to_facets(nested, query)
