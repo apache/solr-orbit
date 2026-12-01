@@ -26,6 +26,8 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `stats` aggregations | Converted to four function facets, `<name>_min`, `<name>_max`, `<name>_sum` and `<name>_avg` |
 | Operation names with the token `agg` | Renamed to `facet` (`country_agg_cached` → `country_facet_cached`), along with the test procedures that schedule them, their `<name>_*` parameters and the keys `workload.py` registers value sources under; test procedure names are kept |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
+| `cluster-health` | Kept, with `index` renamed to `collection`; Solr Orbit's runner waits for the collection's health in CLUSTERSTATUS |
+| Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |
 
 ## Requires manual review
 
@@ -45,7 +47,6 @@ These operations are not meaningful in Apache Solr and are replaced with a `// T
 
 | Construct | Action |
 |-----------|--------|
-| `cluster-health` | Not applicable to Solr |
 | OpenSearch ML Commons operations | Not applicable to Solr |
 | `close-index` / `open-index` | Not applicable to Solr |
 | Vector search operations (`knn`, `approximate_knn`) | Solr uses different vector search syntax; manual conversion required |
