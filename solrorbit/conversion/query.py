@@ -59,7 +59,9 @@ def translate_opensearch_query(body: dict) -> dict:
     Returns:
         Dict with keys:
           - ``"q"``: Solr query string for the ``q`` parameter
-          - ``"fq"``: list of Solr filter query strings for the ``fq`` parameter
+          - ``"fq"``: list of Solr filter queries for the ``fq`` parameter: strings, and for a ``must_not``
+            terms clause of the root ``bool`` a ``{"bool": {"must_not": [...]}}`` object, which the JSON
+            Request API accepts in ``filter``
 
     Examples:
         >>> translate_opensearch_query({"query": {"match_all": {}}})
@@ -80,7 +82,7 @@ def translate_opensearch_query(body: dict) -> dict:
             fq_list.append(fq_str)
             return {"q": "*:*", "fq": fq_list}
 
-    q = _translate_query_node(query, fq_list=fq_list)
+    q = _translate_query_node(query, fq_list=fq_list, root=True)
     return {"q": q, "fq": fq_list}
 
 
@@ -131,13 +133,15 @@ def extract_sort_parameter(body: dict) -> str:
 # Internal helper functions
 # ---------------------------------------------------------------------------
 
-def _translate_query_node(node: dict, fq_list: list = None) -> str:
+def _translate_query_node(node: dict, fq_list: list = None, root: bool = False) -> str:
     """Recursively translate a single OpenSearch query node to Solr syntax.
 
     Args:
         node: OpenSearch query node dict
         fq_list: Optional list to collect Solr fq filter strings. When provided,
                  bool.filter clauses are appended here instead of inlined in q.
+        root: True for the request's own ``query``. Only there can a ``must_not`` terms clause become
+              a negated filter, since a filter applies to the whole request.
     """
     if not node or not isinstance(node, dict):
         return "*:*"
@@ -224,8 +228,19 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
                 if fq_str:
                     fq_list.append(fq_str)
 
+        must_not = bool_q.get("must_not")
+        if root and fq_list is not None and must_not:
+            kept = []
+            for clause in ([must_not] if isinstance(must_not, dict) else must_not):
+                negated = _negated_terms_filter(clause)
+                if negated is None:
+                    kept.append(clause)
+                else:
+                    fq_list.append(negated)
+            must_not = kept
+
         _add_to_q(bool_q.get("must"), "+")
-        _add_to_q(bool_q.get("must_not"), "-")
+        _add_to_q(must_not, "-")
 
         # bool.filter → Solr fq when fq_list is available; otherwise inline in q
         if fq_list is not None:
@@ -268,6 +283,37 @@ def _translate_terms_clause(field: str, values: list) -> str:
     return f"{field}:({escaped})"
 
 
+# {!terms} splits its value on the separator, a comma unless told otherwise. A value that holds the separator
+# is cut in two and matches other documents than the value does, so the first separator that occurs in no value
+# is written out.
+_TERMS_SEPARATORS = (",", "|", "\x1f")
+
+
+def _terms_filter(field: str, values: list) -> str:
+    """``{!terms f=field}v1,v2,...``, with a ``separator`` when a value contains the comma."""
+    texts = [str(v) for v in values]
+    for separator in _TERMS_SEPARATORS:
+        if not any(separator in text for text in texts):
+            break
+    else:
+        raise ValueError(f"the terms values of '{field}' contain every separator that {{!terms}} could use")
+    local = "" if separator == "," else f" separator='{separator}'"
+    return f"{{!terms f={field}{local}}}{separator.join(texts)}"
+
+
+def _negated_terms_filter(clause):
+    """A ``must_not`` of one plain terms clause as a filter the JSON Request API accepts, or None."""
+    if not isinstance(clause, dict) or list(clause) != ["terms"] or not isinstance(clause["terms"], dict):
+        return None
+    if len(clause["terms"]) != 1:
+        return None
+    (field, values), = clause["terms"].items()
+    # a metadata field such as _id is not a stored field {!terms} could be pointed at
+    if field.startswith("_") or not isinstance(values, list) or not values:
+        return None
+    return {"bool": {"must_not": [_terms_filter(normalize_field_name(field), values)]}}
+
+
 def _translate_node_for_fq(node: dict) -> str:
     """
     Translate a single query node to a Solr fq string.
@@ -289,9 +335,7 @@ def _translate_node_for_fq(node: dict) -> str:
             field = normalize_field_name(field)
             if not values:
                 return None
-            # Join values as comma-separated (Solr {!terms} syntax)
-            joined = ",".join(str(v) for v in values)
-            return f"{{!terms f={field}}}{joined}"
+            return _terms_filter(field, values)
 
     # range, term, exists, match etc. — translate normally
     return _translate_query_node(node, fq_list=None)

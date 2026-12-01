@@ -445,6 +445,45 @@ class TestTranslateToSolrJsonDsl(unittest.TestCase):
         self.assertEqual("*:*", result["query"])
 
 
+class TestTermsFilters(unittest.TestCase):
+    """A {!terms} filter splits its value on the separator; a value that holds it must not be cut in two."""
+
+    @staticmethod
+    def _filter_of(terms, context="filter"):
+        body = {"query": {"bool": {context: [{"terms": {"name.raw": terms}}]}}}
+        return translate_to_solr_json_dsl(body)
+
+    def test_values_without_a_comma_keep_the_default_separator(self):
+        self.assertEqual(["{!terms f=name_raw}a,b c,d"], self._filter_of(["a", "b c", "d"])["filter"])
+
+    def test_a_value_with_a_comma_gets_a_separator_that_no_value_contains(self):
+        self.assertEqual(["{!terms f=name_raw separator='|'}a|b,c|d"], self._filter_of(["a", "b,c", "d"])["filter"])
+        self.assertEqual(["{!terms f=name_raw separator='\x1f'}a|b\x1fb,c"],
+                         self._filter_of(["a|b", "b,c"])["filter"])
+
+    def test_the_same_holds_for_a_top_level_terms_query(self):
+        body = translate_to_solr_json_dsl({"query": {"terms": {"name.raw": ["x,y", "z"]}}})
+        self.assertEqual(["{!terms f=name_raw separator='|'}x,y|z"], body["filter"])
+
+    def test_values_that_hold_every_separator_are_refused(self):
+        with self.assertRaises(ValueError):
+            self._filter_of(["a,b", "c|d", "e\x1ff"])
+
+    def test_a_must_not_terms_of_the_root_bool_becomes_a_negated_filter(self):
+        body = translate_to_solr_json_dsl({"query": {"bool": {
+            "must": [{"term": {"feature_class.raw": "A"}}],
+            "must_not": [{"terms": {"name.raw": ["a", "b,c"]}}]}}})
+        self.assertEqual("+(feature_class_raw:A)", body["query"])
+        self.assertEqual([{"bool": {"must_not": ["{!terms f=name_raw separator='|'}a|b,c"]}}], body["filter"])
+
+    def test_a_nested_must_not_terms_stays_in_the_query(self):
+        body = translate_to_solr_json_dsl({"query": {"bool": {"should": [
+            {"bool": {"must_not": [{"terms": {"name.raw": ["a", "b"]}}]}},
+            {"term": {"feature_class.raw": "A"}}]}}})
+        self.assertNotIn("filter", body)
+        self.assertIn("-(name_raw:(a b))", body["query"])
+
+
 class TestConvertAggregationsToFacets(unittest.TestCase):
     def test_empty_returns_empty(self):
         self.assertEqual({}, _convert_aggregations_to_facets({}))
