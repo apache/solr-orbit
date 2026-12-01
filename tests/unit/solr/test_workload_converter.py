@@ -26,6 +26,7 @@ from solrorbit.conversion.workload_converter import (
     CONVERTED_MARKER,
     _convert_merge_wait,
     _convert_merge_wait_text,
+    _convert_operations_text,
     _convert_operation,
     convert_opensearch_workload,
     detect_workload_format_from_file,
@@ -959,6 +960,77 @@ class TestMergeWaitConversion(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOperationsInUnparsedProcedures(unittest.TestCase):
+    """Operations written inline in a procedure that Jinja2 keeps from being parsed as JSON."""
+
+    PROCEDURE = """{
+  "name": "p",
+  "schedule": [
+    {% with x=1 %}
+    {
+      "operation": {
+        "operation-type": "put-settings",
+        "body": {"transient": {"t": "{{t | default(-1)}}"}}
+      }
+    },
+    {% endwith %}
+    {
+      "operation": {
+        "operation-type": "create-index",
+        "settings": {{index_settings | default({}) | tojson}}
+      }
+    },
+    {
+      "name": "check-cluster-health",
+      "operation": {"operation-type": "cluster-health", "index": "c", "retry-until-success": true}
+    },
+    {
+      "operation": {
+        "operation-type": "bulk",
+        "bulk-size": {{bulk_size | default(10000)}}
+      },
+      "clients": 8
+    },
+    {
+      "operation": {
+        "operation-type": "force-merge",
+{%- if n is defined %}
+        "max-num-segments": {{ n | tojson }},
+{%- endif %}
+        "request-timeout": 7200
+      }
+    }
+  ]
+}"""
+
+    def test_each_operation_is_converted_and_an_unsupported_task_removed(self):
+        skipped = []
+        out = _convert_operations_text(self.PROCEDURE, [], skipped)
+        self.assertNotIn("put-settings", out)
+        self.assertIn('"operation-type": "create-collection"', out)
+        self.assertNotIn("index_settings", out)
+        self.assertIn('"operation-type": "cluster-health"', out)
+        self.assertIn('"collection": "c"', out)
+        self.assertIn('"operation-type": "bulk-index"', out)
+        self.assertIn('"bulk-size": {{bulk_size | default(10000)}}', out)
+        self.assertIn('"operation-type": "optimize"', out)
+        self.assertIn('"max-segments": {{ n | tojson }}', out)
+        self.assertNotIn('"operation-type": "force-merge"', out)
+        self.assertEqual(["put-settings"], skipped)
+
+    def test_the_result_renders_to_valid_json(self):
+        import jinja2
+        out = _convert_operations_text(self.PROCEDURE, [], [])
+        procedure = json.loads(jinja2.Template(out).render())
+        self.assertEqual(["create-collection", "cluster-health", "bulk-index", "optimize"],
+                         [t["operation"]["operation-type"] for t in procedure["schedule"]])
+
+    def test_removing_the_last_task_takes_the_comma_before_it(self):
+        text = '{"schedule": [\n  {"operation": {"operation-type": "bulk"}},\n  {"operation": {"operation-type": "put-settings"}}\n]}'
+        out = _convert_operations_text(text, [], [])
+        self.assertEqual([{"operation": {"operation-type": "bulk-index"}}], json.loads(out)["schedule"])
 
 
 class TestSetupStepsForm(unittest.TestCase):
