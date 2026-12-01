@@ -189,7 +189,6 @@ _OP_MAP = {
 
 # Operations that have no meaningful Solr equivalent (skipped with a note)
 _UNSUPPORTED_OPS = {
-    "cluster-health",
     "wait-for-recovery",
     "wait-for-snapshot-create",
     "restore-snapshot",
@@ -553,7 +552,8 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                 ops_list, tokens = _parse_jinja_fragment(raw, wrap_array=True)
             except ValueError as exc:
                 issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({exc}); copied verbatim")
-                merges_converted = _setup_text(_convert_merge_wait_text(raw)) if subdir == "test_procedures" else _convert_merge_wait_text(raw)
+                converted_ops = _convert_operations_text(raw, issues, skipped)
+                merges_converted = _setup_text(converted_ops) if subdir == "test_procedures" else converted_ops
                 if merges_converted == raw:
                     shutil.copy2(src_path, dst_path)
                 else:
@@ -748,6 +748,76 @@ def _convert_merge_wait_text(text: str) -> str:
         return rendered.replace("\n", "\n" + indent)
 
     return _MERGE_WAIT_OBJECT.sub(replace, text)
+
+
+def _object_spans(text: str) -> dict:
+    """Start -> end of every JSON object in *text*, skipping strings and Jinja2 tags ({{ }}, {% %}, {# #})."""
+    spans, stack, i, n = {}, [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "{" and i + 1 < n and text[i + 1] in "{%#":
+            close = {"{": "}}", "%": "%}", "#": "#}"}[text[i + 1]]
+            end = text.find(close, i + 2)
+            i = n if end == -1 else end + 1
+        elif c == "{":
+            stack.append(i)
+        elif c == "}" and stack:
+            spans[stack.pop()] = i + 1
+        i += 1
+    return spans
+
+
+def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
+    """
+    Convert every ``"operation": {...}`` object of a fragment Jinja2 keeps from being parsed as JSON.
+
+    Each object is parsed on its own with its Jinja2 expressions held as placeholders and converted
+    like an operation in an operations file; a task whose operation the converter does not support is
+    removed with its comma. An object that still cannot be parsed (a Jinja2 block inside it) gets its
+    operation type and parameter renamed in place.
+    """
+    spans = _object_spans(text)
+    starts = sorted(spans)
+    for m in reversed(list(re.finditer(r'"operation"\s*:\s*(?=\{(?![{%#]))', text))):
+        start = m.end()
+        end = spans.get(start)
+        if end is None:
+            continue
+        obj = text[start:end]
+        try:
+            op, tokens = _parse_jinja_fragment(obj)
+        except ValueError:
+            op = None
+        if isinstance(op, dict) and ("operation-type" in op or "type" in op):
+            if not _convert_operation(op, issues, skipped, "", ""):
+                task = max((s for s in starts if s < m.start() and spans[s] > end), default=None)
+                if task is not None:
+                    tail = re.match(r"\s*,", text[spans[task]:])
+                    if tail:
+                        text = text[:task] + text[spans[task] + tail.end():]
+                    else:
+                        head = re.search(r",\s*$", text[:task])
+                        cut = head.start() if head else task
+                        text = text[:cut] + text[spans[task]:]
+                continue
+            line_start = text.rfind("\n", 0, start) + 1
+            indent = text[line_start:start]
+            indent = indent[:len(indent) - len(indent.lstrip())]
+            first_key = re.match(r"\{\s*\n([ \t]*)", obj)
+            step = len(first_key.group(1)) - len(indent) if first_key else 4
+            rendered = _jinja_restore(json.dumps(op, indent=max(step, 1)), tokens)
+            text = text[:start] + rendered.replace("\n", "\n" + indent) + text[end:]
+        elif op is None:
+            converted = re.sub(r'"max-num-segments"(\s*:)', r'"max-segments"\1', obj)
+            for old_op, new_op in _OP_MAP.items():
+                if old_op != new_op:
+                    converted = re.sub(rf'("operation-type"\s*:\s*"){re.escape(old_op)}(")', rf"\1{new_op}\2", converted)
+            text = text[:start] + converted + text[end:]
+    return text
 
 
 def _is_opensearch_body(body):
@@ -980,7 +1050,7 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
             return _serialise_jinja_fragment(ops_list, tokens, wrap_array=True)
         except ValueError:
             # Complex Jinja2 — fall back to text substitution for known op-type strings
-            result = _convert_merge_wait_text(raw)
+            result = _convert_operations_text(raw, issues, skipped)
             # the parsed path renames this key in _convert_operation; do the same here
             result = re.sub(r'"max-num-segments"(\s*:)', r'"max-segments"\1', result)
             result = _setup_text(result)
