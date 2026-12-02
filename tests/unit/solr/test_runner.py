@@ -28,6 +28,8 @@ from solrorbit.worker_coordinator.runner import (
     RawRequest,
     _translate_ndjson_batch,
     SolrBulkIndex,
+    SolrCollectionMetrics,
+    SolrNodeMetrics,
     SolrOptimize,
     SolrSearch,
     SolrCreateCollection,
@@ -460,6 +462,65 @@ class TestSolrOptimize(unittest.TestCase):
         result = _run(SolrOptimize()(client, {"collection": "c"}))
         assert result["weight"] == 1 and result["unit"] == "ops"
         assert result["took"] >= 0
+
+
+class TestSolrMetricsRunners(unittest.TestCase):
+    @staticmethod
+    def _client():
+        sc = MagicMock()
+        sc.raw_request.return_value = MagicMock()
+        return sc
+
+    def test_collection_metrics_asks_the_metrics_api_for_the_collection(self):
+        sc = self._client()
+        result = _run(SolrCollectionMetrics()(sc, {"collection": "geonames"}))
+        sc.raw_request.assert_called_once_with("GET", "/solr/admin/metrics?collection=geonames")
+        self.assertTrue(result["success"])
+        self.assertEqual(1, result["weight"])
+
+    def test_collection_metrics_without_a_collection_or_for_all_asks_for_the_node(self):
+        for params in ({}, {"collection": "_all"}):
+            sc = self._client()
+            _run(SolrCollectionMetrics()(sc, params))
+            sc.raw_request.assert_called_once_with("GET", "/solr/admin/metrics")
+
+    def test_a_collection_name_is_quoted_in_the_query(self):
+        sc = self._client()
+        _run(SolrCollectionMetrics()(sc, {"collection": "a&b c"}))
+        sc.raw_request.assert_called_once_with("GET", "/solr/admin/metrics?collection=a%26b%20c")
+
+    def test_a_named_collection_with_an_empty_answer_fails_the_task(self):
+        sc = self._client()
+        sc.raw_request.return_value.text = ""
+        with self.assertRaises(exceptions.DataError):
+            _run(SolrCollectionMetrics()(sc, {"collection": "missing"}))
+
+    def test_an_empty_answer_for_the_node_is_not_a_failure(self):
+        sc = self._client()
+        sc.raw_request.return_value.text = ""
+        self.assertTrue(_run(SolrCollectionMetrics()(sc, {}))["success"])
+
+    def test_collection_metrics_with_a_condition_is_refused(self):
+        with self.assertRaises(exceptions.DataError):
+            _run(SolrCollectionMetrics()(self._client(), {"condition": {"path": "_all.total.merges.current", "expected-value": 0}}))
+
+    def test_node_metrics_asks_for_every_metric_of_the_node(self):
+        sc = self._client()
+        result = _run(SolrNodeMetrics()(sc, {}))
+        sc.raw_request.assert_called_once_with("GET", "/solr/admin/metrics")
+        self.assertTrue(result["success"])
+
+    def test_an_error_response_fails_the_operation(self):
+        sc = self._client()
+        sc.raw_request.return_value.raise_for_status.side_effect = RuntimeError("HTTP 400")
+        with self.assertRaises(RuntimeError):
+            _run(SolrNodeMetrics()(sc, {}))
+
+    def test_both_are_registered_under_the_names_workloads_use(self):
+        from solrorbit.worker_coordinator import runner as runner_module
+        runner_module.register_default_runners()
+        self.assertIsNotNone(runner_module.runner_for("collection-metrics"))
+        self.assertIsNotNone(runner_module.runner_for("node-metrics"))
 
 
 class TestRunnerRegistrationSmoke(unittest.TestCase):

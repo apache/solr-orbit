@@ -32,6 +32,7 @@ import logging
 import sys
 import time
 import types
+import urllib.parse
 from io import BytesIO
 from typing import List
 
@@ -66,6 +67,8 @@ def register_default_runners():
     register_runner("create-collection", SolrCreateCollection(), async_runner=True)
     register_runner("delete-collection", SolrDeleteCollection(), async_runner=True)
     register_runner("raw-request", RawRequest(), async_runner=True)
+    register_runner("collection-metrics", SolrCollectionMetrics(), async_runner=True)
+    register_runner("node-metrics", SolrNodeMetrics(), async_runner=True)
     _paginated_runner = SolrPaginatedSearch()
     register_runner("paginated-search", _paginated_runner, async_runner=True)
     register_runner("scroll-search", _paginated_runner, async_runner=True)
@@ -1383,6 +1386,66 @@ class SolrOptimize(SolrRunner):
 
     def __str__(self):
         return "solr-optimize"
+
+
+# ---------------------------------------------------------------------------
+# Runners: collection-metrics and node-metrics
+# ---------------------------------------------------------------------------
+
+async def _request_metrics(client, path):
+    """GET a Metrics API path, fail the task on an error status, and return the response and the seconds it took."""
+    start = time.perf_counter()
+    resp = await _run_in_executor(client.raw_request, "GET", path)
+    resp.raise_for_status()
+    return resp, time.perf_counter() - start
+
+
+class SolrCollectionMetrics(SolrRunner):
+    """
+    Read the Metrics API for one collection, ``/solr/admin/metrics?collection=<name>``, or, when no collection is named,
+    for every collection on the node the client is connected to and the node's own metrics. Solr 10 answers in Prometheus
+    text format, so the response is checked for its status and not parsed.
+
+    Params:
+      - ``collection`` (default: every collection on the node; ``_all`` means the same)
+
+    A named collection that Solr has no metrics for, such as one that does not exist, is answered with an empty body
+    and fails the task here, so that the task does not time a request that returned nothing.
+
+    A ``condition`` is refused. The merge-count condition that upstream workloads use is written as ``wait-for-merges``
+    by ``convert-workload``, so any condition that reaches this runner has no Solr form.
+    """
+
+    async def __call__(self, client, params):
+        if params.get("condition"):
+            raise exceptions.DataError(
+                "collection-metrics with a condition has no Solr form; waiting for merges to finish is 'wait-for-merges'")
+        target = params.get("collection")
+        named = bool(target) and target != "_all"
+        path = "/solr/admin/metrics"
+        if named:
+            path += "?collection=" + urllib.parse.quote(str(target), safe="")
+        resp, took = await _request_metrics(client, path)
+        if named and not resp.text.strip():
+            raise exceptions.DataError(f"the Metrics API returned no metrics for collection '{target}'")
+        return {"weight": 1, "unit": "ops", "took": took, "success": True}
+
+    def __str__(self):
+        return "solr-collection-metrics"
+
+
+class SolrNodeMetrics(SolrRunner):
+    """
+    Read every metric of the node the client is connected to, ``GET /solr/admin/metrics`` (Prometheus text format);
+    the other nodes of a cluster answer on their own address.
+    """
+
+    async def __call__(self, client, params):
+        _, took = await _request_metrics(client, "/solr/admin/metrics")
+        return {"weight": 1, "unit": "ops", "took": took, "success": True}
+
+    def __str__(self):
+        return "solr-node-metrics"
 
 
 # ---------------------------------------------------------------------------

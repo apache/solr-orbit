@@ -183,6 +183,8 @@ _OP_MAP = {
     "force-merge": "optimize",
     "create-index": "create-collection",
     "delete-index": "delete-collection",
+    "index-stats": "collection-metrics",
+    "node-stats": "node-metrics",
     "raw-request": "raw-request",
     "sleep": "sleep",
 }
@@ -249,8 +251,14 @@ def _setup_operation(op_type: str):
     return None
 
 
+# Built-in operations a task names by their type alone ("operation": "index-stats"), with the name solr-orbit gives them.
+_BARE_OPERATION = {"index-stats": "collection-metrics", "node-stats": "node-metrics"}
+
+
 def _setup_text(text: str) -> str:
-    """Text form of _setup_in_place, for a fragment Jinja2 keeps from being parsed: a bare refresh or delete-index."""
+    """Text form of _setup_in_place, for a fragment Jinja2 keeps from being parsed: a bare refresh, delete-index or renamed built-in."""
+    for old_name, new_name in _BARE_OPERATION.items():
+        text = re.sub(rf'("operation"\s*:\s*"){re.escape(old_name)}(")', rf"\1{new_name}\2", text)
     for name in ("refresh", "delete-index"):
         setup = _setup_operation(name)
         if setup:
@@ -260,13 +268,15 @@ def _setup_text(text: str) -> str:
 
 
 def _setup_in_place(node):
-    """Replace setup steps written as a bare operation name ("operation": "refresh") inside a parsed fragment."""
+    """Replace setup steps and renamed built-ins written as a bare operation name ("operation": "refresh") inside a parsed fragment."""
     if isinstance(node, list):
         for item in node:
             _setup_in_place(item)
     elif isinstance(node, dict):
         op = node.get("operation")
-        if isinstance(op, str):
+        if isinstance(op, str) and op in _BARE_OPERATION:
+            node["operation"] = _BARE_OPERATION[op]
+        elif isinstance(op, str):
             replacement = _setup_operation(op)
             if replacement:
                 node["operation"] = replacement

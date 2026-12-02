@@ -29,6 +29,8 @@ from solrorbit.conversion.workload_converter import (
     _convert_merge_wait_text,
     _convert_operations_text,
     _convert_operation,
+    _setup_in_place,
+    _setup_text,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -781,6 +783,34 @@ class TestHistogramBounds(unittest.TestCase):
         self.assertEqual(("2015-01-01T00:00:00Z", "2016-01-01T00:00:00Z"), (facet["start"], facet["end"]))
 
 
+class TestBareOperationNames(unittest.TestCase):
+    """A task that names a built-in operation by its type alone takes the Solr name."""
+
+    def test_a_parsed_fragment_renames_index_stats_in_every_task(self):
+        procedures = [{"name": "p", "schedule": [
+            {"operation": "index-stats", "iterations": 5},
+            {"parallel": {"tasks": [{"operation": "index-stats"}, {"operation": "node-stats"}]}},
+        ]}]
+        _setup_in_place(procedures)
+        schedule = procedures[0]["schedule"]
+        self.assertEqual("collection-metrics", schedule[0]["operation"])
+        self.assertEqual(["collection-metrics", "node-metrics"], [t["operation"] for t in schedule[1]["parallel"]["tasks"]])
+
+    def test_a_fragment_jinja_keeps_from_parsing_is_renamed_in_text(self):
+        text = '{"operation": "index-stats", "iterations": {{ n | default(5) }}}, {"operation": "node-stats"}'
+        self.assertEqual(
+            '{"operation": "collection-metrics", "iterations": {{ n | default(5) }}}, {"operation": "node-metrics"}',
+            _setup_text(text))
+
+    def test_the_operation_type_key_is_not_a_bare_name(self):
+        self.assertEqual('{"operation-type": "index-stats"}', _setup_text('{"operation-type": "index-stats"}'))
+
+    def test_node_stats_as_an_operation_type_takes_the_solr_name(self):
+        op = {"name": "node-stats", "operation-type": "node-stats"}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("node-metrics", op["operation-type"])
+
+
 class TestMergeWaitConversion(unittest.TestCase):
     """Tests for OpenSearch's index-stats merge wait becoming Solr's wait-for-merges."""
 
@@ -805,16 +835,17 @@ class TestMergeWaitConversion(unittest.TestCase):
             "include-in-reporting": False,
         }, op)
 
-    def test_convert_operation_leaves_other_index_stats_alone(self):
-        op = {"name": "index-stats", "operation-type": "index-stats"}
+    def test_convert_operation_renames_other_index_stats_to_collection_metrics(self):
+        op = {"name": "index-stats", "operation-type": "index-stats", "index": "geonames"}
         _convert_operation(op, [], [], "", "")
-        self.assertEqual("index-stats", op["operation-type"])
+        self.assertEqual("collection-metrics", op["operation-type"])
+        self.assertEqual("geonames", op["collection"])
 
     def test_convert_operation_leaves_another_condition_path_alone(self):
         op = self._osb_merge_wait()
         op["condition"]["path"] = "_all.total.docs.count"
         _convert_operation(op, [], [], "", "")
-        self.assertEqual("index-stats", op["operation-type"])
+        self.assertEqual("collection-metrics", op["operation-type"])
 
     def test_text_conversion_of_a_jinja_fragment(self):
         raw = """{
