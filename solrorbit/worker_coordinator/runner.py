@@ -1400,7 +1400,8 @@ class SolrClusterHealth(SolrRunner):
     Check a collection's health the way OpenSearch Benchmark's ``cluster-health`` checks an index.
 
     Params:
-      - ``collection`` (default: every collection in the cluster)
+      - ``collection`` (default: every collection in the cluster); several may be given, separated by commas, as
+        OpenSearch Benchmark's ``index`` allows, and the status is the worst of them
       - ``request-params``: ``wait_for_status`` (``green``, ``yellow`` or ``red``; default: no
         expectation) and ``wait_for_no_relocating_shards``
       - ``retry-until-success``: repeat until the expectation holds (handled by ``Retry``)
@@ -1420,10 +1421,13 @@ class SolrClusterHealth(SolrRunner):
 
         start = time.perf_counter()
         collections = (await _run_in_executor(client.get_clusterstatus))["cluster"].get("collections", {})
+        missing = False
         if target:
-            collections = {target: collections[target]} if target in collections else {}
+            names = [name.strip() for name in str(target).split(",") if name.strip()]
+            missing = any(name not in collections for name in names)
+            collections = {name: collections[name] for name in names if name in collections}
 
-        status = "green" if collections else "red"
+        status = "green" if collections and not missing else "red"
         recovering = 0
         for coll in collections.values():
             status = min(status, _SOLR_HEALTH.get(coll.get("health"), "red"), key=_HEALTH_ORDER.get)

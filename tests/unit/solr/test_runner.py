@@ -571,6 +571,17 @@ class TestSolrClusterHealth(unittest.TestCase):
         self.assertEqual("red", r["cluster-status"])
         self.assertFalse(r["success"])
 
+    def test_a_comma_separated_list_takes_the_worst_status_of_its_collections(self):
+        both = {"cluster": {"collections": {"c": _cluster("GREEN")["cluster"]["collections"]["c"],
+                                            "d": _cluster("YELLOW")["cluster"]["collections"]["c"]}}}
+        self.assertEqual("yellow", self._check(both, {}, collection="c,d")["cluster-status"])
+        self.assertEqual("green", self._check(both, {}, collection="c")["cluster-status"])
+
+    def test_a_missing_collection_in_a_list_makes_it_red(self):
+        r = self._check(_cluster("GREEN"), {"wait_for_status": "green"}, collection="c,other")
+        self.assertEqual("red", r["cluster-status"])
+        self.assertFalse(r["success"])
+
     def test_a_recovering_replica_counts_as_relocating(self):
         cluster = _cluster("YELLOW", "active", "recovering")
         self.assertFalse(self._check(cluster, {"wait_for_status": "yellow", "wait_for_no_relocating_shards": "true"})["success"])
