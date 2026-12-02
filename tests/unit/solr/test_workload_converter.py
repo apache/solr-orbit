@@ -18,6 +18,7 @@
 """Unit tests for solrorbit/conversion/workload_converter.py"""
 
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -961,6 +962,51 @@ class TestMergeWaitConversion(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+class TestFunctionScore(unittest.TestCase):
+    """function_score with one function over match_all becomes a Solr function query; each row was compared per document."""
+
+    @staticmethod
+    def _q(fs):
+        return translate_to_solr_json_dsl({"query": {"function_score": fs}})["query"]
+
+    def test_field_value_factor_modifiers(self):
+        x = "product(population,1.2)"
+        expected = {"none": x, "log": f"log({x})", "log1p": f"log(sum({x},1))", "log2p": f"log(sum({x},2))",
+                    "ln": f"ln({x})", "ln1p": f"ln(sum({x},1))", "ln2p": f"ln(sum({x},2))",
+                    "square": f"pow({x},2)", "sqrt": f"sqrt({x})", "reciprocal": f"recip({x},1,1,0)"}
+        for modifier, expr in expected.items():
+            fvf = {"field": "population", "factor": 1.2, "modifier": modifier}
+            self.assertEqual("{!func}" + expr, self._q({"query": {"match_all": {}}, "field_value_factor": fvf}), modifier)
+
+    def test_a_factor_of_one_is_the_field(self):
+        self.assertEqual("{!func}ln(population)", self._q({"field_value_factor": {"field": "population", "modifier": "ln"}}))
+
+    def test_geo_gauss_without_offset(self):
+        self.assertEqual("{!func}exp(div(product(-1,pow(geodist(location,52.37,4.8951),2)),108573.62047581296))",
+                         self._q({"query": {"match_all": {}},
+                                  "gauss": {"location": {"origin": "52.37, 4.8951", "scale": "500km", "offset": "0km", "decay": 0.1}}}))
+
+    def test_geo_decays_with_offset(self):
+        params = {"location": {"origin": {"lat": 52.37, "lon": 4.8951}, "scale": "500km", "offset": "50km", "decay": 0.1}}
+        d = "max(sub(geodist(location,52.37,4.8951),50),0)"
+        self.assertEqual("{!func}exp(div(product(-1,pow(%s,2)),%r))" % (d, -250000 / math.log(0.1)), self._q({"gauss": params}))
+        self.assertEqual("{!func}exp(product(%r,%s))" % (math.log(0.1) / 500, d), self._q({"exp": params}))
+        self.assertEqual("{!func}max(div(sub(%r,%s),%r),0)" % (500 / 0.9, d, 500 / 0.9), self._q({"linear": params}))
+
+    def test_distance_units_and_a_lon_lat_array(self):
+        q = self._q({"gauss": {"location": {"origin": [4.8951, 52.37], "scale": "500000m", "decay": 0.5}}})
+        self.assertIn("geodist(location,52.37,4.8951)", q)
+        self.assertIn(repr(-250000 / math.log(0.5)), q)
+        self.assertIn(repr(-(1.609344 ** 2) / math.log(0.5)), self._q({"gauss": {"location": {"origin": "1, 2", "scale": "1mi", "decay": 0.5}}}))
+
+    def test_what_was_not_measured_is_not_translated(self):
+        for fs in ({"query": {"match": {"name": "x"}}, "field_value_factor": {"field": "f"}},
+                   {"functions": [{"field_value_factor": {"field": "f"}}]},
+                   {"field_value_factor": {"field": "f", "missing": 1}},
+                   {"field_value_factor": {"field": "f"}, "weight": 2},
+                   {"gauss": {"price": {"origin": 10, "scale": 5}}}):
+            self.assertEqual("*:*", self._q(fs), fs)
 
 class TestOperationsInUnparsedProcedures(unittest.TestCase):
     """Operations written inline in a procedure that Jinja2 keeps from being parsed as JSON."""
