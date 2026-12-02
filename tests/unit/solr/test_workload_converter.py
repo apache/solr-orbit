@@ -1141,3 +1141,42 @@ class TestSetupStepsForm(unittest.TestCase):
         out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
         self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])
         self.assertIn('"operation": "refresh"', out["test_procedures/default.json"])
+
+
+class TestScrollConversion(unittest.TestCase):
+    """A search with pages, OpenSearch Benchmark's scroll, becomes a paginated-search that pages with a cursor."""
+
+    def _op(self, **extra):
+        op = dict({"name": "scroll", "operation-type": "search", "pages": 25, "results-per-page": 1000,
+                   "body": {"query": {"match_all": {}}}}, **extra)
+        _convert_operation(op, [], [], "", "")
+        return op
+
+    def test_a_scroll_over_match_all(self):
+        self.assertEqual({"name": "scroll", "operation-type": "paginated-search", "pages": 25, "results-per-page": 1000,
+                          "q": "*:*", "sort": "id asc"}, self._op())
+
+    def test_no_fl_so_whole_documents_come_back(self):
+        self.assertNotIn("fl", self._op())
+
+    def test_upstream_sort_and_filters_are_kept_with_the_key_last(self):
+        op = self._op(body={"query": {"bool": {"filter": [{"range": {"population": {"gte": 5}}}]}}, "sort": [{"population": "desc"}]})
+        self.assertEqual("population desc,id asc", op["sort"])
+        self.assertEqual(["population:[5 TO *]"], op["fq"])
+
+    def test_a_sort_already_ending_with_the_key_is_left_alone(self):
+        self.assertEqual("id desc", self._op(body={"query": {"match_all": {}}, "sort": [{"id": "desc"}]})["sort"])
+
+    def test_the_doc_sort_is_dropped_because_a_cursor_cannot_use_index_order(self):
+        for sort in (["_doc"], [{"_doc": "asc"}], "_doc", {"_doc": {"order": "asc"}}):
+            self.assertEqual("id asc", self._op(body={"query": {"match_all": {}}, "sort": sort})["sort"], sort)
+
+    def test_the_other_clauses_of_a_sort_with_doc_are_kept(self):
+        op = self._op(body={"query": {"match_all": {}}, "sort": [{"population": "desc"}, "_doc"]})
+        self.assertEqual("population desc,id asc", op["sort"])
+
+    def test_a_search_without_pages_is_not_a_scroll(self):
+        op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("search", op["operation-type"])
+

@@ -1802,6 +1802,13 @@ class CommitParamSourceTests(TestCase):
             p = params.param_source_for_operation(op_type, wl, {}, op_type).params()
             self.assertEqual("my-col", p["collection"], op_type)
 
+    def test_a_paginated_search_without_a_collection_targets_the_workload_collection(self):
+        wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
+        for op_type in ("paginated-search", "scroll-search"):
+            p = params.param_source_for_operation(op_type, wl, {"q": "*:*", "pages": 2}, op_type).params()
+            self.assertEqual("my-col", p["collection"], op_type)
+            self.assertEqual(2, p["pages"], op_type)
+
     def test_a_stated_collection_is_kept(self):
         wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
         p = params.param_source_for_operation("refresh", wl, {"collection": "other"}, "refresh").params()
