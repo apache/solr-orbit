@@ -71,7 +71,7 @@ dependencies = [
     # Required for knnvector workload
     "h5py>=3.10.0",
     # Required for knnvector workload
-    "numpy>=1.24.2,<=2.5.4",
+    "numpy>=1.24.2,<=2.5.5",
     # License: MIT
     "tqdm",
     "faker",
@@ -99,7 +99,7 @@ test = [
     # Upgraded from 3.2.2: py.io.TerminalWriter was removed in py 1.11+,
     # making 3.x incompatible with Python 3.12. 4.0+ dropped the py dependency.
     "pytest-benchmark>=4.0.0",
-    "pytest-asyncio==1.4.1",
+    "pytest-asyncio==1.5.0",
 ]
 develop = [
     "ujson",
@@ -107,15 +107,15 @@ develop = [
     # Upgraded from 3.2.2: py.io.TerminalWriter was removed in py 1.11+,
     # making 3.x incompatible with Python 3.12. 4.0+ dropped the py dependency.
     "pytest-benchmark>=4.0.0",
-    "pytest-asyncio==1.4.1",
+    "pytest-asyncio==1.5.0",
     "tox>=4.0",
     # tox plugin: create tox envs with uv and auto-download missing Python interpreters
     "tox-uv>=1.11",
-    "coverage==7.17.0",
+    "coverage==7.17.5",
     "twine==7.0.0",
     "wheel>=0.38.4",
     "github3.py==4.0.1",
-    "ruff==0.17.3",
+    "ruff==0.17.6",
 ]
 
 # ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@
 """Unit tests for solrorbit/conversion/workload_converter.py"""
 
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ from solrorbit.conversion.workload_converter import (
     CONVERTED_MARKER,
     _convert_merge_wait,
     _convert_merge_wait_text,
+    _convert_operations_text,
     _convert_operation,
     convert_opensearch_workload,
     detect_workload_format_from_file,
@@ -959,3 +961,279 @@ class TestMergeWaitConversion(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFunctionScore(unittest.TestCase):
+    """function_score with one function over match_all becomes a Solr function query; each row was compared per document."""
+
+    @staticmethod
+    def _q(fs):
+        return translate_to_solr_json_dsl({"query": {"function_score": fs}})["query"]
+
+    def test_field_value_factor_modifiers(self):
+        x = "product(population,1.2)"
+        expected = {"none": x, "log": f"log({x})", "log1p": f"log(sum({x},1))", "log2p": f"log(sum({x},2))",
+                    "ln": f"ln({x})", "ln1p": f"ln(sum({x},1))", "ln2p": f"ln(sum({x},2))",
+                    "square": f"pow({x},2)", "sqrt": f"sqrt({x})", "reciprocal": f"recip({x},1,1,0)"}
+        for modifier, expr in expected.items():
+            fvf = {"field": "population", "factor": 1.2, "modifier": modifier}
+            self.assertEqual("{!func}" + expr, self._q({"query": {"match_all": {}}, "field_value_factor": fvf}), modifier)
+
+    def test_a_factor_of_one_is_the_field(self):
+        self.assertEqual("{!func}ln(population)", self._q({"field_value_factor": {"field": "population", "modifier": "ln"}}))
+
+    def test_geo_gauss_without_offset(self):
+        self.assertEqual("{!func}exp(div(product(-1,pow(geodist(location,52.37,4.8951),2)),108573.62047581296))",
+                         self._q({"query": {"match_all": {}},
+                                  "gauss": {"location": {"origin": "52.37, 4.8951", "scale": "500km", "offset": "0km", "decay": 0.1}}}))
+
+    def test_geo_decays_with_offset(self):
+        params = {"location": {"origin": {"lat": 52.37, "lon": 4.8951}, "scale": "500km", "offset": "50km", "decay": 0.1}}
+        d = "max(sub(geodist(location,52.37,4.8951),50),0)"
+        self.assertEqual("{!func}exp(div(product(-1,pow(%s,2)),%r))" % (d, -250000 / math.log(0.1)), self._q({"gauss": params}))
+        self.assertEqual("{!func}exp(product(%r,%s))" % (math.log(0.1) / 500, d), self._q({"exp": params}))
+        self.assertEqual("{!func}max(div(sub(%r,%s),%r),0)" % (500 / 0.9, d, 500 / 0.9), self._q({"linear": params}))
+
+    def test_distance_units_and_a_lon_lat_array(self):
+        q = self._q({"gauss": {"location": {"origin": [4.8951, 52.37], "scale": "500000m", "decay": 0.5}}})
+        self.assertIn("geodist(location,52.37,4.8951)", q)
+        self.assertIn(repr(-250000 / math.log(0.5)), q)
+        self.assertIn(repr(-(1.609344 ** 2) / math.log(0.5)), self._q({"gauss": {"location": {"origin": "1, 2", "scale": "1mi", "decay": 0.5}}}))
+
+    def test_what_was_not_measured_is_not_translated(self):
+        for fs in ({"query": {"match": {"name": "x"}}, "field_value_factor": {"field": "f"}},
+                   {"functions": [{"field_value_factor": {"field": "f"}}]},
+                   {"field_value_factor": {"field": "f", "missing": 1}},
+                   {"field_value_factor": {"field": "f"}, "weight": 2},
+                   {"gauss": {"price": {"origin": 10, "scale": 5}}}):
+            self.assertEqual("*:*", self._q(fs), fs)
+
+class TestOperationsInUnparsedProcedures(unittest.TestCase):
+    """Operations written inline in a procedure that Jinja2 keeps from being parsed as JSON."""
+
+    PROCEDURE = """{
+  "name": "p",
+  "schedule": [
+    {% with x=1 %}
+    {
+      "operation": {
+        "operation-type": "put-settings",
+        "body": {"transient": {"t": "{{t | default(-1)}}"}}
+      }
+    },
+    {% endwith %}
+    {
+      "operation": {
+        "operation-type": "create-index",
+        "settings": {{index_settings | default({}) | tojson}}
+      }
+    },
+    {
+      "name": "check-cluster-health",
+      "operation": {"operation-type": "cluster-health", "index": "c", "retry-until-success": true}
+    },
+    {
+      "operation": {
+        "operation-type": "bulk",
+        "bulk-size": {{bulk_size | default(10000)}}
+      },
+      "clients": 8
+    },
+    {
+      "operation": {
+        "operation-type": "force-merge",
+{%- if n is defined %}
+        "max-num-segments": {{ n | tojson }},
+{%- endif %}
+        "request-timeout": 7200
+      }
+    }
+  ]
+}"""
+
+    def test_each_operation_is_converted_and_an_unsupported_task_removed(self):
+        skipped = []
+        out = _convert_operations_text(self.PROCEDURE, [], skipped)
+        self.assertNotIn("put-settings", out)
+        self.assertIn('"operation-type": "create-collection"', out)
+        self.assertNotIn("index_settings", out)
+        self.assertIn('"operation-type": "cluster-health"', out)
+        self.assertIn('"collection": "c"', out)
+        self.assertIn('"operation-type": "bulk-index"', out)
+        self.assertIn('"bulk-size": {{bulk_size | default(10000)}}', out)
+        self.assertIn('"operation-type": "optimize"', out)
+        self.assertIn('"max-segments": {{ n | tojson }}', out)
+        self.assertNotIn('"operation-type": "force-merge"', out)
+        self.assertEqual(["put-settings"], skipped)
+
+    def test_the_result_renders_to_valid_json(self):
+        import jinja2
+        out = _convert_operations_text(self.PROCEDURE, [], [])
+        procedure = json.loads(jinja2.Template(out).render())
+        self.assertEqual(["create-collection", "cluster-health", "bulk-index", "optimize"],
+                         [t["operation"]["operation-type"] for t in procedure["schedule"]])
+
+    def test_removing_the_last_task_takes_the_comma_before_it(self):
+        text = '{"schedule": [\n  {"operation": {"operation-type": "bulk"}},\n  {"operation": {"operation-type": "put-settings"}}\n]}'
+        out = _convert_operations_text(text, [], [])
+        self.assertEqual([{"operation": {"operation-type": "bulk-index"}}], json.loads(out)["schedule"])
+
+
+class TestSetupStepsForm(unittest.TestCase):
+    """Setup steps written the way solr-orbit-workloads writes them."""
+
+    def _convert_with_setup_steps(self, indices, index_body):
+        """A workload whose procedure deletes, creates and refreshes through shared fragments, as the OpenSearch Benchmark workloads do."""
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            shared = os.path.join(tmpdir, "common_operations")
+            os.makedirs(shared)
+            with open(os.path.join(shared, "delete_index.json"), "w") as f:
+                f.write('{\n    "operation": "delete-index"\n}')
+            with open(os.path.join(shared, "create_index.json"), "w") as f:
+                f.write('{\n    "operation": {\n        "operation-type": "create-index",\n'
+                        '        "settings": {{index_settings | default(default_index_settings | default({})) | tojson}}\n    }\n}')
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "index.json"), "w") as f:
+                f.write(index_body)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": n, "body": "index.json"} for n in indices], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{\n  "name": "default",\n  "schedule": [\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/delete_index.json") }},\n'
+                        '    {% with default_index_settings={} %}\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/create_index.json") }},\n'
+                        '    {% endwith %}\n'
+                        '    {"name": "refresh-after-index", "operation": "refresh"}\n  ]\n}')
+            result = convert_opensearch_workload(src, dst)
+            out = {}
+            for rel in ("common_operations/delete_index.json", "common_operations/create_index.json", "test_procedures/default.json"):
+                with open(os.path.join(dst, rel)) as f:
+                    out[rel] = f.read()
+            return out, result["issues"]
+
+    def test_setup_steps_name_the_collection_as_solr_orbit_workloads_does(self):
+        out, issues = self._convert_with_setup_steps(
+            ["c"], '{"settings": {"index.number_of_shards": {{number_of_shards | default(5)}}, '
+                   '"index.number_of_replicas": {{number_of_replicas | default(1)}}}}')
+        delete = json.loads(out["common_operations/delete_index.json"])["operation"]
+        self.assertEqual({"operation-type": "delete-collection", "collection": "c", "delete-configset": True, "ignore-missing": True}, delete)
+        create = out["common_operations/create_index.json"]
+        self.assertIn('"collection": "c"', create)
+        self.assertIn('"configset-path": "configsets/c"', create)
+        self.assertIn('"num-shards": {{ num_shards | default(1) }}', create)
+        self.assertIn('"replication-factor": {{ replication_factor | default(2) }}', create)
+        self.assertNotIn("settings", create)
+        self.assertIn('"operation": {"operation-type": "commit", "collection": "c"}', out["test_procedures/default.json"])
+        self.assertTrue(any("defaults number_of_shards to 5" in i for i in issues), issues)
+
+    def test_no_replicas_upstream_is_a_replication_factor_of_one(self):
+        out, issues = self._convert_with_setup_steps(
+            ["c"], '{"settings": {"index.number_of_shards": 1, "index.number_of_replicas": 0}}')
+        self.assertIn('"replication-factor": {{ replication_factor | default(1) }}', out["common_operations/create_index.json"])
+        self.assertFalse(any("number_of_shards" in i for i in issues), issues)
+
+    def test_every_token_restore_writes_a_raw_expression_unquoted(self):
+        from solrorbit.conversion.workload_converter import _jinja_restore, _raw
+        self.assertEqual('{"n": {{ x | default(1) }}}', _jinja_restore(json.dumps({"n": _raw("{{ x | default(1) }}")}), []))
+
+    def test_with_several_collections_the_setup_steps_stay_bare(self):
+        out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
+        self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])
+        self.assertIn('"operation": "refresh"', out["test_procedures/default.json"])
+
+
+class TestScrollConversion(unittest.TestCase):
+    """A search with pages, OpenSearch Benchmark's scroll, becomes a paginated-search that pages with a cursor."""
+
+    def _op(self, **extra):
+        op = dict({"name": "scroll", "operation-type": "search", "pages": 25, "results-per-page": 1000,
+                   "body": {"query": {"match_all": {}}}}, **extra)
+        _convert_operation(op, [], [], "", "")
+        return op
+
+    def test_a_scroll_over_match_all(self):
+        self.assertEqual({"name": "scroll", "operation-type": "paginated-search", "pages": 25, "results-per-page": 1000,
+                          "q": "*:*", "sort": "id asc"}, self._op())
+
+    def test_no_fl_so_whole_documents_come_back(self):
+        self.assertNotIn("fl", self._op())
+
+    def test_upstream_sort_and_filters_are_kept_with_the_key_last(self):
+        op = self._op(body={"query": {"bool": {"filter": [{"range": {"population": {"gte": 5}}}]}}, "sort": [{"population": "desc"}]})
+        self.assertEqual("population desc,id asc", op["sort"])
+        self.assertEqual(["population:[5 TO *]"], op["fq"])
+
+    def test_a_sort_already_ending_with_the_key_is_left_alone(self):
+        self.assertEqual("id desc", self._op(body={"query": {"match_all": {}}, "sort": [{"id": "desc"}]})["sort"])
+
+    def test_the_doc_sort_is_dropped_because_a_cursor_cannot_use_index_order(self):
+        for sort in (["_doc"], [{"_doc": "asc"}], "_doc", {"_doc": {"order": "asc"}}):
+            self.assertEqual("id asc", self._op(body={"query": {"match_all": {}}, "sort": sort})["sort"], sort)
+
+    def test_the_other_clauses_of_a_sort_with_doc_are_kept(self):
+        op = self._op(body={"query": {"match_all": {}}, "sort": [{"population": "desc"}, "_doc"]})
+        self.assertEqual("population desc,id asc", op["sort"])
+
+    def test_a_search_without_pages_is_not_a_scroll(self):
+        op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("search", op["operation-type"])
+
+class TestMetricsOperationNames(unittest.TestCase):
+    """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
+
+    PROCEDURES = """[
+  {
+    "name": "default",
+    "schedule": [
+      {
+        "operation": "index-stats",
+        "iterations": {{ index_stats_iterations or iterations | default(1000) | tojson }},
+        "clients": {{ index_stats_search_clients or search_clients | default(1) }}
+      },
+      {
+        "operation": "node-stats",
+        "iterations": {{ node_stats_iterations or iterations | default(1000) | tojson }}
+      },
+      {
+        "name": "named",
+        "operation": {"operation-type": "index-stats", "index": "geonames"}
+      }
+    ]
+  }
+]"""
+
+    def _convert(self):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(self.PROCEDURES)
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                return f.read()
+
+    def test_the_bare_names_and_the_operation_types_are_renamed(self):
+        out = self._convert()
+        self.assertIn('"operation": "collection-metrics"', out)
+        self.assertIn('"operation": "node-metrics"', out)
+        self.assertIn('"operation-type": "collection-metrics"', out)
+        self.assertNotIn("index-stats", out)
+        self.assertNotIn("node-stats", out)
+
+    def test_the_parameters_are_renamed_with_them(self):
+        out = self._convert()
+        self.assertIn("collection_metrics_iterations", out)
+        self.assertIn("collection_metrics_search_clients", out)
+        self.assertIn("node_metrics_iterations", out)
+        self.assertNotIn("index_stats", out)
+        self.assertNotIn("node_stats", out)
+
+    def test_a_merge_wait_is_still_a_wait_for_merges(self):
+        op = {"name": "wait-until-merges-finish", "operation-type": "index-stats", "index": "_all",
+              "condition": {"path": "_all.total.merges.current", "expected-value": 0}}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("wait-for-merges", op["operation-type"])

@@ -319,6 +319,90 @@ def _escape_solr_phrase(value) -> str:
     return str(value).replace('\\', '\\\\').replace('"', '\\"')
 
 
+_FVF_MODIFIERS = {
+    "none": "{x}", "log": "log({x})", "log1p": "log(sum({x},1))", "log2p": "log(sum({x},2))",
+    "ln": "ln({x})", "ln1p": "ln(sum({x},1))", "ln2p": "ln(sum({x},2))",
+    "square": "pow({x},2)", "sqrt": "sqrt({x})", "reciprocal": "recip({x},1,1,0)",
+}
+_DISTANCE_TO_KM = {"km": 1.0, "m": 0.001, "mi": 1.609344}
+
+
+def _num(value) -> str:
+    """A number as Solr reads it: an integral value without a fraction, otherwise Python's shortest repr."""
+    value = float(value)
+    return str(int(value)) if value.is_integer() else repr(value)
+
+
+def _distance_km(value):
+    m = re.fullmatch(r"\s*([0-9.]+)\s*(km|mi|m)?\s*", str(value))
+    if not m:
+        return None
+    return float(m.group(1)) * _DISTANCE_TO_KM[m.group(2) or "m"]
+
+
+def _geo_origin(origin):
+    """lat,lon of an OpenSearch geo origin given as "lat, lon", {"lat": .., "lon": ..} or [lon, lat]; None otherwise."""
+    if isinstance(origin, str):
+        parts = [p.strip() for p in origin.split(",")]
+        if len(parts) == 2 and all(re.fullmatch(r"-?[0-9.]+", p) for p in parts):
+            return "%s,%s" % tuple(parts)
+        return None
+    if isinstance(origin, dict) and {"lat", "lon"} <= set(origin):
+        return "%s,%s" % (_num(origin["lat"]), _num(origin["lon"]))
+    if isinstance(origin, list) and len(origin) == 2:
+        return "%s,%s" % (_num(origin[1]), _num(origin[0]))
+    return None
+
+
+def _function_score_to_func(fs: dict):
+    """
+    The Solr function query of an OpenSearch ``function_score`` with one function over ``match_all``, or None.
+
+    Translated (each row measured per document against OpenSearch): ``field_value_factor`` with any modifier, and
+    ``gauss`` / ``exp`` / ``linear`` decays on a geo point. With ``match_all`` as the query every document scores 1,
+    so ``boost_mode`` does not change the result. Anything else (several functions, ``weight``, ``missing``, numeric
+    or date decays, a scoring inner query) returns None and is reported as untranslated.
+    """
+    inner = fs.get("query", {"match_all": {}})
+    if set(fs) - {"query", "field_value_factor", "gauss", "exp", "linear", "boost_mode"} or \
+            not (isinstance(inner, dict) and set(inner) == {"match_all"}):
+        return None
+    functions = [k for k in ("field_value_factor", "gauss", "exp", "linear") if k in fs]
+    if len(functions) != 1:
+        return None
+    name, conf = functions[0], fs[functions[0]]
+    if name == "field_value_factor":
+        if set(conf) - {"field", "factor", "modifier"} or "field" not in conf:
+            return None
+        modifier = _FVF_MODIFIERS.get(conf.get("modifier", "none"))
+        if modifier is None:
+            return None
+        field = normalize_field_name(conf["field"])
+        factor = conf.get("factor", 1)
+        x = field if float(factor) == 1.0 else "product(%s,%s)" % (field, _num(factor))
+        return modifier.format(x=x)
+    if not isinstance(conf, dict) or len(conf) != 1:
+        return None
+    (field, params), = conf.items()
+    if not isinstance(params, dict) or set(params) - {"origin", "scale", "offset", "decay"}:
+        return None
+    origin = _geo_origin(params.get("origin"))
+    scale = _distance_km(params.get("scale"))
+    offset = _distance_km(params.get("offset", "0km"))
+    decay = float(params.get("decay", 0.5))
+    if origin is None or not scale or offset is None or not 0 < decay < 1:
+        return None
+    d = "geodist(%s,%s)" % (normalize_field_name(field), origin)
+    if offset:
+        d = "max(sub(%s,%s),0)" % (d, _num(offset))
+    if name == "gauss":
+        return "exp(div(product(-1,pow(%s,2)),%r))" % (d, -scale * scale / math.log(decay))
+    if name == "exp":
+        return "exp(product(%r,%s))" % (math.log(decay) / scale, d)
+    s_lin = scale / (1.0 - decay)
+    return "max(div(sub(%r,%s),%r),0)" % (s_lin, d, s_lin)
+
+
 def translate_to_solr_json_dsl(body: dict) -> dict:
     """
     Translate an OpenSearch query body to Solr JSON Query DSL format.
@@ -343,7 +427,11 @@ def translate_to_solr_json_dsl(body: dict) -> dict:
 
     fq_list = []
     query_val = body.get("query")
-    if isinstance(query_val, dict):
+    func = (_function_score_to_func(query_val["function_score"])
+            if isinstance(query_val, dict) and set(query_val) == {"function_score"} else None)
+    if func:
+        q = "{!func}" + func
+    elif isinstance(query_val, dict):
         translated = translate_opensearch_query(body)
         q = translated["q"]
         fq_list = translated["fq"]

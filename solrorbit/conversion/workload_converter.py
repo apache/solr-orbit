@@ -107,7 +107,7 @@ def _jinja_restore(json_text: str, tokens: list) -> str:
         else:
             # Was bare {{expr}} or {%…%} — replace the entire quoted placeholder
             json_text = json_text.replace(placeholder_json, original)
-    return json_text
+    return _unquote_raw(json_text)
 
 
 def _parse_jinja_fragment(text: str, wrap_array: bool = False):
@@ -189,7 +189,6 @@ _OP_MAP = {
 
 # Operations that have no meaningful Solr equivalent (skipped with a note)
 _UNSUPPORTED_OPS = {
-    "cluster-health",
     "wait-for-recovery",
     "wait-for-snapshot-create",
     "restore-snapshot",
@@ -210,8 +209,74 @@ _UNSUPPORTED_OPS = {
 }
 
 # Solr calls an aggregation a facet: an operation named with the separate token `agg` is renamed
+# Operations whose upstream names say index or node statistics: Solr has collections, and the Metrics API they read answers in
+# Prometheus text, not the statistics JSON. Renamed with their ``<name>_*`` parameters, like the operations named after agg.
+_METRICS_OPERATIONS = {"index-stats": "collection-metrics", "node-stats": "node-metrics"}
+
 _AGG_TOKEN = re.compile(r"(?<![A-Za-z0-9])agg(?![A-Za-z0-9])")
 _renamed_operations = {}
+
+# Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
+# and shard and replica counts a run can override (num_shards, replication_factor). Filled per workload.
+_setup = {"collection": None, "shards": 1, "replicas": 1}
+_RAW = "__RAW__"
+
+
+def _raw(expr: str) -> str:
+    """A JSON string that _serialise_jinja_fragment writes back unquoted, as a Jinja2 expression."""
+    return f"{_RAW}{expr}{_RAW}"
+
+
+def _unquote_raw(text: str) -> str:
+    return re.sub(rf'"{_RAW}(.*?){_RAW}"', r"\1", text)
+
+
+def _index_default(text: str, setting: str):
+    """The default an OpenSearch index body states for number_of_shards / number_of_replicas, or None."""
+    m = re.search(rf'"(?:index\.)?{setting}"\s*:\s*(?:\{{\{{\s*{setting}\s*\|\s*default\((\d+)\)\s*\}}\}}|(\d+))', text)
+    return int(m.group(1) or m.group(2)) if m else None
+
+
+def _setup_operation(op_type: str):
+    """The setup step solr-orbit-workloads writes for delete-index, create-index or a bare refresh; None without one collection."""
+    c = _setup["collection"]
+    if not c:
+        return None
+    if op_type == "delete-index":
+        return {"operation-type": "delete-collection", "collection": c, "delete-configset": True, "ignore-missing": True}
+    if op_type == "create-index":
+        return {"operation-type": "create-collection", "collection": c, "configset-path": f"configsets/{c}",
+                "num-shards": _raw("{{ num_shards | default(%d) }}" % _setup["shards"]),
+                "replication-factor": _raw("{{ replication_factor | default(%d) }}" % (_setup["replicas"] + 1))}
+    if op_type == "refresh":
+        return {"operation-type": "commit", "collection": c}
+    return None
+
+
+def _setup_text(text: str) -> str:
+    """Text form of _setup_in_place, for a fragment Jinja2 keeps from being parsed: a bare refresh or delete-index."""
+    for name in ("refresh", "delete-index"):
+        setup = _setup_operation(name)
+        if setup:
+            text = re.sub(rf'"operation"(\s*):(\s*)"{name}"',
+                          lambda m, setup=setup: '"operation"' + m.group(1) + ":" + m.group(2) + json.dumps(setup), text)
+    return text
+
+
+def _setup_in_place(node):
+    """Replace setup steps written as a bare operation name ("operation": "refresh") inside a parsed fragment."""
+    if isinstance(node, list):
+        for item in node:
+            _setup_in_place(item)
+    elif isinstance(node, dict):
+        op = node.get("operation")
+        if isinstance(op, str):
+            replacement = _setup_operation(op)
+            if replacement:
+                node["operation"] = replacement
+        for value in node.values():
+            if isinstance(value, (list, dict)):
+                _setup_in_place(value)
 
 # An index-stats operation polling this condition path is a wait-for-merges in Solr
 _MERGE_WAIT_CONDITION_PATH = "merges.current"
@@ -292,6 +357,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
           - ``skipped``: list of operation names that were removed (unsupported ops)
     """
     _renamed_operations.clear()
+    _renamed_operations.update(_METRICS_OPERATIONS)
+    _setup.update(collection=None, shards=1, replicas=1)
     issues = []
     skipped = []
 
@@ -304,6 +371,23 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 
     # --- Analyse the workload (renders Jinja2 to get the full structure) ---
     rendered_workload = _load_workload_json(workload_path)
+
+    indices = rendered_workload.get("indices", [])
+    if len(indices) == 1 and indices[0].get("name"):
+        _setup["collection"] = indices[0]["name"]
+        body_file = indices[0].get("body")
+        body_path = os.path.join(source_dir, body_file) if body_file else None
+        if body_path and os.path.isfile(body_path):
+            with open(body_path, encoding="utf-8") as f:
+                body_text = f.read()
+            replicas = _index_default(body_text, "number_of_replicas")
+            if replicas is not None:
+                _setup["replicas"] = replicas
+            # One shard, as solr-orbit-workloads creates its collections, whatever the OpenSearch default is
+            shards = _index_default(body_text, "number_of_shards")
+            if shards is not None and shards != _setup["shards"]:
+                issues.append(f"create-collection: num_shards defaults to {_setup['shards']}, as in solr-orbit-workloads; "
+                              f"the OpenSearch Benchmark workload defaults number_of_shards to {shards}")
 
     # --- Generate configsets from index mappings ---
     _generate_configsets_from_indices(rendered_workload, source_dir, output_dir, issues)
@@ -473,13 +557,17 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                 ops_list, tokens = _parse_jinja_fragment(raw, wrap_array=True)
             except ValueError as exc:
                 issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({exc}); copied verbatim")
-                merges_converted = _convert_merge_wait_text(raw)
+                converted_ops = _convert_operations_text(raw, issues, skipped)
+                merges_converted = _setup_text(converted_ops) if subdir == "test_procedures" else converted_ops
                 if merges_converted == raw:
                     shutil.copy2(src_path, dst_path)
                 else:
                     with open(dst_path, "w", encoding="utf-8") as f:
                         f.write(merges_converted)
                 continue
+
+            if subdir == "test_procedures":
+                _setup_in_place(ops_list)
 
             # Convert each operation in the fragment; filter out skipped ones
             if subdir == "operations":
@@ -667,6 +755,112 @@ def _convert_merge_wait_text(text: str) -> str:
     return _MERGE_WAIT_OBJECT.sub(replace, text)
 
 
+def _without_doc_order(body: dict) -> dict:
+    """*body* without the ``_doc`` clauses of its sort: Solr refuses a cursor over its internal document order."""
+    if "sort" not in body:
+        return body
+    clauses = body["sort"] if isinstance(body["sort"], list) else [body["sort"]]
+    kept = []
+    for clause in clauses:
+        if isinstance(clause, dict):
+            clause = {field: order for field, order in clause.items() if field != "_doc"}
+        if clause != "_doc" and clause != {}:
+            kept.append(clause)
+    body = {key: value for key, value in body.items() if key != "sort"}
+    return dict(body, sort=kept) if kept else body
+
+
+def _convert_scroll(op: dict) -> None:
+    """
+    Rewrite a search with ``pages`` as a ``paginated-search``, which pages with Solr's cursorMark.
+
+    The query becomes ``q`` (and its filters ``fq``); no ``fl`` is set, so every stored field comes back as OpenSearch
+    returns ``_source``. A cursor needs a sort ending with the uniqueKey: upstream's sort gets ``id asc`` appended, and a
+    search without one is sorted by ``id asc``. OpenSearch's scroll orders by score and then index order, which a cursor
+    cannot use (``_docid_`` is refused). The ``_doc`` sort, OpenSearch's cheapest way to scroll, is the same index
+    order, so it is dropped and the scroll is ordered by the key.
+    """
+    body = _without_doc_order(op.pop("body"))
+    translated = translate_to_solr_json_dsl(body)
+    op["operation-type"] = "paginated-search"
+    op["q"] = translated["query"]
+    if translated.get("filter"):
+        op["fq"] = translated["filter"]
+    sort = translated.get("sort")
+    op["sort"] = "id asc" if not sort else (sort if re.search(r"(^|,)\s*id\s+(asc|desc)\s*$", sort) else sort + ",id asc")
+    if "index" in op:
+        op["collection"] = op.pop("index")
+
+def _object_spans(text: str) -> dict:
+    """Start -> end of every JSON object in *text*, skipping strings and Jinja2 tags ({{ }}, {% %}, {# #})."""
+    spans, stack, i, n = {}, [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "{" and i + 1 < n and text[i + 1] in "{%#":
+            close = {"{": "}}", "%": "%}", "#": "#}"}[text[i + 1]]
+            end = text.find(close, i + 2)
+            i = n if end == -1 else end + 1
+        elif c == "{":
+            stack.append(i)
+        elif c == "}" and stack:
+            spans[stack.pop()] = i + 1
+        i += 1
+    return spans
+
+
+def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
+    """
+    Convert every ``"operation": {...}`` object of a fragment Jinja2 keeps from being parsed as JSON.
+
+    Each object is parsed on its own with its Jinja2 expressions held as placeholders and converted
+    like an operation in an operations file; a task whose operation the converter does not support is
+    removed with its comma. An object that still cannot be parsed (a Jinja2 block inside it) gets its
+    operation type and parameter renamed in place.
+    """
+    spans = _object_spans(text)
+    starts = sorted(spans)
+    for m in reversed(list(re.finditer(r'"operation"\s*:\s*(?=\{(?![{%#]))', text))):
+        start = m.end()
+        end = spans.get(start)
+        if end is None:
+            continue
+        obj = text[start:end]
+        try:
+            op, tokens = _parse_jinja_fragment(obj)
+        except ValueError:
+            op = None
+        if isinstance(op, dict) and ("operation-type" in op or "type" in op):
+            if not _convert_operation(op, issues, skipped, "", ""):
+                task = max((s for s in starts if s < m.start() and spans[s] > end), default=None)
+                if task is not None:
+                    tail = re.match(r"\s*,", text[spans[task]:])
+                    if tail:
+                        text = text[:task] + text[spans[task] + tail.end():]
+                    else:
+                        head = re.search(r",\s*$", text[:task])
+                        cut = head.start() if head else task
+                        text = text[:cut] + text[spans[task]:]
+                continue
+            line_start = text.rfind("\n", 0, start) + 1
+            indent = text[line_start:start]
+            indent = indent[:len(indent) - len(indent.lstrip())]
+            first_key = re.match(r"\{\s*\n([ \t]*)", obj)
+            step = len(first_key.group(1)) - len(indent) if first_key else 4
+            rendered = _jinja_restore(json.dumps(op, indent=max(step, 1)), tokens)
+            text = text[:start] + rendered.replace("\n", "\n" + indent) + text[end:]
+        elif op is None:
+            converted = re.sub(r'"max-num-segments"(\s*:)', r'"max-segments"\1', obj)
+            for old_op, new_op in _OP_MAP.items():
+                if old_op != new_op:
+                    converted = re.sub(rf'("operation-type"\s*:\s*"){re.escape(old_op)}(")', rf"\1{new_op}\2", converted)
+            text = text[:start] + converted + text[end:]
+    return text
+
+
 def _is_opensearch_body(body):
     """A search body written in OpenSearch DSL: a dict whose `query`, if it has one, is an object.
 
@@ -739,6 +933,16 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     if op_type == "create-index" and "settings" in op:
         del op["settings"]
         issues.append("create-collection: OpenSearch index settings dropped, Solr does not read them")
+
+    if op_type in ("delete-index", "create-index"):
+        setup = _setup_operation(op_type)
+        if setup:
+            op.update(setup)
+
+    # A search paged with pages / results-per-page is OpenSearch Benchmark's scroll: Solr pages with a cursor
+    if op_type == "search" and "pages" in op and _is_opensearch_body(op.get("body")):
+        _convert_scroll(op)
+        return True
 
     # Translate search body from OpenSearch DSL to Solr JSON DSL
     if op_type in ("search", "paginated-search", "scroll-search"):
@@ -880,17 +1084,22 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
                     continue
                 op = item.get("operation")
                 if isinstance(op, str):
-                    new_op = _OP_MAP.get(op)
-                    if new_op and new_op != op:
-                        item["operation"] = new_op
+                    setup = _setup_operation(op)
+                    if setup:
+                        item["operation"] = setup
+                    else:
+                        new_op = _OP_MAP.get(op)
+                        if new_op and new_op != op:
+                            item["operation"] = new_op
                 elif isinstance(op, dict):
                     _convert_operation(op, issues, skipped, "", "")
             return _serialise_jinja_fragment(ops_list, tokens, wrap_array=True)
         except ValueError:
             # Complex Jinja2 — fall back to text substitution for known op-type strings
-            result = _convert_merge_wait_text(raw)
+            result = _convert_operations_text(raw, issues, skipped)
             # the parsed path renames this key in _convert_operation; do the same here
             result = re.sub(r'"max-num-segments"(\s*:)', r'"max-segments"\1', result)
+            result = _setup_text(result)
             for old_op, new_op in _OP_MAP.items():
                 if old_op != new_op:
                     result = re.sub(
