@@ -128,6 +128,30 @@ Polls the Solr node metrics API until no active merge operations remain across a
 | `retry-wait-period` | `2.0` | Seconds between polling attempts |
 | `max-wait-seconds` | `3600` | Maximum seconds to wait before giving up |
 
+### collection-metrics
+
+```json
+{ "operation-type": "collection-metrics", "collection": "geonames" }
+```
+
+Requests the collection's metrics from the [Metrics API](https://solr.apache.org/guide/solr/latest/deployment-guide/metrics-reporting.html#metrics-api), `/solr/admin/metrics?collection=<name>`, and times the request. The API answers in Prometheus text, so the response is not parsed; an error status fails the task.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `collection` | (every collection on the node) | Collection to filter on; without one, or with `_all`, every collection on the node the client is connected to, and the node's own metrics. The filter applies in SolrCloud mode only |
+
+A named collection that Solr has no metrics for, such as one that does not exist, is answered with an empty body and fails the task.
+
+A `condition` is refused: it compares a value in a JSON document, which the Metrics API does not return. To wait for merges to finish, use `wait-for-merges`.
+
+### node-metrics
+
+```json
+{ "operation-type": "node-metrics" }
+```
+
+Requests every metric of the node the client is connected to, `/solr/admin/metrics`, and times the request. Other nodes of a cluster answer on their own address.
+
 ### paginated-search
 
 ```json

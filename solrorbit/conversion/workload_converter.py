@@ -209,6 +209,10 @@ _UNSUPPORTED_OPS = {
 }
 
 # Solr calls an aggregation a facet: an operation named with the separate token `agg` is renamed
+# Operations whose upstream names say index or node statistics: Solr has collections, and the Metrics API they read answers in
+# Prometheus text, not the statistics JSON. Renamed with their ``<name>_*`` parameters, like the operations named after agg.
+_METRICS_OPERATIONS = {"index-stats": "collection-metrics", "node-stats": "node-metrics"}
+
 _AGG_TOKEN = re.compile(r"(?<![A-Za-z0-9])agg(?![A-Za-z0-9])")
 _renamed_operations = {}
 
@@ -353,6 +357,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
           - ``skipped``: list of operation names that were removed (unsupported ops)
     """
     _renamed_operations.clear()
+    _renamed_operations.update(_METRICS_OPERATIONS)
     _setup.update(collection=None, shards=1, replicas=1)
     issues = []
     skipped = []
