@@ -1180,7 +1180,6 @@ class TestScrollConversion(unittest.TestCase):
         _convert_operation(op, [], [], "", "")
         self.assertEqual("search", op["operation-type"])
 
-
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
 
