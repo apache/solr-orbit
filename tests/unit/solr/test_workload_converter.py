@@ -1121,6 +1121,14 @@ class TestScrollConversion(unittest.TestCase):
     def test_a_sort_already_ending_with_the_key_is_left_alone(self):
         self.assertEqual("id desc", self._op(body={"query": {"match_all": {}}, "sort": [{"id": "desc"}]})["sort"])
 
+    def test_the_doc_sort_is_dropped_because_a_cursor_cannot_use_index_order(self):
+        for sort in (["_doc"], [{"_doc": "asc"}], "_doc", {"_doc": {"order": "asc"}}):
+            self.assertEqual("id asc", self._op(body={"query": {"match_all": {}}, "sort": sort})["sort"], sort)
+
+    def test_the_other_clauses_of_a_sort_with_doc_are_kept(self):
+        op = self._op(body={"query": {"match_all": {}}, "sort": [{"population": "desc"}, "_doc"]})
+        self.assertEqual("population desc,id asc", op["sort"])
+
     def test_a_search_without_pages_is_not_a_scroll(self):
         op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
         _convert_operation(op, [], [], "", "")

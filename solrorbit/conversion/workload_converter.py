@@ -750,6 +750,21 @@ def _convert_merge_wait_text(text: str) -> str:
     return _MERGE_WAIT_OBJECT.sub(replace, text)
 
 
+def _without_doc_order(body: dict) -> dict:
+    """*body* without the ``_doc`` clauses of its sort: Solr refuses a cursor over its internal document order."""
+    if "sort" not in body:
+        return body
+    clauses = body["sort"] if isinstance(body["sort"], list) else [body["sort"]]
+    kept = []
+    for clause in clauses:
+        if isinstance(clause, dict):
+            clause = {field: order for field, order in clause.items() if field != "_doc"}
+        if clause != "_doc" and clause != {}:
+            kept.append(clause)
+    body = {key: value for key, value in body.items() if key != "sort"}
+    return dict(body, sort=kept) if kept else body
+
+
 def _convert_scroll(op: dict) -> None:
     """
     Rewrite a search with ``pages`` as a ``paginated-search``, which pages with Solr's cursorMark.
@@ -757,9 +772,10 @@ def _convert_scroll(op: dict) -> None:
     The query becomes ``q`` (and its filters ``fq``); no ``fl`` is set, so every stored field comes back as OpenSearch
     returns ``_source``. A cursor needs a sort ending with the uniqueKey: upstream's sort gets ``id asc`` appended, and a
     search without one is sorted by ``id asc``. OpenSearch's scroll orders by score and then index order, which a cursor
-    cannot use (``_docid_`` is refused).
+    cannot use (``_docid_`` is refused). The ``_doc`` sort, OpenSearch's cheapest way to scroll, is the same index
+    order, so it is dropped and the scroll is ordered by the key.
     """
-    body = op.pop("body")
+    body = _without_doc_order(op.pop("body"))
     translated = translate_to_solr_json_dsl(body)
     op["operation-type"] = "paginated-search"
     op["q"] = translated["query"]
