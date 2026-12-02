@@ -1180,3 +1180,57 @@ class TestScrollConversion(unittest.TestCase):
         _convert_operation(op, [], [], "", "")
         self.assertEqual("search", op["operation-type"])
 
+
+class TestInertKeys(unittest.TestCase):
+    def _drop(self, text):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        with open(os.path.join(out, "w.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        wc._drop_inert_keys(out)
+        with open(os.path.join(out, "w.json"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_comment_key_is_removed_wherever_it_stands(self):
+        first = self._drop('{"#COMMENT": "note", "a": 1, "b": 2}')
+        last = self._drop('{"a": 1, "b": 2, "#COMMENT": "note"}')
+        self.assertEqual({"a": 1, "b": 2}, json.loads(first))
+        self.assertEqual({"a": 1, "b": 2}, json.loads(last))
+
+    def test_the_top_level_data_url_is_removed(self):
+        self.assertEqual({"version": 2, "corpora": []},
+                         json.loads(self._drop('{"version": 2, "data-url": "https://example.org/c", "corpora": []}')))
+
+    def test_text_without_one_is_untouched(self):
+        text = '{"a": "#COMMENT is not a key here", "b": 2}'
+        self.assertEqual(text, self._drop(text))
+
+
+class TestDescriptions(unittest.TestCase):
+    def test_a_description_says_solr_and_nothing_else_changes(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        text = ('{"description": "queries OpenSearch while indexing, \\"OpenSearch\\" twice", '
+                '"name": "OpenSearch stays", "other": "OpenSearchy"}')
+        with open(os.path.join(out, "w.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        wc._name_solr_in_descriptions(out)
+        with open(os.path.join(out, "w.json"), encoding="utf-8") as f:
+            read = json.load(f)
+        self.assertEqual('queries Solr while indexing, "Solr" twice', read["description"])
+        self.assertEqual("OpenSearch stays", read["name"])
+        self.assertEqual("OpenSearchy", read["other"])
+
+    def test_a_converted_workload_has_no_data_url_and_says_solr(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src, dst = os.path.join(tmpdir, "w"), os.path.join(tmpdir, "out")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": [], "data-url": "https://example.org/c"}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{"name": "default", "description": "queries OpenSearch", "schedule": []}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                self.assertIn("queries Solr", f.read())
+            with open(os.path.join(dst, "workload.json")) as f:
+                self.assertNotIn("data-url", f.read())

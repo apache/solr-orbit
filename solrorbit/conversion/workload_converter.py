@@ -410,6 +410,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
     _rename_operation_references(output_dir, _renamed_operations)
+    _drop_inert_keys(output_dir)
+    _name_solr_in_descriptions(output_dir)
 
     # --- Write CONVERTED.md marker ---
     _write_converted_marker(output_dir, source_dir, skipped, issues)
@@ -668,6 +670,43 @@ def _find_operation(workload, op_name):
         if isinstance(op, dict) and op.get("name") == op_name:
             return op
     return None
+
+
+_DESCRIPTION = re.compile(r'("description"\s*:\s*")((?:[^"\\]|\\.)*)(")')
+
+
+def _name_solr_in_descriptions(output_dir: str):
+    """Say Solr where a workload's or a procedure's description says OpenSearch (the wording is otherwise upstream's)."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _DESCRIPTION.sub(lambda m: m.group(1) + re.sub(r"\bOpenSearch\b", "Solr", m.group(2)) + m.group(3), text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+
+
+_INERT_KEY = re.compile(r'"(?:#COMMENT|data-url)"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*|,\s*"(?:#COMMENT|data-url)"\s*:\s*"(?:[^"\\]|\\.)*"')
+
+
+def _drop_inert_keys(output_dir: str):
+    """Remove the keys upstream writes that nothing in solr-orbit reads: ``"#COMMENT"`` in tasks and corpora, and ``"data-url"``
+    at the top of a workload (the corpora carry their own ``base-url``)."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _INERT_KEY.sub("", text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
 
 
 def _has_auto_date_histogram(aggs: dict) -> bool:
