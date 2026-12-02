@@ -25,6 +25,7 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `avg` / `sum` / `min` / `max` aggregations | Converted to Solr function query stats |
 | `stats` aggregations | Converted to four function facets, `<name>_min`, `<name>_max`, `<name>_sum` and `<name>_avg` |
 | Operation names with the token `agg` | Renamed to `facet` (`country_agg_cached` → `country_facet_cached`), along with the test procedures that schedule them, their `<name>_*` parameters and the keys `workload.py` registers value sources under; test procedure names are kept |
+| `index-stats` and `node-stats` | Renamed `collection-metrics` and `node-metrics`, together with their `<name>_*` parameters (`index_stats_iterations` becomes `collection_metrics_iterations`) |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
 | `cluster-health` | Kept, with `index` renamed to `collection`; Solr Orbit's runner waits for the collection's health in CLUSTERSTATUS |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |

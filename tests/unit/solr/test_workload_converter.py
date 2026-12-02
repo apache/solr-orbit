@@ -1180,3 +1180,60 @@ class TestScrollConversion(unittest.TestCase):
         _convert_operation(op, [], [], "", "")
         self.assertEqual("search", op["operation-type"])
 
+class TestMetricsOperationNames(unittest.TestCase):
+    """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
+
+    PROCEDURES = """[
+  {
+    "name": "default",
+    "schedule": [
+      {
+        "operation": "index-stats",
+        "iterations": {{ index_stats_iterations or iterations | default(1000) | tojson }},
+        "clients": {{ index_stats_search_clients or search_clients | default(1) }}
+      },
+      {
+        "operation": "node-stats",
+        "iterations": {{ node_stats_iterations or iterations | default(1000) | tojson }}
+      },
+      {
+        "name": "named",
+        "operation": {"operation-type": "index-stats", "index": "geonames"}
+      }
+    ]
+  }
+]"""
+
+    def _convert(self):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(self.PROCEDURES)
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                return f.read()
+
+    def test_the_bare_names_and_the_operation_types_are_renamed(self):
+        out = self._convert()
+        self.assertIn('"operation": "collection-metrics"', out)
+        self.assertIn('"operation": "node-metrics"', out)
+        self.assertIn('"operation-type": "collection-metrics"', out)
+        self.assertNotIn("index-stats", out)
+        self.assertNotIn("node-stats", out)
+
+    def test_the_parameters_are_renamed_with_them(self):
+        out = self._convert()
+        self.assertIn("collection_metrics_iterations", out)
+        self.assertIn("collection_metrics_search_clients", out)
+        self.assertIn("node_metrics_iterations", out)
+        self.assertNotIn("index_stats", out)
+        self.assertNotIn("node_stats", out)
+
+    def test_a_merge_wait_is_still_a_wait_for_merges(self):
+        op = {"name": "wait-until-merges-finish", "operation-type": "index-stats", "index": "_all",
+              "condition": {"path": "_all.total.merges.current", "expected-value": 0}}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("wait-for-merges", op["operation-type"])
