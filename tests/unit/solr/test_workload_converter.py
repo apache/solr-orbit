@@ -29,8 +29,6 @@ from solrorbit.conversion.workload_converter import (
     _convert_merge_wait_text,
     _convert_operations_text,
     _convert_operation,
-    _setup_in_place,
-    _setup_text,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -783,34 +781,6 @@ class TestHistogramBounds(unittest.TestCase):
         self.assertEqual(("2015-01-01T00:00:00Z", "2016-01-01T00:00:00Z"), (facet["start"], facet["end"]))
 
 
-class TestBareOperationNames(unittest.TestCase):
-    """A task that names a built-in operation by its type alone takes the Solr name."""
-
-    def test_a_parsed_fragment_renames_index_stats_in_every_task(self):
-        procedures = [{"name": "p", "schedule": [
-            {"operation": "index-stats", "iterations": 5},
-            {"parallel": {"tasks": [{"operation": "index-stats"}, {"operation": "node-stats"}]}},
-        ]}]
-        _setup_in_place(procedures)
-        schedule = procedures[0]["schedule"]
-        self.assertEqual("collection-metrics", schedule[0]["operation"])
-        self.assertEqual(["collection-metrics", "node-metrics"], [t["operation"] for t in schedule[1]["parallel"]["tasks"]])
-
-    def test_a_fragment_jinja_keeps_from_parsing_is_renamed_in_text(self):
-        text = '{"operation": "index-stats", "iterations": {{ n | default(5) }}}, {"operation": "node-stats"}'
-        self.assertEqual(
-            '{"operation": "collection-metrics", "iterations": {{ n | default(5) }}}, {"operation": "node-metrics"}',
-            _setup_text(text))
-
-    def test_the_operation_type_key_is_not_a_bare_name(self):
-        self.assertEqual('{"operation-type": "index-stats"}', _setup_text('{"operation-type": "index-stats"}'))
-
-    def test_node_stats_as_an_operation_type_takes_the_solr_name(self):
-        op = {"name": "node-stats", "operation-type": "node-stats"}
-        _convert_operation(op, [], [], "", "")
-        self.assertEqual("node-metrics", op["operation-type"])
-
-
 class TestMergeWaitConversion(unittest.TestCase):
     """Tests for OpenSearch's index-stats merge wait becoming Solr's wait-for-merges."""
 
@@ -835,17 +805,16 @@ class TestMergeWaitConversion(unittest.TestCase):
             "include-in-reporting": False,
         }, op)
 
-    def test_convert_operation_renames_other_index_stats_to_collection_metrics(self):
-        op = {"name": "index-stats", "operation-type": "index-stats", "index": "geonames"}
+    def test_convert_operation_leaves_other_index_stats_alone(self):
+        op = {"name": "index-stats", "operation-type": "index-stats"}
         _convert_operation(op, [], [], "", "")
-        self.assertEqual("collection-metrics", op["operation-type"])
-        self.assertEqual("geonames", op["collection"])
+        self.assertEqual("index-stats", op["operation-type"])
 
     def test_convert_operation_leaves_another_condition_path_alone(self):
         op = self._osb_merge_wait()
         op["condition"]["path"] = "_all.total.docs.count"
         _convert_operation(op, [], [], "", "")
-        self.assertEqual("collection-metrics", op["operation-type"])
+        self.assertEqual("index-stats", op["operation-type"])
 
     def test_text_conversion_of_a_jinja_fragment(self):
         raw = """{
@@ -1172,3 +1141,100 @@ class TestSetupStepsForm(unittest.TestCase):
         out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
         self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])
         self.assertIn('"operation": "refresh"', out["test_procedures/default.json"])
+
+
+class TestScrollConversion(unittest.TestCase):
+    """A search with pages, OpenSearch Benchmark's scroll, becomes a paginated-search that pages with a cursor."""
+
+    def _op(self, **extra):
+        op = dict({"name": "scroll", "operation-type": "search", "pages": 25, "results-per-page": 1000,
+                   "body": {"query": {"match_all": {}}}}, **extra)
+        _convert_operation(op, [], [], "", "")
+        return op
+
+    def test_a_scroll_over_match_all(self):
+        self.assertEqual({"name": "scroll", "operation-type": "paginated-search", "pages": 25, "results-per-page": 1000,
+                          "q": "*:*", "sort": "id asc"}, self._op())
+
+    def test_no_fl_so_whole_documents_come_back(self):
+        self.assertNotIn("fl", self._op())
+
+    def test_upstream_sort_and_filters_are_kept_with_the_key_last(self):
+        op = self._op(body={"query": {"bool": {"filter": [{"range": {"population": {"gte": 5}}}]}}, "sort": [{"population": "desc"}]})
+        self.assertEqual("population desc,id asc", op["sort"])
+        self.assertEqual(["population:[5 TO *]"], op["fq"])
+
+    def test_a_sort_already_ending_with_the_key_is_left_alone(self):
+        self.assertEqual("id desc", self._op(body={"query": {"match_all": {}}, "sort": [{"id": "desc"}]})["sort"])
+
+    def test_the_doc_sort_is_dropped_because_a_cursor_cannot_use_index_order(self):
+        for sort in (["_doc"], [{"_doc": "asc"}], "_doc", {"_doc": {"order": "asc"}}):
+            self.assertEqual("id asc", self._op(body={"query": {"match_all": {}}, "sort": sort})["sort"], sort)
+
+    def test_the_other_clauses_of_a_sort_with_doc_are_kept(self):
+        op = self._op(body={"query": {"match_all": {}}, "sort": [{"population": "desc"}, "_doc"]})
+        self.assertEqual("population desc,id asc", op["sort"])
+
+    def test_a_search_without_pages_is_not_a_scroll(self):
+        op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("search", op["operation-type"])
+
+
+class TestMetricsOperationNames(unittest.TestCase):
+    """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
+
+    PROCEDURES = """[
+  {
+    "name": "default",
+    "schedule": [
+      {
+        "operation": "index-stats",
+        "iterations": {{ index_stats_iterations or iterations | default(1000) | tojson }},
+        "clients": {{ index_stats_search_clients or search_clients | default(1) }}
+      },
+      {
+        "operation": "node-stats",
+        "iterations": {{ node_stats_iterations or iterations | default(1000) | tojson }}
+      },
+      {
+        "name": "named",
+        "operation": {"operation-type": "index-stats", "index": "geonames"}
+      }
+    ]
+  }
+]"""
+
+    def _convert(self):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(self.PROCEDURES)
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                return f.read()
+
+    def test_the_bare_names_and_the_operation_types_are_renamed(self):
+        out = self._convert()
+        self.assertIn('"operation": "collection-metrics"', out)
+        self.assertIn('"operation": "node-metrics"', out)
+        self.assertIn('"operation-type": "collection-metrics"', out)
+        self.assertNotIn("index-stats", out)
+        self.assertNotIn("node-stats", out)
+
+    def test_the_parameters_are_renamed_with_them(self):
+        out = self._convert()
+        self.assertIn("collection_metrics_iterations", out)
+        self.assertIn("collection_metrics_search_clients", out)
+        self.assertIn("node_metrics_iterations", out)
+        self.assertNotIn("index_stats", out)
+        self.assertNotIn("node_stats", out)
+
+    def test_a_merge_wait_is_still_a_wait_for_merges(self):
+        op = {"name": "wait-until-merges-finish", "operation-type": "index-stats", "index": "_all",
+              "condition": {"path": "_all.total.merges.current", "expected-value": 0}}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("wait-for-merges", op["operation-type"])

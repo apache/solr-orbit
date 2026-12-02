@@ -183,8 +183,6 @@ _OP_MAP = {
     "force-merge": "optimize",
     "create-index": "create-collection",
     "delete-index": "delete-collection",
-    "index-stats": "collection-metrics",
-    "node-stats": "node-metrics",
     "raw-request": "raw-request",
     "sleep": "sleep",
 }
@@ -211,6 +209,10 @@ _UNSUPPORTED_OPS = {
 }
 
 # Solr calls an aggregation a facet: an operation named with the separate token `agg` is renamed
+# Operations whose upstream names say index or node statistics: Solr has collections, and the Metrics API they read answers in
+# Prometheus text, not the statistics JSON. Renamed with their ``<name>_*`` parameters, like the operations named after agg.
+_METRICS_OPERATIONS = {"index-stats": "collection-metrics", "node-stats": "node-metrics"}
+
 _AGG_TOKEN = re.compile(r"(?<![A-Za-z0-9])agg(?![A-Za-z0-9])")
 _renamed_operations = {}
 
@@ -251,14 +253,8 @@ def _setup_operation(op_type: str):
     return None
 
 
-# Built-in operations a task names by their type alone ("operation": "index-stats"), with the name solr-orbit gives them.
-_BARE_OPERATION = {"index-stats": "collection-metrics", "node-stats": "node-metrics"}
-
-
 def _setup_text(text: str) -> str:
-    """Text form of _setup_in_place, for a fragment Jinja2 keeps from being parsed: a bare refresh, delete-index or renamed built-in."""
-    for old_name, new_name in _BARE_OPERATION.items():
-        text = re.sub(rf'("operation"\s*:\s*"){re.escape(old_name)}(")', rf"\1{new_name}\2", text)
+    """Text form of _setup_in_place, for a fragment Jinja2 keeps from being parsed: a bare refresh or delete-index."""
     for name in ("refresh", "delete-index"):
         setup = _setup_operation(name)
         if setup:
@@ -268,15 +264,13 @@ def _setup_text(text: str) -> str:
 
 
 def _setup_in_place(node):
-    """Replace setup steps and renamed built-ins written as a bare operation name ("operation": "refresh") inside a parsed fragment."""
+    """Replace setup steps written as a bare operation name ("operation": "refresh") inside a parsed fragment."""
     if isinstance(node, list):
         for item in node:
             _setup_in_place(item)
     elif isinstance(node, dict):
         op = node.get("operation")
-        if isinstance(op, str) and op in _BARE_OPERATION:
-            node["operation"] = _BARE_OPERATION[op]
-        elif isinstance(op, str):
+        if isinstance(op, str):
             replacement = _setup_operation(op)
             if replacement:
                 node["operation"] = replacement
@@ -363,6 +357,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
           - ``skipped``: list of operation names that were removed (unsupported ops)
     """
     _renamed_operations.clear()
+    _renamed_operations.update(_METRICS_OPERATIONS)
     _setup.update(collection=None, shards=1, replicas=1)
     issues = []
     skipped = []
@@ -760,6 +755,42 @@ def _convert_merge_wait_text(text: str) -> str:
     return _MERGE_WAIT_OBJECT.sub(replace, text)
 
 
+def _without_doc_order(body: dict) -> dict:
+    """*body* without the ``_doc`` clauses of its sort: Solr refuses a cursor over its internal document order."""
+    if "sort" not in body:
+        return body
+    clauses = body["sort"] if isinstance(body["sort"], list) else [body["sort"]]
+    kept = []
+    for clause in clauses:
+        if isinstance(clause, dict):
+            clause = {field: order for field, order in clause.items() if field != "_doc"}
+        if clause != "_doc" and clause != {}:
+            kept.append(clause)
+    body = {key: value for key, value in body.items() if key != "sort"}
+    return dict(body, sort=kept) if kept else body
+
+
+def _convert_scroll(op: dict) -> None:
+    """
+    Rewrite a search with ``pages`` as a ``paginated-search``, which pages with Solr's cursorMark.
+
+    The query becomes ``q`` (and its filters ``fq``); no ``fl`` is set, so every stored field comes back as OpenSearch
+    returns ``_source``. A cursor needs a sort ending with the uniqueKey: upstream's sort gets ``id asc`` appended, and a
+    search without one is sorted by ``id asc``. OpenSearch's scroll orders by score and then index order, which a cursor
+    cannot use (``_docid_`` is refused). The ``_doc`` sort, OpenSearch's cheapest way to scroll, is the same index
+    order, so it is dropped and the scroll is ordered by the key.
+    """
+    body = _without_doc_order(op.pop("body"))
+    translated = translate_to_solr_json_dsl(body)
+    op["operation-type"] = "paginated-search"
+    op["q"] = translated["query"]
+    if translated.get("filter"):
+        op["fq"] = translated["filter"]
+    sort = translated.get("sort")
+    op["sort"] = "id asc" if not sort else (sort if re.search(r"(^|,)\s*id\s+(asc|desc)\s*$", sort) else sort + ",id asc")
+    if "index" in op:
+        op["collection"] = op.pop("index")
+
 def _object_spans(text: str) -> dict:
     """Start -> end of every JSON object in *text*, skipping strings and Jinja2 tags ({{ }}, {% %}, {# #})."""
     spans, stack, i, n = {}, [], 0, len(text)
@@ -907,6 +938,11 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         setup = _setup_operation(op_type)
         if setup:
             op.update(setup)
+
+    # A search paged with pages / results-per-page is OpenSearch Benchmark's scroll: Solr pages with a cursor
+    if op_type == "search" and "pages" in op and _is_opensearch_body(op.get("body")):
+        _convert_scroll(op)
+        return True
 
     # Translate search body from OpenSearch DSL to Solr JSON DSL
     if op_type in ("search", "paginated-search", "scroll-search"):
