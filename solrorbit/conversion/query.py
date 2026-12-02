@@ -25,6 +25,7 @@ IMPORTANT: This module should ONLY be used when converting OpenSearch workloads.
 Native Solr workloads should not go through this translation layer.
 """
 
+import contextvars
 import logging
 import math
 import re
@@ -259,6 +260,8 @@ def _translate_query_node(node: dict, fq_list: list = None, root: bool = False) 
         return " ".join(parts) if parts else "*:*"
 
     # Unknown / untranslatable query node
+    if _strict.get():
+        raise UntranslatableError("query type %s has no Solr translation" % list(node.keys()))
     logger.warning(
         "Cannot translate OpenSearch query type '%s' to Solr syntax. "
         "Falling back to q=*:* (results may not match workload intent). "
@@ -447,7 +450,16 @@ def _function_score_to_func(fs: dict):
     return "max(div(sub(%r,%s),%r),0)" % (s_lin, d, s_lin)
 
 
-def translate_to_solr_json_dsl(body: dict) -> dict:
+class UntranslatableError(ValueError):
+    """A body holds a form that has no Solr translation yet (raised in strict mode only)."""
+
+
+# Set for the length of one translate_to_solr_json_dsl call, so that the recursive helpers need no extra parameter
+# and every other caller keeps the lenient behaviour.
+_strict = contextvars.ContextVar("solr_orbit_translate_strict", default=False)
+
+
+def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
     """
     Translate an OpenSearch query body to Solr JSON Query DSL format.
 
@@ -457,6 +469,9 @@ def translate_to_solr_json_dsl(body: dict) -> dict:
 
     Args:
         body: OpenSearch query body dict (may contain "query", "aggs", "size", "sort")
+        strict: raise ``UntranslatableError`` for a query type or aggregation with no translation, instead of
+                falling back to ``*:*`` or dropping the aggregation (which leaves an operation that measures
+                something else).
 
     Returns:
         Solr JSON Query DSL dict with keys:
@@ -466,6 +481,14 @@ def translate_to_solr_json_dsl(body: dict) -> dict:
           - ``sort``: sort string (omitted if not specified)
           - ``facet``: Solr JSON Facet API dict (omitted if no aggregations)
     """
+    token = _strict.set(strict)
+    try:
+        return _translate_to_solr_json_dsl(body)
+    finally:
+        _strict.reset(token)
+
+
+def _translate_to_solr_json_dsl(body: dict) -> dict:
     if not body or not isinstance(body, dict):
         return {"query": "*:*"}
 
@@ -872,6 +895,8 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
         return f"countvals({field})"
 
     agg_type = next(iter(agg_def), "unknown")
+    if _strict.get():
+        raise UntranslatableError("aggregation type '%s' (name='%s') has no Solr translation" % (agg_type, agg_name))
     logger.warning(
         "Unsupported aggregation type '%s' (name='%s') — skipping in Solr conversion.",
         agg_type, agg_name,

@@ -410,6 +410,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
     _rename_operation_references(output_dir, _renamed_operations)
+    _adapt_workload_py(output_dir)
 
     # --- Write CONVERTED.md marker ---
     _write_converted_marker(output_dir, source_dir, skipped, issues)
@@ -668,6 +669,31 @@ def _find_operation(workload, op_name):
         if isinstance(op, dict) and op.get("name") == op_name:
             return op
     return None
+
+
+_ADAPTER_MARKER = "# --- Added by `solr-orbit convert-workload`"
+_ADAPTER_TEXT = '''
+
+# --- Added by `solr-orbit convert-workload` ---------------------------------------------------------
+# The parameter sources above build their search bodies in OpenSearch's query DSL when they are called.
+# This wraps register() so that each body is translated to Solr's JSON Request API before it is sent.
+from solrorbit.conversion.adapter import wrap_register as _wrap_register  # noqa: E402
+
+register = _wrap_register(register)
+'''
+
+
+def _adapt_workload_py(output_dir: str):
+    """Append the translation of parameter-source bodies to a copied workload.py that registers any."""
+    path = os.path.join(output_dir, "workload.py")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if "register_param_source(" not in text or _ADAPTER_MARKER in text:
+        return
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text.rstrip("\n") + "\n" + _ADAPTER_TEXT)
 
 
 def _has_auto_date_histogram(aggs: dict) -> bool:
