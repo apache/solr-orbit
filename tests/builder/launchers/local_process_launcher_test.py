@@ -158,3 +158,26 @@ class LocalProcessLauncherTests(TestCase):
         with mock.patch("builtins.open", mo):
             is_pid_file_ready = self.launcher._is_pid_file_available("fake")
             self.assertEqual(is_pid_file_ready, True)
+
+    def _start_command(self, version):
+        if version is not None:
+            self.cluster_config.variables["distribution"] = {"version": version}
+        with mock.patch.object(self.launcher, "_get_pid_from_file", return_value=1234):
+            self.launcher._start_process(self.host, "/solr", {"SOLR_PORT": "8983"})
+        return self.shell_executor.execute.call_args[0][1].split()
+
+    def test_solr_9_uses_short_cloud_flag(self):
+        # Solr 9.0-9.6 reject --cloud; -c works on every 9.x
+        cmd = self._start_command("9.0.0")
+        self.assertIn("-c", cmd)
+        self.assertNotIn("--cloud", cmd)
+
+    def test_unknown_version_uses_short_cloud_flag(self):
+        cmd = self._start_command(None)
+        self.assertIn("-c", cmd)
+        self.assertNotIn("--cloud", cmd)
+
+    def test_solr_10_has_no_cloud_flag(self):
+        cmd = self._start_command("10.0.0")
+        self.assertNotIn("-c", cmd)
+        self.assertNotIn("--cloud", cmd)
