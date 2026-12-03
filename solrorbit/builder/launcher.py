@@ -235,13 +235,13 @@ class ProcessLauncher:
         cmd = [io.escape_path(os.path.join(".", "bin", "solr"))]
 
         # Solr startup command varies by version:
-        # - Solr 9.x: requires --cloud flag for SolrCloud mode
+        # - Solr 9.x: requires -c for SolrCloud mode (9.0-9.6 do not accept --cloud)
         # - Solr 10.x+: just "start" enables SolrCloud mode with embedded ZooKeeper by default
         # The bin/solr script handles daemonization and PID file creation
         cmd.append("start")
         cmd += ["-p", env.get("SOLR_PORT", "8983")]
 
-        # Determine if we need --cloud flag based on version
+        # Determine if we need -c (cloud) flag based on version
         if distribution_version:
             # Extract major version (handle formats like "9.10.1", "10.0.0-SNAPSHOT", "11.0.0-SNAPSHOT")
             version_parts = distribution_version.split("-")[0].split(".")
@@ -249,14 +249,14 @@ class ProcessLauncher:
                 try:
                     major_version = int(version_parts[0])
                     if major_version < 10:
-                        # Solr 9.x and earlier require --cloud flag
-                        cmd.append("--cloud")
-                        logging.info("Using --cloud flag for Solr %s", distribution_version)
+                        # Solr 9.x and earlier require -c (accepted by every 9.x; --cloud only from 9.7)
+                        cmd.append("-c")
+                        logging.info("Using -c (cloud) flag for Solr %s", distribution_version)
                     else:
                         logging.info("Solr %s uses embedded cloud mode by default", distribution_version)
                 except (ValueError, IndexError):
                     # If we can't parse version, assume newer Solr (no flag)
-                    logging.warning("Could not parse Solr version from '%s', assuming 10.x+ (no --cloud flag)",
+                    logging.warning("Could not parse Solr version from '%s', assuming 10.x+ (no -c flag)",
                                   distribution_version)
 
         ret = ProcessLauncher._run_subprocess(command_line=" ".join(cmd), env=env)
