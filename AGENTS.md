@@ -101,6 +101,10 @@ Workloads must be in Solr format. Use `solr-orbit convert-workload` to convert f
 OpenSearch Benchmark format. Workloads can be loaded from a local path (`--workload-path`)
 or from a git workload repository (`--workload-repository`).
 
+### The converter and the runtime
+
+`solrorbit/conversion/` and `convert-workload` may know OpenSearch Benchmark. The runners, the loader, the parameter sources and the shipped workloads speak Solr only: nothing translates an OpenSearch request while a benchmark runs. Name a new operation in Solr terms, and put the comparison with OpenSearch in the pull request description, not in a code comment.
+
 ### Pipeline Execution Flow
 
 1. **Prepare** — Load workload, configure metrics store
