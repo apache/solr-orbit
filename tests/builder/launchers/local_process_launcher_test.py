@@ -158,3 +158,22 @@ class LocalProcessLauncherTests(TestCase):
         with mock.patch("builtins.open", mo):
             is_pid_file_ready = self.launcher._is_pid_file_available("fake")
             self.assertEqual(is_pid_file_ready, True)
+
+    def _start_command(self, version):
+        self.cluster_config.variables["distribution"] = {"version": version}
+        self.shell_executor.reset_mock()
+        with mock.patch.object(self.launcher, "_get_pid_from_file", return_value=1234):
+            self.launcher._start_process(self.host, "/solr", {"SOLR_PORT": "8983"})
+        return self.shell_executor.execute.call_args[0][1].split()
+
+    @mock.patch("os.geteuid", return_value=0)
+    def test_root_adds_force_flag(self, _):
+        # bin/solr start refuses to run as root unless a force flag is passed
+        self.assertIn("-force", self._start_command("9.10.1"))
+        self.assertIn("--force", self._start_command("10.0.0"))
+
+    @mock.patch("os.geteuid", return_value=1000)
+    def test_non_root_has_no_force_flag(self, _):
+        cmd = self._start_command("10.0.0")
+        self.assertNotIn("--force", cmd)
+        self.assertNotIn("-force", cmd)
