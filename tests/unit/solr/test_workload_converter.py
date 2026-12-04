@@ -29,6 +29,9 @@ from solrorbit.conversion.workload_converter import (
     _convert_merge_wait_text,
     _convert_operations_text,
     _convert_operation,
+    _convert_rest_loops_text,
+    _convert_task,
+    _rest_loop,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -1365,6 +1368,122 @@ class TestDescriptions(unittest.TestCase):
                 self.assertIn("queries Solr", f.read())
             with open(os.path.join(dst, "workload.json")) as f:
                 self.assertNotIn("data-url", f.read())
+class TestRestLoops(unittest.TestCase):
+    TEXT = """[
+  {
+    "name": "p",
+    "schedule": [
+      {
+        "name": "segment-stats-loop",
+        "operation": {
+          "operation-type": "raw-request",
+          "method": "GET",
+          "path": "/_stats",
+          "request-timeout": 60
+        },
+        "clients": 5,
+        "target-interval": 1,
+        "time-period": {{ default_time_period or time_period | default(300) | tojson }}
+      },
+      {
+        "name": "refresh-loop",
+        "operation": {
+          "operation-type": "raw-request",
+          "method": "POST",
+          "path": "/nyc_taxis/_refresh",
+          "request-timeout": 60
+        },
+        "clients": 1,
+        "target-interval": 1,
+        "time-period": {{ default_time_period or time_period | default(300) | tojson }}
+      },
+      {
+        "name": "other",
+        "operation": {"operation-type": "raw-request", "method": "GET", "path": "/_cat/indices"},
+        "clients": 2,
+        "target-interval": 3
+      }
+    ]
+  }
+]"""
+
+    def test_a_refresh_of_several_collections_or_a_pattern_is_not_taken_for_a_commit_of_one(self):
+        from solrorbit.conversion.workload_converter import _rest_loop
+        for path in ("/logs-*/_refresh", "/a,b/_refresh", "/*/_refresh"):
+            self.assertIsNone(_rest_loop({"operation-type": "raw-request", "method": "POST", "path": path}), path)
+        self.assertIsNotNone(_rest_loop({"operation-type": "raw-request", "method": "POST", "path": "/logs/_refresh"}))
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        wc._setup["collection"] = "nyc_taxis"
+
+    def tearDown(self):
+        self.wc._setup["collection"] = None
+
+    def test_the_stats_call_asks_for_the_cluster_state_of_the_collection(self):
+        op, rate, names = _rest_loop({"operation-type": "raw-request", "method": "GET", "path": "/_stats"})
+        self.assertEqual(("segment-stats-loop", "cluster-status-loop"), names)
+        self.assertEqual({"operation-type": "raw-request", "method": "GET",
+                          "path": "/solr/admin/collections?action=CLUSTERSTATUS&collection=nyc_taxis&wt=json"}, op)
+        self.assertEqual({"clients": 1, "target-interval": 10}, rate)
+
+    def test_without_a_collection_it_asks_for_every_collection(self):
+        self.wc._setup["collection"] = None
+        op, _, _ = _rest_loop({"operation-type": "raw-request", "method": "GET", "path": "/_stats"})
+        self.assertEqual("/solr/admin/collections?action=CLUSTERSTATUS&wt=json", op["path"])
+
+    def test_a_refresh_of_an_index_is_a_commit_of_the_collection(self):
+        op, rate, names = _rest_loop({"operation-type": "raw-request", "method": "POST", "path": "/nyc_taxis/_refresh"})
+        self.assertEqual(("refresh-loop", "commit-loop"), names)
+        self.assertEqual({"operation-type": "commit", "collection": "nyc_taxis"}, op)
+        self.assertEqual({"clients": 1, "target-interval": 30}, rate)
+
+    def test_other_raw_requests_are_not_taken_for_these_loops(self):
+        for method, path in (("GET", "/_cat/indices"), ("POST", "/_refresh"), ("POST", "/_all/_refresh"), ("GET", "/nyc_taxis/_stats"),
+                             ("DELETE", "/nyc_taxis/_refresh")):
+            self.assertIsNone(_rest_loop({"operation-type": "raw-request", "method": method, "path": path}), (method, path))
+        self.assertIsNone(_rest_loop({"operation-type": "search", "method": "GET", "path": "/_stats"}))
+
+    def test_a_procedure_in_text_gets_the_operation_and_the_rate_and_nothing_else_changes(self):
+        issues = []
+        out = _convert_rest_loops_text(self.TEXT, issues)
+        self.assertIn('"path": "/solr/admin/collections?action=CLUSTERSTATUS&collection=nyc_taxis&wt=json"', out)
+        self.assertIn('"operation-type": "commit"', out)
+        self.assertNotIn("request-timeout", out)
+        self.assertEqual(2, out.count("{{ default_time_period or time_period | default(300) | tojson }}"))
+        rendered = out.replace("{{ default_time_period or time_period | default(300) | tojson }}", "300")
+        tasks = json.loads(rendered)[0]["schedule"]
+        self.assertEqual([(1, 10), (1, 30), (2, 3)], [(t["clients"], t["target-interval"]) for t in tasks])
+        self.assertEqual(["cluster-status-loop", "commit-loop", "other"], [t["name"] for t in tasks])
+        self.assertEqual("/_cat/indices", tasks[2]["operation"]["path"])
+        self.assertEqual(2, len(issues))
+
+    def test_a_parsed_procedure_gets_the_same(self):
+        task = {"name": "t", "operation": {"operation-type": "raw-request", "method": "POST", "path": "/c/_refresh"},
+                "clients": 1, "target-interval": 1}
+        issues = []
+        _convert_task(task, {}, "", "", issues, [])
+        self.assertEqual({"operation-type": "commit", "collection": "c"}, task["operation"])
+        self.assertEqual((1, 30), (task["clients"], task["target-interval"]))
+        self.assertEqual("t", task["name"])   # a task that is not the one upstream names keeps its name
+        task = {"name": "refresh-loop", "operation": {"operation-type": "raw-request", "method": "POST", "path": "/c/_refresh"}}
+        _convert_task(task, {}, "", "", [], [])
+        self.assertEqual("commit-loop", task["name"])
+
+    def test_each_rewrite_says_it_is_not_the_same_work(self):
+        issues = []
+        _convert_rest_loops_text(self.TEXT, issues)
+        said = " | ".join(issues)
+        self.assertIn("without the index statistics of the original call", said)
+        self.assertIn("flushes to disk, where the original only reopens the reader", said)
+
+    def test_a_rate_that_is_not_a_plain_number_is_left_and_reported(self):
+        text = '[{"name": "t", "operation": {"operation-type": "raw-request", "method": "GET", "path": "/_stats"}, "clients": {{ n }}, "target-interval": 1}]'
+        issues = []
+        out = _convert_rest_loops_text(text, issues)
+        self.assertIn('"clients": {{ n }}', out)
+        self.assertTrue(any("no plain clients" in i for i in issues))
 
 
 class TestMetricsOperationNames(unittest.TestCase):

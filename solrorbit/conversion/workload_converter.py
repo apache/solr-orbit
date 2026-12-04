@@ -676,6 +676,15 @@ def _convert_task(task, workload, source_dir, output_dir, issues, skipped):
         return
 
     if isinstance(op, dict):
+        loop = _rest_loop(op)
+        if loop:
+            task["operation"] = loop[0]
+            task.update(loop[1])
+            if task.get("name") == loop[2][0]:
+                task["name"] = loop[2][1]
+            issues.append(f"{op.get('method')} {op.get('path')}: written as {_LOOP_NOTES[loop[0]['operation-type']]}, "
+                          f"{loop[1]['clients']} client every {loop[1]['target-interval']} s")
+            return
         _convert_operation(op, issues, skipped, source_dir, output_dir)
         return
 
@@ -895,6 +904,76 @@ def _object_spans(text: str) -> dict:
     return spans
 
 
+# REST calls that a benchmark task repeats on a schedule, with the Solr request that takes their place: the cluster state of
+# the collection for the statistics of every index (CLUSTERSTATUS), and a commit for a refresh. These are lighter or different
+# work than the original, not the same: the state carries no index statistics, and a commit flushes to disk where a refresh
+# only reopens the reader. The task's own clients and interval are replaced with a fixed rate (one client, every 10 s for the
+# state and every 30 s for the commit), and the task takes the name of what it now does.
+_LOOP_NOTES = {
+    "raw-request": "the cluster state, without the index statistics of the original call",
+    "commit": "a commit, which flushes to disk, where the original only reopens the reader",
+}
+
+_REST_LOOPS = [
+    (re.compile(r"GET /_stats"), lambda collection, _m: (
+        {"operation-type": "raw-request", "method": "GET",
+         "path": "/solr/admin/collections?action=CLUSTERSTATUS" + (f"&collection={collection}" if collection else "") + "&wt=json"},
+        {"clients": 1, "target-interval": 10}, ("segment-stats-loop", "cluster-status-loop"))),
+    (re.compile(r"POST /(?P<index>[^/_*,][^/*,]*)/_refresh"), lambda _c, m: (
+        {"operation-type": "commit", "collection": m.group("index")}, {"clients": 1, "target-interval": 30},
+        ("refresh-loop", "commit-loop"))),
+]
+
+
+def _rest_loop(op):
+    """(the operation, the task's clients and interval, the task's upstream and new name) that replace a raw request for
+    one of ``_REST_LOOPS``, or None."""
+    if not isinstance(op, dict) or op.get("operation-type") != "raw-request":
+        return None
+    call = "%s %s" % (str(op.get("method", "GET")).upper(), op.get("path", ""))
+    for pattern, build in _REST_LOOPS:
+        found = pattern.fullmatch(call)
+        if found:
+            return build(_setup["collection"], found)
+    return None
+
+
+def _convert_rest_loops_text(text: str, issues: list) -> str:
+    """Rewrite the tasks of a procedure Jinja2 cannot parse that repeat one of ``_REST_LOOPS``, with their rate."""
+    spans = _object_spans(text)
+    starts = sorted(spans)
+    for m in reversed(list(re.finditer(r'"operation"\s*:\s*(?=\{(?![{%#]))', text))):
+        start = m.end()
+        end = spans.get(start)
+        if end is None:
+            continue
+        try:
+            op, tokens = _parse_jinja_fragment(text[start:end])
+        except ValueError:
+            continue
+        loop = _rest_loop(op)
+        task = max((st for st in starts if st < m.start() and spans[st] > end), default=None)
+        if not loop or task is None:
+            continue
+        new_op, rate, (old_name, new_name) = loop
+        before = re.sub(rf'("name"\s*:\s*"){re.escape(old_name)}(")', rf"\g<1>{new_name}\g<2>", text[task:m.start()], count=1)
+        after = text[end:spans[task]]
+        for key, value in rate.items():
+            after, count = re.subn(rf'("{key}"\s*:\s*)\d+(?:\.\d+)?', rf"\g<1>{value}", after, count=1)
+            if not count:
+                issues.append(f"{op.get('method')} {op.get('path')}: the task has no plain {key} to set to {value}")
+        line_start = text.rfind("\n", 0, start) + 1
+        indent = text[line_start:start]
+        indent = indent[:len(indent) - len(indent.lstrip())]
+        rendered = _jinja_restore(json.dumps(new_op, indent=2), tokens).replace("\n", "\n" + indent)
+        text = text[:task] + before + text[m.start():start] + rendered + after + text[spans[task]:]
+        issues.append(f"{op.get('method')} {op.get('path')}: written as {_LOOP_NOTES[new_op['operation-type']]}, "
+                      f"{rate['clients']} client every {rate['target-interval']} s")
+        spans = _object_spans(text)
+        starts = sorted(spans)
+    return text
+
+
 def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
     """
     Convert every ``"operation": {...}`` object of a fragment Jinja2 keeps from being parsed as JSON.
@@ -904,6 +983,7 @@ def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
     removed with its comma. An object that still cannot be parsed (a Jinja2 block inside it) gets its
     operation type and parameter renamed in place.
     """
+    text = _convert_rest_loops_text(text, issues)
     spans = _object_spans(text)
     starts = sorted(spans)
     for m in reversed(list(re.finditer(r'"operation"\s*:\s*(?=\{(?![{%#]))', text))):
