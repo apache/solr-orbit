@@ -231,7 +231,6 @@ class ProcessLauncher:
         if os.name == "posix" and os.geteuid() == 0:
             raise exceptions.LaunchError("Cannot launch Solr as root. Please run as a non-root user.")
         os.chdir(binary_path)
-        # Solr uses bin/solr instead of bin/opensearch
         cmd = [io.escape_path(os.path.join(".", "bin", "solr"))]
 
         # Solr startup command varies by version:
