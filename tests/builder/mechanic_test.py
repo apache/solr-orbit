@@ -175,6 +175,35 @@ class BuilderTests(TestCase):
         cleanup.assert_called_once_with(preserve=False, install_dir="/install", data_paths=["/data"])
 
 
+class LoadClusterConfigTests(TestCase):
+    def test_an_externally_provisioned_cluster_has_no_cluster_config(self):
+        # callers use the result as one value; it was a pair while plugins existed
+        self.assertIsNone(builder.load_cluster_config(config.Config(), external=True))
+
+    @mock.patch("solrorbit.builder.cluster_config.load_cluster_config", return_value="loaded")
+    @mock.patch("solrorbit.builder.cluster_config.cluster_config_path", return_value="/path")
+    def test_a_provisioned_cluster_has_the_cluster_config_it_names(self, cluster_config_path, load_cluster_config):
+        cfg = config.Config()
+        cfg.add(config.Scope.application, "builder", "cluster_config.names", ["defaults"])
+        cfg.add(config.Scope.application, "builder", "cluster_config.params", {})
+
+        self.assertEqual("loaded", builder.load_cluster_config(cfg, external=False))
+        load_cluster_config.assert_called_once_with("/path", ["defaults"], {})
+
+
+    @mock.patch("solrorbit.utils.console.println")
+    @mock.patch("solrorbit.builder.builder.supplier.create")
+    @mock.patch("solrorbit.builder.builder.load_cluster_config")
+    def test_download_hands_the_loaded_cluster_config_to_the_supplier(self, load_cluster_config, create, println):
+        loaded = object()
+        load_cluster_config.return_value = loaded
+        create.return_value = lambda: {"solr": "/path/solr.tgz"}
+
+        builder.download(config.Config())
+
+        create.assert_called_once_with(mock.ANY, sources=False, cluster_config=loaded)
+
+
 class ClusterDistributionVersionTests(TestCase):
     @staticmethod
     def cfg_for(hosts="localhost:8983"):
