@@ -32,6 +32,7 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `index-stats` and `node-stats` | Renamed `collection-metrics` and `node-metrics`, together with their `<name>_*` parameters (`index_stats_iterations` becomes `collection_metrics_iterations`) |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
 | `cluster-health` | Kept, with `index` renamed to `collection`; Solr Orbit's runner waits for the collection's health in CLUSTERSTATUS |
+| `script_score` in `lang: expression` (`function_score`) | Registered in the config set as a function and called from the operation, over `match_all` or over another query; a script that uses anything beyond fields, numbers and Lucene's default functions is left out of the output and listed in `CONVERTED.md` |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |
 
 ## Requires manual review
@@ -40,7 +41,6 @@ These constructs are flagged in `CONVERTED.md` but not automatically converted:
 
 | Construct | Reason |
 |-----------|--------|
-| `script_score` queries | No direct Solr equivalent; requires a custom function query |
 | Complex nested aggregations (3+ levels) | Auto-translation may be incomplete; verify output |
 | Custom analyzers in mapping | Configset `schema.xml` must be created manually |
 | `multi_match` queries | Partially converted; review field list for Solr equivalents |

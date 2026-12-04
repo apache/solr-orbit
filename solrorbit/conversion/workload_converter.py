@@ -40,8 +40,10 @@ import os
 import re
 import shutil
 from datetime import datetime
+from xml.sax.saxutils import escape
 
 from .detector import is_opensearch_workload
+from .field import normalize_field_name
 from .query import translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
@@ -340,6 +342,158 @@ def _setup_text(text: str) -> str:
     return re.sub(r'("operation-type"\s*:\s*)"refresh"', r'\1"commit"', text)
 
 
+# Lucene expressions (OpenSearch's lang "expression") registered as Solr functions, collected per workload:
+# name -> (expression with $1..$n, arguments), and the geo fields whose lat/lon the expressions read
+_expressions = {}
+_expression_geo_fields = []
+# JavascriptCompiler's default functions (lucene-expressions 10.4.0, as shipped with Solr 10.1.0)
+_LUCENE_EXPRESSION_FUNCTIONS = {
+    "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "cos", "cosh", "exp", "floor", "haversin",
+    "haversinMeters", "ln", "log10", "logn", "max", "min", "pow", "sin", "sinh", "sqrt", "tan", "tanh",
+}
+_DOC_REF = re.compile(r"""doc\[\s*(['"])([^'"]+)\1\s*\](?:\.(lat|lon|value))?""")
+
+
+def _arg(args: list, arg: str) -> str:
+    """The positional variable ($1, $2, ...) of *arg*, appending it on its first use."""
+    if arg not in args:
+        args.append(arg)
+    return "$%d" % (args.index(arg) + 1)
+
+
+def _lucene_expression(source: str, score_arg: str = None):
+    """(expression with positional $1..$n, the Solr arguments, the geo fields used), or None when it cannot be carried over.
+
+    ``doc['f']`` / ``doc['f'].value`` is the numeric field f; ``doc['g'].lat`` / ``.lon`` is read from the numeric
+    fields ``g_lat`` / ``g_lon``, which the converted config set derives from g at indexing time; the
+    arguments follow their first appearance, after the score argument when there is one. A ``_score`` factor is
+    dropped: the operation runs over match_all, where every score is 1, and inside a Solr function query the score is 0.
+    """
+    args, geo = [], []
+    if score_arg:
+        # the inner query's score of each document, passed in as an argument of its own
+        text = re.sub(r"\b_score\b", lambda m: _arg(args, score_arg), source)
+    else:
+        text = re.sub(r"\s*\*\s*_score\b|\b_score\s*\*\s*", "", source)
+
+    def ref(m):
+        field, part = normalize_field_name(m.group(2)), m.group(3)
+        arg = f"{field}_{part}" if part in ("lat", "lon") else field
+        if part in ("lat", "lon") and field not in geo:
+            geo.append(field)
+        return _arg(args, arg)
+
+    text = _DOC_REF.sub(ref, text)
+    # what is left may only be numbers, operators and calls of the default functions
+    names = re.findall(r"(?<![A-Za-z_0-9.$])([A-Za-z_][A-Za-z_0-9.]*)(\s*\()?", text)
+    if not args or any(not call or name not in _LUCENE_EXPRESSION_FUNCTIONS for name, call in names):
+        return None
+    return text, args, geo
+
+
+# How function_score combines the inner query's score q with the function's value f
+_BOOST_MODES = {"multiply": "product({q},{f})", "replace": "{f}", "sum": "sum({q},{f})",
+                "avg": "div(sum({q},{f}),2)", "max": "max({q},{f})", "min": "min({q},{f})"}
+
+
+def _expression_query(op_name: str, query):
+    """
+    The Solr body parts for a function_score whose one function is a script_score in lang "expression", or None.
+
+    Over match_all every score is 1, so the function alone is the query. Over any other query the inner query is
+    passed as ``qq``: it selects the documents (``{!query v=$qq}`` as a filter), its score of each document reaches the
+    expression as an argument (``query($qq)`` in place of ``_score``), and ``boost_mode`` combines that score with the
+    function's value as OpenSearch does.
+    """
+    fs = query.get("function_score") if isinstance(query, dict) and set(query) == {"function_score"} else None
+    if not isinstance(fs, dict) or set(fs) - {"query", "functions", "boost_mode"}:
+        return None
+    inner = fs.get("query", {"match_all": {}})
+    functions = fs.get("functions")
+    boost = _BOOST_MODES.get(fs.get("boost_mode", "multiply"))
+    if not isinstance(inner, dict) or not isinstance(functions, list) or len(functions) != 1 or boost is None:
+        return None
+    script = (functions[0].get("script_score") or {}).get("script") if set(functions[0]) == {"script_score"} else None
+    if not isinstance(script, dict) or script.get("lang") != "expression" or set(script) - {"source", "lang"}:
+        return None
+    over_all = set(inner) == {"match_all"}
+    parts = {}
+    if not over_all:
+        inner_solr = translate_to_solr_json_dsl({"query": inner}, strict=True)  # raises for a clause that would be dropped
+        if inner_solr.get("query", "*:*") == "*:*":
+            return None
+        parts["filter"] = ["{!query v=$qq}"] + inner_solr.get("filter", [])
+        parts["params"] = {"qq": inner_solr["query"]}
+    translated = _lucene_expression(script.get("source", ""), None if over_all else "query($qq)")
+    if not translated or not _setup["collection"]:
+        return None
+    expression, args, geo = translated
+    base = "custom_func_" + re.sub(r"[^A-Za-z0-9_]", "_", op_name)
+    name, n = base, 1
+    while name in _expressions and _expressions[name] != (expression, args):
+        # a-b and a_b are two operations with one spelling: the second must not overwrite the first
+        n += 1
+        name = f"{base}_{n}"
+    _expressions[name] = (expression, args)
+    for g in geo:
+        if g not in _expression_geo_fields:
+            _expression_geo_fields.append(g)
+    call = "%s(%s)" % (name, ",".join(args))
+    # over match_all the score of every document is 1; multiply and replace leave the function alone, the other modes add it in
+    parts["query"] = "{!func}" + (call if over_all and fs.get("boost_mode", "multiply") in ("multiply", "replace")
+                                  else boost.format(q="1" if over_all else "query($qq)", f=call))
+    return parts
+
+
+def _add_expressions_to_configset(output_dir: str):
+    """Register the collected expressions in the collection's solrconfig.xml, with the lat/lon fields they read."""
+    if not _expressions or not _setup["collection"]:
+        return
+    conf = os.path.join(output_dir, "configsets", _setup["collection"])
+    solrconfig, schema = os.path.join(conf, "solrconfig.xml"), os.path.join(conf, "schema.xml")
+    if not (os.path.isfile(solrconfig) and os.path.isfile(schema)):
+        return
+    added = ""
+
+    def xml(name):  # a field name goes into text and into attributes
+        return escape(name, {'"': "&quot;"})
+
+    if _expression_geo_fields:
+        processors = []
+        for g in _expression_geo_fields:
+            for part in ("lat", "lon"):
+                processors.append(f'    <processor class="solr.CloneFieldUpdateProcessorFactory"><str name="source">{xml(g)}</str>'
+                                  f'<str name="dest">{xml(g)}_{part}</str></processor>')
+        for g in _expression_geo_fields:
+            processors.append(f'    <processor class="solr.RegexReplaceProcessorFactory"><str name="fieldName">{xml(g)}_lat</str>'
+                              '<str name="pattern">,.*$</str><str name="replacement"></str></processor>')
+            processors.append(f'    <processor class="solr.RegexReplaceProcessorFactory"><str name="fieldName">{xml(g)}_lon</str>'
+                              '<str name="pattern">^[^,]*,</str><str name="replacement"></str></processor>')
+        processors.append('    <processor class="solr.ParseDoubleFieldUpdateProcessorFactory">'
+                          + "".join(f'<str name="fieldName">{xml(g)}_{p}</str>' for g in _expression_geo_fields for p in ("lat", "lon"))
+                          + "</processor>")
+        processors += ['    <processor class="solr.LogUpdateProcessorFactory" />',
+                       '    <processor class="solr.DistributedUpdateProcessorFactory" />',
+                       '    <processor class="solr.RunUpdateProcessorFactory" />']
+        added += ("  <!-- lat and lon of the geo fields the expression functions read, derived when a document is indexed -->\n"
+                  '  <updateRequestProcessorChain name="geo-split" default="true">\n' + "\n".join(processors)
+                  + "\n  </updateRequestProcessorChain>\n")
+    for name, (expression, _args) in _expressions.items():
+        added += (f'  <valueSourceParser name="{name}" class="solr.ExpressionValueSourceParser">\n'
+                  f'    <str name="expression">{escape(expression)}</str>\n  </valueSourceParser>\n')
+    with open(solrconfig, encoding="utf-8") as f:
+        text = f.read()
+    with open(solrconfig, "w", encoding="utf-8") as f:
+        f.write(text.replace("</config>", added + "</config>", 1))
+    if _expression_geo_fields:
+        fields = "".join(f'  <field name="{xml(g)}_{p}" type="pdouble" indexed="false" stored="false" docValues="true" />\n'
+                         for g in _expression_geo_fields for p in ("lat", "lon"))
+        with open(schema, encoding="utf-8") as f:
+            text = f.read()
+        with open(schema, "w", encoding="utf-8") as f:
+            f.write(text.replace("\n  <!-- Unique Key -->", "\n" + fields + "\n  <!-- Unique Key -->", 1))
+
+
 def _setup_in_place(node):
     """Replace setup steps written as a bare operation name ("operation": "refresh") inside a parsed fragment."""
     if isinstance(node, list):
@@ -450,6 +604,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _excluded_operations.clear()
     _field_types.clear()
     _setup.update(collection=None, shards=1, replicas=1)
+    _expressions.clear()
+    _expression_geo_fields.clear()
     issues = []
     skipped = []
 
@@ -511,6 +667,9 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues)
     _drop_snapshot_branch(output_dir, issues)
     _remove_empty_operation_files(output_dir)
+
+    # --- Register the expression functions the operations call ---
+    _add_expressions_to_configset(output_dir)
 
     # --- Write CONVERTED.md marker ---
     todos = _workload_py_todos(output_dir, skipped)
@@ -1343,7 +1502,22 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     # Translate search body from OpenSearch DSL to Solr JSON DSL
     if op_type in ("search", "paginated-search", "scroll-search"):
         body = op.get("body")
-        if _is_opensearch_body(body):
+        try:
+            expression = _expression_query(op.get("name", ""), body.get("query")) if isinstance(body, dict) else None
+            # the rest of the body is translated as strictly as any other: an aggregation or a key it drops would be measured as absent
+            rest = translate_to_solr_json_dsl({k: v for k, v in body.items() if k != "query"}, strict=True) if expression else None
+        except ValueError as exc:  # UntranslatableError, or a terms list that no separator fits
+            logger.warning("Skipping operation '%s': %s", op.get("name", "?"), exc)
+            return _exclude(op, f"not translated: {exc}", skipped, label=f"{op.get('name', '?')} (not translated: {exc})")
+        if expression:
+            translated = rest
+            translated["query"] = expression["query"]
+            if "filter" in expression:
+                translated["filter"] = expression["filter"] + translated.get("filter", [])
+            if "params" in expression:
+                translated["params"] = dict(translated.get("params", {}), **expression["params"])
+            op["body"] = translated
+        elif _is_opensearch_body(body):
             try:
                 op["body"] = translate_to_solr_json_dsl(body, strict=True)
             except ValueError as exc:  # UntranslatableError, or a terms list that no separator fits
