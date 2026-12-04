@@ -1716,6 +1716,30 @@ class AsyncExecutorTests(TestCase):
             "success": True
         }, request_meta_data)
 
+    @mock.patch('solrorbit.utils.console.error')
+    @mock.patch('solrorbit.client.RequestContextHolder.on_client_request_end')
+    @run_async
+    async def test_a_failed_request_prints_the_error_it_failed_with(self, on_client_request_end, console_error):
+        solr_error = '{"error": {"msg": "undefined field: foo", "code": 400}}'
+        runner = mock.Mock(side_effect=as_future(exception=exceptions.BenchmarkTransportError(status_code=400, error=solr_error)))
+
+        ops, unit, request_meta_data = await worker_coordinator.execute_single(
+            self.context_managed(runner), None, None, on_error="continue")
+
+        self.assertFalse(request_meta_data["success"])
+        self.assertEqual(solr_error, request_meta_data["error-description"])
+        console_error.assert_called_once_with(solr_error)
+
+    @mock.patch('solrorbit.utils.console.error')
+    @mock.patch('solrorbit.client.RequestContextHolder.on_client_request_end')
+    @run_async
+    async def test_a_failed_request_prints_nothing_while_a_redline_test_runs(self, on_client_request_end, console_error):
+        runner = mock.Mock(side_effect=as_future(exception=exceptions.BenchmarkTransportError(status_code=400, error="Bad Request")))
+
+        await worker_coordinator.execute_single(self.context_managed(runner), None, None, on_error="continue", redline_enabled=True)
+
+        console_error.assert_not_called()
+
     @mock.patch('solrorbit.client.RequestContextHolder.on_client_request_end')
     @run_async
     async def test_run_single_with_connection_error_always_aborts(self, on_client_request_end):
