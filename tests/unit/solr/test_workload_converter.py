@@ -391,6 +391,27 @@ class TestTranslateToSolrJsonDsl(unittest.TestCase):
         self.assertIn("sort", result)
         self.assertIn("desc", result["sort"])
 
+    def test_a_sort_names_its_direction_the_way_solr_requires(self):
+        """Solr answers 400 "Can't determine a Sort Order" for a field without asc or desc, and has no field _score"""
+        for sort, expected in (
+            (["population"], "population asc"),
+            ("population", "population asc"),
+            (["population desc"], "population desc"),
+            (["_score"], "score desc"),
+            (["_score asc", "population"], "score asc, population asc"),
+            ([{"population": "desc"}, "name"], "population desc, name asc"),
+            ([{"_score": "asc"}], "score asc"),
+            ([{"_score": {"order": "desc"}}, {"population": {"order": "asc"}}], "score desc, population asc"),
+            ([{"_score": {}}], "score desc"),
+        ):
+            self.assertEqual(expected, translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": sort})["sort"], sort)
+
+    def test_the_doc_sort_is_dropped_because_solr_has_no_index_order_to_sort_on(self):
+        for sort in (["_doc"], [{"_doc": "asc"}], "_doc", {"_doc": {"order": "asc"}}):
+            self.assertNotIn("sort", translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": sort}), sort)
+        body = translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": [{"population": "desc"}, "_doc"]})
+        self.assertEqual("population desc", body["sort"])
+
     def test_terms_aggregation_converted_to_facet(self):
         body = {
             "query": {"match_all": {}},
