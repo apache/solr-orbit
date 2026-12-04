@@ -74,7 +74,7 @@ A *schedule* controls how an operation executes: number of iterations, target th
 
 ## Corpora
 
-*Corpora* are the datasets used by workloads. Each corpus references one or more data files (gzip-compressed NDJSON). Apache Solr Orbit downloads corpora from the workload repository or a configured data URL.
+*Corpora* are the datasets used by workloads. Each corpus references one or more data files (compressed NDJSON, usually `.bz2`). Apache Solr Orbit downloads corpora from the workload repository or a configured data URL.
 
 ## Facets
 
