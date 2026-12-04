@@ -1173,10 +1173,10 @@ class QueryRandomizerWorkloadProcessor(WorkloadProcessor):
                               get_standard_value=params.get_standard_value,
                               get_standard_value_source=params.get_standard_value_source, # Made these configurable for simpler unit tests
                               **kwargs):
-        # The queries as listed in operations/default.json don't have the index param,
+        # The queries as listed in operations/default.json don't have the collection param,
         # unlike the custom ones you would specify in workload.py, so we have to add them ourselves
-        if "index" not in input_params:
-            input_params["index"] = params.get_target(input_workload, input_params)
+        if "collection" not in input_params:
+            input_params["collection"] = params.get_target(input_workload, input_params)
 
         fields_and_paths = self.extract_fields_and_paths(input_params, query_randomization_info)
 
@@ -1905,7 +1905,7 @@ class WorkloadSpecificationReader:
             params = {}
         else:
             meta_data = self._r(op_spec, "meta", error_ctx=error_ctx, mandatory=False)
-            # OSB's core operations will still use enums then but we'll allow users to define arbitrary operations
+            # Solr Orbit's core operations will still use enums then but we'll allow users to define arbitrary operations
             op_type_name = self._r(op_spec, "operation-type", error_ctx=error_ctx)
             # fallback to use the operation type as the operation name
             op_name = self._r(op_spec, "name", error_ctx=error_ctx, mandatory=False, default_value=op_type_name)
