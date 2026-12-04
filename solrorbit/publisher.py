@@ -165,16 +165,10 @@ class SummaryResultsPublisher:
 
         warnings = []
         metrics_table = []
-        metrics_table.extend(self._publish_totals(stats))
-        metrics_table.extend(self._publish_ml_processing_times(stats))
-
+        metrics_table.extend(self._publish_heap(stats))
         metrics_table.extend(self._publish_gc_metrics(stats))
-
         metrics_table.extend(self._publish_disk_usage(stats))
-        metrics_table.extend(self._publish_segment_memory(stats))
         metrics_table.extend(self._publish_segment_counts(stats))
-
-        metrics_table.extend(self._publish_transform_stats(stats))
 
         # These variables are used with the clients_list parameter in test_procedures to find the max throughput.
         max_throughput = -1
@@ -314,58 +308,6 @@ class SummaryResultsPublisher:
             self._line("error rate", task, values["error_rate"], "%", lambda v: "%.2f" % (v * 100.0))
         )
 
-    def _publish_totals(self, stats):
-        lines = []
-        lines.extend(self._publish_total_time("indexing time", stats.total_time))
-        lines.extend(self._publish_total_time_per_shard("indexing time", stats.total_time_per_shard))
-        lines.extend(self._publish_total_time("indexing throttle time", stats.indexing_throttle_time))
-        lines.extend(self._publish_total_time_per_shard("indexing throttle time", stats.indexing_throttle_time_per_shard))
-        lines.extend(self._publish_total_time("merge time", stats.merge_time))
-        lines.extend(self._publish_total_count("merge count", stats.merge_count))
-        lines.extend(self._publish_total_time_per_shard("merge time", stats.merge_time_per_shard))
-        lines.extend(self._publish_total_time("merge throttle time", stats.merge_throttle_time))
-        lines.extend(self._publish_total_time_per_shard("merge throttle time", stats.merge_throttle_time_per_shard))
-        lines.extend(self._publish_total_time("refresh time", stats.refresh_time))
-        lines.extend(self._publish_total_count("refresh count", stats.refresh_count))
-        lines.extend(self._publish_total_time_per_shard("refresh time", stats.refresh_time_per_shard))
-        lines.extend(self._publish_total_time("flush time", stats.flush_time))
-        lines.extend(self._publish_total_count("flush count", stats.flush_count))
-        lines.extend(self._publish_total_time_per_shard("flush time", stats.flush_time_per_shard))
-        return lines
-
-    def _publish_total_time(self, name, total_time):
-        unit = "min"
-        return self._join(
-            self._line("Cumulative {} of primary shards".format(name), "", total_time, unit, convert.ms_to_minutes),
-        )
-
-    def _publish_total_time_per_shard(self, name, total_time_per_shard):
-        unit = "min"
-        return self._join(
-            self._line("Min cumulative {} across primary shards".format(name), "", total_time_per_shard.get("min"), unit,
-                       convert.ms_to_minutes),
-            self._line("Median cumulative {} across primary shards".format(name), "", total_time_per_shard.get("median"),
-                       unit, convert.ms_to_minutes),
-            self._line("Max cumulative {} across primary shards".format(name), "", total_time_per_shard.get("max"), unit,
-                       convert.ms_to_minutes),
-        )
-
-    def _publish_total_count(self, name, total_count):
-        return self._join(
-            self._line("Cumulative {} of primary shards".format(name), "", total_count, ""),
-        )
-
-    def _publish_ml_processing_times(self, stats):
-        lines = []
-        for processing_time in stats.ml_processing_time:
-            job_name = processing_time["job"]
-            unit = processing_time["unit"]
-            lines.append(self._line("Min ML processing time", job_name, processing_time["min"], unit))
-            lines.append(self._line("Mean ML processing time", job_name, processing_time["mean"], unit))
-            lines.append(self._line("Median ML processing time", job_name, processing_time["median"], unit))
-            lines.append(self._line("Max ML processing time", job_name, processing_time["max"], unit))
-        return lines
-
     def _publish_gc_metrics(self, stats):
         return self._join(
             self._line("Total Young Gen GC time", "", stats.young_gc_time, "s", convert.ms_to_seconds),
@@ -374,45 +316,23 @@ class SummaryResultsPublisher:
             self._line("Total Old Gen GC count", "", stats.old_gc_count, "")
         )
 
+    def _publish_heap(self, stats):
+        return self._join(
+            self._line("Median heap used", "", stats.heap_used_median, "MB", convert.bytes_to_mb),
+            self._line("Max heap used", "", stats.heap_used_max, "MB", convert.bytes_to_mb),
+        )
+
     def _publish_disk_usage(self, stats):
         return self._join(
+            self._line("Number of documents", "", stats.num_docs, "docs"),
+            self._line("Deleted documents", "", stats.num_deleted_docs, "docs"),
             self._line("Store size", "", stats.store_size, "GB", convert.bytes_to_gb),
-            self._line("Translog size", "", stats.translog_size, "GB", convert.bytes_to_gb),
+            self._line("Transaction log size", "", stats.translog_size, "GB", convert.bytes_to_gb),
         )
-
-    def _publish_segment_memory(self, stats):
-        unit = "MB"
-        return self._join(
-            self._line("Heap used for segments", "", stats.memory_segments, unit, convert.bytes_to_mb),
-            self._line("Heap used for doc values", "", stats.memory_doc_values, unit, convert.bytes_to_mb),
-            self._line("Heap used for terms", "", stats.memory_terms, unit, convert.bytes_to_mb),
-            self._line("Heap used for norms", "", stats.memory_norms, unit, convert.bytes_to_mb),
-            self._line("Heap used for points", "", stats.memory_points, unit, convert.bytes_to_mb),
-            self._line("Heap used for stored fields", "", stats.memory_stored_fields, unit, convert.bytes_to_mb)
-        )
-
     def _publish_segment_counts(self, stats):
         return self._join(
             self._line("Segment count", "", stats.segment_count, "")
         )
-
-    def _publish_transform_stats(self, stats):
-        lines = []
-        for processing_time in stats.total_transform_processing_times:
-            lines.append(
-                self._line("Transform processing time", processing_time["id"], processing_time["mean"],
-                           processing_time["unit"]))
-        for index_time in stats.total_transform_index_times:
-            lines.append(
-                self._line("Transform indexing time", index_time["id"], index_time["mean"], index_time["unit"]))
-        for search_time in stats.total_transform_search_times:
-            lines.append(
-                self._line("Transform search time", search_time["id"], search_time["mean"], search_time["unit"]))
-        for throughput in stats.total_transform_throughput:
-            lines.append(
-                self._line("Transform throughput", throughput["id"], throughput["mean"], throughput["unit"]))
-
-        return lines
 
     def _join(self, *args):
         lines = []
@@ -481,13 +401,10 @@ class ComparisonPublisher:
     def _metrics_table(self, baseline_stats, contender_stats, plain):
         self.plain = plain
         metrics_table = []
-        metrics_table.extend(self._publish_total_times(baseline_stats, contender_stats))
-        metrics_table.extend(self._publish_ml_processing_times(baseline_stats, contender_stats))
+        metrics_table.extend(self._publish_heap(baseline_stats, contender_stats))
         metrics_table.extend(self._publish_gc_metrics(baseline_stats, contender_stats))
         metrics_table.extend(self._publish_disk_usage(baseline_stats, contender_stats))
-        metrics_table.extend(self._publish_segment_memory(baseline_stats, contender_stats))
         metrics_table.extend(self._publish_segment_counts(baseline_stats, contender_stats))
-        metrics_table.extend(self._publish_transform_processing_times(baseline_stats, contender_stats))
 
         for t in baseline_stats.tasks():
             if t in contender_stats.tasks():
@@ -556,151 +473,6 @@ class ComparisonPublisher:
                        treat_increase_as_improvement=False, formatter=convert.factor(100.0))
         )
 
-    def _publish_ml_processing_times(self, baseline_stats, contender_stats):
-        lines = []
-        for baseline in baseline_stats.ml_processing_time:
-            job_name = baseline["job"]
-            unit = baseline["unit"]
-            # O(n^2) but we assume here only a *very* limited number of jobs (usually just one)
-            for contender in contender_stats.ml_processing_time:
-                if contender["job"] == job_name:
-                    lines.append(self._line("Min ML processing time", baseline["min"], contender["min"],
-                                            job_name, unit, treat_increase_as_improvement=False))
-                    lines.append(self._line("Mean ML processing time", baseline["mean"], contender["mean"],
-                                            job_name, unit, treat_increase_as_improvement=False))
-                    lines.append(self._line("Median ML processing time", baseline["median"], contender["median"],
-                                            job_name, unit, treat_increase_as_improvement=False))
-                    lines.append(self._line("Max ML processing time", baseline["max"], contender["max"],
-                                            job_name, unit, treat_increase_as_improvement=False))
-        return lines
-
-    def _publish_transform_processing_times(self, baseline_stats, contender_stats):
-        lines = []
-        if baseline_stats.total_transform_processing_times is None:
-            return lines
-        for baseline in baseline_stats.total_transform_processing_times:
-            transform_id = baseline["id"]
-            for contender in contender_stats.total_transform_processing_times:
-                if contender["id"] == transform_id:
-                    lines.append(
-                        self._line("Transform processing time", baseline["mean"], contender["mean"],
-                                   transform_id, baseline["unit"], treat_increase_as_improvement=True))
-        for baseline in baseline_stats.total_transform_index_times:
-            transform_id = baseline["id"]
-            for contender in contender_stats.total_transform_index_times:
-                if contender["id"] == transform_id:
-                    lines.append(
-                        self._line("Transform indexing time", baseline["mean"], contender["mean"],
-                                   transform_id, baseline["unit"], treat_increase_as_improvement=True))
-        for baseline in baseline_stats.total_transform_search_times:
-            transform_id = baseline["id"]
-            for contender in contender_stats.total_transform_search_times:
-                if contender["id"] == transform_id:
-                    lines.append(
-                        self._line("Transform search time", baseline["mean"], contender["mean"],
-                                   transform_id, baseline["unit"], treat_increase_as_improvement=True))
-        for baseline in baseline_stats.total_transform_throughput:
-            transform_id = baseline["id"]
-            for contender in contender_stats.total_transform_throughput:
-                if contender["id"] == transform_id:
-                    lines.append(
-                        self._line("Transform throughput", baseline["mean"], contender["mean"],
-                                   transform_id, baseline["unit"], treat_increase_as_improvement=True))
-        return lines
-
-    def _publish_total_times(self, baseline_stats, contender_stats):
-        lines = []
-        lines.extend(self._publish_total_time(
-            "indexing time",
-            baseline_stats.total_time, contender_stats.total_time
-        ))
-        lines.extend(self._publish_total_time_per_shard(
-            "indexing time",
-            baseline_stats.total_time_per_shard, contender_stats.total_time_per_shard
-        ))
-        lines.extend(self._publish_total_time(
-            "indexing throttle time",
-            baseline_stats.indexing_throttle_time, contender_stats.indexing_throttle_time
-        ))
-        lines.extend(self._publish_total_time_per_shard(
-            "indexing throttle time",
-            baseline_stats.indexing_throttle_time_per_shard,
-            contender_stats.indexing_throttle_time_per_shard
-        ))
-        lines.extend(self._publish_total_time(
-            "merge time",
-            baseline_stats.merge_time, contender_stats.merge_time,
-        ))
-        lines.extend(self._publish_total_count(
-            "merge count",
-            baseline_stats.merge_count, contender_stats.merge_count
-        ))
-        lines.extend(self._publish_total_time_per_shard(
-            "merge time",
-            baseline_stats.merge_time_per_shard,
-            contender_stats.merge_time_per_shard
-        ))
-        lines.extend(self._publish_total_time(
-            "merge throttle time",
-            baseline_stats.merge_throttle_time,
-            contender_stats.merge_throttle_time
-        ))
-        lines.extend(self._publish_total_time_per_shard(
-            "merge throttle time",
-            baseline_stats.merge_throttle_time_per_shard,
-            contender_stats.merge_throttle_time_per_shard
-        ))
-        lines.extend(self._publish_total_time(
-            "refresh time",
-            baseline_stats.refresh_time, contender_stats.refresh_time
-        ))
-        lines.extend(self._publish_total_count(
-            "refresh count",
-            baseline_stats.refresh_count, contender_stats.refresh_count
-        ))
-        lines.extend(self._publish_total_time_per_shard(
-            "refresh time",
-            baseline_stats.refresh_time_per_shard,
-            contender_stats.refresh_time_per_shard
-        ))
-        lines.extend(self._publish_total_time(
-            "flush time",
-            baseline_stats.flush_time, contender_stats.flush_time
-        ))
-        lines.extend(self._publish_total_count(
-            "flush count",
-            baseline_stats.flush_count, contender_stats.flush_count
-        ))
-        lines.extend(self._publish_total_time_per_shard(
-            "flush time",
-            baseline_stats.flush_time_per_shard, contender_stats.flush_time_per_shard
-        ))
-        return lines
-
-    def _publish_total_time(self, name, baseline_total, contender_total):
-        unit = "min"
-        return self._join(
-            self._line("Cumulative {} of primary shards".format(name), baseline_total, contender_total, "", unit,
-                       treat_increase_as_improvement=False, formatter=convert.ms_to_minutes),
-        )
-
-    def _publish_total_time_per_shard(self, name, baseline_per_shard, contender_per_shard):
-        unit = "min"
-        return self._join(
-            self._line("Min cumulative {} across primary shard".format(name), baseline_per_shard.get("min"),
-                       contender_per_shard.get("min"), "", unit, treat_increase_as_improvement=False, formatter=convert.ms_to_minutes),
-            self._line("Median cumulative {} across primary shard".format(name), baseline_per_shard.get("median"),
-                       contender_per_shard.get("median"), "", unit, treat_increase_as_improvement=False, formatter=convert.ms_to_minutes),
-            self._line("Max cumulative {} across primary shard".format(name), baseline_per_shard.get("max"), contender_per_shard.get("max"),
-                      "", unit, treat_increase_as_improvement=False, formatter=convert.ms_to_minutes),
-        )
-
-    def _publish_total_count(self, name, baseline_total, contender_total):
-        return self._join(
-            self._line("Cumulative {} of primary shards".format(name), baseline_total, contender_total, "", "",
-                       treat_increase_as_improvement=False)
-        )
-
     def _publish_gc_metrics(self, baseline_stats, contender_stats):
         return self._join(
             self._line("Total Young Gen GC time", baseline_stats.young_gc_time, contender_stats.young_gc_time, "", "s",
@@ -715,27 +487,23 @@ class ComparisonPublisher:
 
     def _publish_disk_usage(self, baseline_stats, contender_stats):
         return self._join(
+            self._line("Number of documents", baseline_stats.num_docs, contender_stats.num_docs, "", "docs",
+                       treat_increase_as_improvement=False),
+            self._line("Deleted documents", baseline_stats.num_deleted_docs, contender_stats.num_deleted_docs, "", "docs",
+                       treat_increase_as_improvement=False),
             self._line("Store size", baseline_stats.store_size, contender_stats.store_size, "", "GB",
                        treat_increase_as_improvement=False, formatter=convert.bytes_to_gb),
-            self._line("Translog size", baseline_stats.translog_size, contender_stats.translog_size, "", "GB",
+            self._line("Transaction log size", baseline_stats.translog_size, contender_stats.translog_size, "", "GB",
                        treat_increase_as_improvement=False, formatter=convert.bytes_to_gb),
         )
 
-    def _publish_segment_memory(self, baseline_stats, contender_stats):
+    def _publish_heap(self, baseline_stats, contender_stats):
         return self._join(
-            self._line("Heap used for segments", baseline_stats.memory_segments, contender_stats.memory_segments, "", "MB",
+            self._line("Median heap used", baseline_stats.heap_used_median, contender_stats.heap_used_median, "", "MB",
                        treat_increase_as_improvement=False, formatter=convert.bytes_to_mb),
-            self._line("Heap used for doc values", baseline_stats.memory_doc_values, contender_stats.memory_doc_values, "", "MB",
+            self._line("Max heap used", baseline_stats.heap_used_max, contender_stats.heap_used_max, "", "MB",
                        treat_increase_as_improvement=False, formatter=convert.bytes_to_mb),
-            self._line("Heap used for terms", baseline_stats.memory_terms, contender_stats.memory_terms, "", "MB",
-                       treat_increase_as_improvement=False, formatter=convert.bytes_to_mb),
-            self._line("Heap used for norms", baseline_stats.memory_norms, contender_stats.memory_norms, "", "MB",
-                       treat_increase_as_improvement=False, formatter=convert.bytes_to_mb),
-            self._line("Heap used for points", baseline_stats.memory_points, contender_stats.memory_points, "", "MB",
-                       treat_increase_as_improvement=False, formatter=convert.bytes_to_mb),
-            self._line("Heap used for stored fields", baseline_stats.memory_stored_fields, contender_stats.memory_stored_fields, "",
-                       "MB", treat_increase_as_improvement=False, formatter=convert.bytes_to_mb)
-            )
+        )
 
     def _publish_segment_counts(self, baseline_stats, contender_stats):
         return self._join(
