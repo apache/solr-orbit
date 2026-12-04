@@ -1,29 +1,9 @@
-This directory contains the Solr base configuration.
+This directory holds the base configuration for Solr: where a release is downloaded from, how Solr is built from source and which JDK versions can run it.
 
-### Parameters
+The presets that build on it set the JVM through three variables. `install` with `start`, and `run`, hand them to `bin/solr`:
 
-This configuration allows to set the following parameters using `--cluster-config-instance-params`:
+* `heap_size` becomes `SOLR_HEAP`
+* `gc_tune` becomes `GC_TUNE`
+* `solr_opts` becomes `SOLR_OPTS`
 
-* `data_paths` (default: "data" (relative to the Solr root directory)): A string specifying the Solr data path.
-* `indexing_pressure_memory_limit` (default: not set): A percentage value defining the cluster setting `indexing_pressure.memory.limit`.
-* `additional_cluster_settings` (default: empty): A dictionary of key-value pairs with additional settings in `solr.xml`.
-* `additional_java_settings` (default: empty): A list of additional settings in `jvm.options`. Each entry in the list will end up as one line in `jvm.options`.
-
-It is recommended to store those settings in a JSON file that can be specified as well with `--cluster-config-instance-params`.
-
-Example:
-
-```json
-{
-  "data_paths": "/mnt/data",
-  "additional_cluster_settings": {
-    "indices.queries.cache.size": "5%",
-    "transport.tcp.compress": true
-  },
-  "additional_java_settings": [
-    "-XX:+PreserveFramePointer"
-  ]
-}
-```
-
-Save it as `params.json` and provide it to Solr Orbit with `--cluster-config-instance-params="/path/to/params.json"`.
+Set them for one run with `--cluster-config-params`, for example `--cluster-config-params="heap_size:6g"`.

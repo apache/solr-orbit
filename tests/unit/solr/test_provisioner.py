@@ -25,13 +25,12 @@ import stat
 from unittest.mock import MagicMock, patch
 
 from solrorbit import exceptions
+from solrorbit.builder.cluster_config import ClusterConfigInstance
 from solrorbit.builder.solr_provisioner import SolrProvisioner, SolrDockerLauncher, _assert_port_free, SolrProvisionerError, solr_force_args
 
 def _make_cluster_config(variables: dict):
-    """Create a minimal cluster_config mock with the given variables dict."""
-    cc = MagicMock()
-    cc.variables = variables
-    return cc
+    """Create a minimal cluster config with the given variables dict."""
+    return ClusterConfigInstance(["unit-test"], None, ["unused"], variables=variables)
 
 
 class TestSolrProvisionerBuildEnv(unittest.TestCase):

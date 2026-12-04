@@ -60,3 +60,10 @@ class ConfigApplierTest(TestCase):
                           "cp /fake_binary_path/sub_fake_config_path/fake_file /fake_binary_path/sub_fake_config_path/fake_file")
             ])
             mock_file.assert_called_with("/fake_binary_path/sub_fake_config_path/fake_file", mode='a', encoding='utf-8')
+
+    def test_a_config_path_that_does_not_exist_writes_nothing_to_the_node(self):
+        mounts = self.config_applier.apply_configs(self.host, self.node, ["/this/templates/directory/does/not/exist"], self.config_vars)
+
+        self.assertEqual({}, mounts)
+        self.path_manager.create_path.assert_not_called()
+        self.executor.execute.assert_not_called()

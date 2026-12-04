@@ -144,12 +144,12 @@ class ClusterConfigInstanceLoaderTests(TestCase):
     def test_raises_error_on_empty_config_base(self):
         with self.assertRaises(exceptions.SystemSetupError) as ctx:
             cluster_config.load_cluster_config(self.cluster_config_dir, ["empty_cfg_base"])
-        self.assertEqual("At least one config base is required for cluster_config ['empty_cfg_base']", ctx.exception.args[0])
+        self.assertEqual("At least one config base is required for cluster_config ['empty_cfg_base']; name a base such as 'defaults' before the presets", ctx.exception.args[0])
 
     def test_raises_error_on_missing_config_base(self):
         with self.assertRaises(exceptions.SystemSetupError) as ctx:
             cluster_config.load_cluster_config(self.cluster_config_dir, ["missing_cfg_base"])
-        self.assertEqual("At least one config base is required for cluster_config ['missing_cfg_base']", ctx.exception.args[0])
+        self.assertEqual("At least one config base is required for cluster_config ['missing_cfg_base']; name a base such as 'defaults' before the presets", ctx.exception.args[0])
 
     def test_raises_error_if_more_than_one_different_install_hook(self):
         with self.assertRaises(exceptions.SystemSetupError) as ctx:
