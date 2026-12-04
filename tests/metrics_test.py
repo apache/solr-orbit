@@ -512,15 +512,19 @@ class StatsCalculatorTests(TestCase):
         store.put_value_cluster_level("service_time", 250, unit="ms", task="index #2", operation_type=workload.OperationType.Bulk,
                                       sample_type=metrics.SampleType.Warmup, relative_time=600)
 
-        store.put_doc(doc={
-            "name": "ml_processing_time",
-            "job": "benchmark_ml_job_1",
-            "min": 2.2,
-            "mean": 12.3,
-            "median": 17.2,
-            "max": 36.0,
-            "unit": "ms"
-        }, level=metrics.MetaInfoScope.cluster)
+        # what the Solr telemetry devices write: gauges, counters since the start of the Solr process, and values per collection
+        for heap in (100, 300, 200):
+            store.put_value_cluster_level("jvm_heap_used_bytes", heap, unit="bytes", operation_type="telemetry")
+        for young_ms in (1000, 1400, 1900):
+            store.put_value_cluster_level("jvm_gc_young_time_ms", young_ms, unit="ms", operation_type="telemetry")
+        # a counter that restarts (the JVM was restarted) counts its new value as growth: 40 + 5 + 30 = 75
+        for old_count in (10, 50, 5, 35):
+            store.put_value_cluster_level("jvm_gc_old_count", old_count, operation_type="telemetry")
+        store.put_value_cluster_level("jvm_gc_young_count", 7, operation_type="telemetry")
+        for collection, size in (("c1", 100), ("c1", 150), ("c2", 70)):
+            store.put_value_cluster_level("index_size_bytes", size, unit="bytes", operation_type="telemetry",
+                                          meta_data={"collection": collection})
+        store.put_value_cluster_level("segment_count", 4, operation_type="telemetry", meta_data={"collection": "c1"})
 
         stats = metrics.calculate_results(store, metrics.create_test_run(cfg, t, test_procedure))
 
@@ -540,13 +544,17 @@ class StatsCalculatorTests(TestCase):
         self.assertEqual(collections.OrderedDict(
             [("min", None), ("mean", None), ("median", None), ("max", None), ("unit", "docs/s")]), opm2["throughput"])
 
-        self.assertEqual(1, len(stats.ml_processing_time))
-        self.assertEqual("benchmark_ml_job_1", stats.ml_processing_time[0]["job"])
-        self.assertEqual(2.2, stats.ml_processing_time[0]["min"])
-        self.assertEqual(12.3, stats.ml_processing_time[0]["mean"])
-        self.assertEqual(17.2, stats.ml_processing_time[0]["median"])
-        self.assertEqual(36.0, stats.ml_processing_time[0]["max"])
-        self.assertEqual("ms", stats.ml_processing_time[0]["unit"])
+        self.assertEqual(200, stats.heap_used_median)
+        self.assertEqual(300, stats.heap_used_max)
+        self.assertEqual(900, stats.young_gc_time)
+        self.assertIsNone(stats.old_gc_time)
+        self.assertEqual(75, stats.old_gc_count)
+        # a single sample cannot show growth
+        self.assertIsNone(stats.young_gc_count)
+        # the last size of each collection, summed
+        self.assertEqual(220, stats.store_size)
+        self.assertEqual(4, stats.segment_count)
+        self.assertIsNone(stats.translog_size)
         self.assertEqual(600*1000, opm2["duration"])
 
     def test_calculate_system_stats(self):
@@ -684,45 +692,13 @@ class GlobalStatsTests(TestCase):
                     "error_rate": 0.1
                 }
             ],
-            "ml_processing_time": [
-                {
-                    "job": "job_1",
-                    "min": 3.3,
-                    "mean": 5.2,
-                    "median": 5.8,
-                    "max": 12.34
-                },
-                {
-                    "job": "job_2",
-                    "min": 3.55,
-                    "mean": 4.2,
-                    "median": 4.9,
-                    "max": 9.4
-                },
-            ],
             "young_gc_time": 68,
             "young_gc_count": 7,
             "old_gc_time": 0,
             "old_gc_count": 0,
-            "merge_time": 3702,
-            "merge_time_per_shard": {
-                "min": 40,
-                "median": 3702,
-                "max": 3900,
-                "unit": "ms"
-            },
-            "merge_count": 2,
-            "refresh_time": 596,
-            "refresh_time_per_shard": {
-                "min": 48,
-                "median": 89,
-                "max": 204,
-                "unit": "ms"
-            },
-            "refresh_count": 10,
-            "flush_time": None,
-            "flush_time_per_shard": {},
-            "flush_count": 0
+            "heap_used_max": 300,
+            "store_size": 2048,
+            "num_deleted_docs": None
         }
 
         s = metrics.GlobalStats(d)
@@ -828,28 +804,6 @@ class GlobalStatsTests(TestCase):
         }, select(metric_list, "error_rate", operation="search"))
 
         self.assertEqual({
-            "name": "ml_processing_time",
-            "job": "job_1",
-            "value": {
-                "min": 3.3,
-                "mean": 5.2,
-                "median": 5.8,
-                "max": 12.34
-            }
-        }, select(metric_list, "ml_processing_time", job="job_1"))
-
-        self.assertEqual({
-            "name": "ml_processing_time",
-            "job": "job_2",
-            "value": {
-                "min": 3.55,
-                "mean": 4.2,
-                "median": 4.9,
-                "max": 9.4
-            }
-        }, select(metric_list, "ml_processing_time", job="job_2"))
-
-        self.assertEqual({
             "name": "young_gc_time",
             "value": {
                 "single": 68
@@ -876,61 +830,20 @@ class GlobalStatsTests(TestCase):
         }, select(metric_list, "old_gc_count"))
 
         self.assertEqual({
-            "name": "merge_time",
+            "name": "heap_used_max",
             "value": {
-                "single": 3702
+                "single": 300
             }
-        }, select(metric_list, "merge_time"))
+        }, select(metric_list, "heap_used_max"))
 
         self.assertEqual({
-            "name": "merge_time_per_shard",
+            "name": "store_size",
             "value": {
-                "min": 40,
-                "median": 3702,
-                "max": 3900,
-                "unit": "ms"
+                "single": 2048
             }
-        }, select(metric_list, "merge_time_per_shard"))
+        }, select(metric_list, "store_size"))
 
-        self.assertEqual({
-            "name": "merge_count",
-            "value": {
-                "single": 2
-            }
-        }, select(metric_list, "merge_count"))
-
-        self.assertEqual({
-            "name": "refresh_time",
-            "value": {
-                "single": 596
-            }
-        }, select(metric_list, "refresh_time"))
-
-        self.assertEqual({
-            "name": "refresh_time_per_shard",
-            "value": {
-                "min": 48,
-                "median": 89,
-                "max": 204,
-                "unit": "ms"
-            }
-        }, select(metric_list, "refresh_time_per_shard"))
-
-        self.assertEqual({
-            "name": "refresh_count",
-            "value": {
-                "single": 10
-            }
-        }, select(metric_list, "refresh_count"))
-
-        self.assertIsNone(select(metric_list, "flush_time"))
-        self.assertIsNone(select(metric_list, "flush_time_per_shard"))
-        self.assertEqual({
-            "name": "flush_count",
-            "value": {
-                "single": 0
-            }
-        }, select(metric_list, "flush_count"))
+        self.assertIsNone(select(metric_list, "num_deleted_docs"))
 
 
 class SystemStatsTests(TestCase):

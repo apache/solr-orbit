@@ -96,6 +96,21 @@ When Apache Solr Orbit runs operations at maximum throughput (no `target-through
 
 The error rate is the fraction of operations that returned an error response, expressed as a percentage. An error rate of `0` means every operation succeeded. Any non-zero error rate should be investigated before treating the throughput and latency figures as valid.
 
+### Solr node and index rows
+
+Above the task rows the report lists what the [telemetry devices](telemetry.md) measured on the Solr node and on the collections of the workload. A row appears when its value was measured; `--show-in-results all` lists every row, with an empty value for those that were not.
+
+| Row | What it is |
+|-----|-----------|
+| Median heap used, Max heap used | JVM heap in use, over the samples taken during the run |
+| Total Young Gen GC time and count, Total Old Gen GC time and count | Garbage collection that happened while the benchmark ran |
+| Number of documents, Deleted documents | Documents in the collections of the workload at the end of the run |
+| Store size | Size of the index files of those collections |
+| Transaction log size | Size of their transaction logs |
+| Segment count | Lucene segments in those collections |
+
+The collections are the ones the workload declares; the node may hold others that the benchmark did not touch, and they are left out. The garbage collection rows are the growth of the JVM's counters between the first and the last sample, so a run that is too short to take two samples shows none. A Solr node must serve the metrics of `/solr/admin/metrics` for any of these rows to appear: Solr 10.x serves them as Prometheus text.
+
 ## Result files
 
 Results are saved to `~/.solr-orbit/benchmarks/test-runs/` after each run:

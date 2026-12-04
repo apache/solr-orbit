@@ -661,32 +661,79 @@ class IndexSize(InternalTelemetryDevice):
 # Prometheus text format parser (shared with runner.py)
 # ---------------------------------------------------------------------------
 
-def _parse_prometheus_text(text: str) -> dict:
-    """
-    Parse Prometheus exposition text format into a flat dict of {metric_name: float}.
+_PROMETHEUS_LABEL = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
 
-    Lines starting with '#' are comments/help/type headers and are skipped.
-    Handles optional labels: metric_name{label="value"} value [timestamp]
 
-    When multiple series share the same base metric name (different labels),
-    values are accumulated (summed).
+def _parse_prometheus_samples(text: str) -> list:
     """
-    parsed_metrics = {}
+    Parse Prometheus exposition text into a list of ``(name, labels, value)`` samples.
+
+    Comment lines are skipped. Labels are kept, because Solr reports one series per
+    collection, handler, cache or garbage collector under the same metric name.
+    """
+    samples = []
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
-        if len(parts) < 2:
+        brace = line.find("{")
+        if brace == -1:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name, labels, rest = parts[0], {}, parts[1:]
+        else:
+            close = line.rfind("}")
+            if close < brace:
+                continue
+            name = line[:brace]
+            labels = dict(_PROMETHEUS_LABEL.findall(line[brace + 1:close]))
+            rest = line[close + 1:].split()
+        if not rest:
             continue
-        name_part = parts[0]
         try:
-            value = float(parts[1])
+            value = float(rest[0])
         except ValueError:
             continue
-        base_name = re.sub(r"\{[^}]*\}", "", name_part)
-        parsed_metrics[base_name] = parsed_metrics.get(base_name, 0.0) + value
+        samples.append((name, labels, value))
+    return samples
+
+
+def _parse_prometheus_text(text: str) -> dict:
+    """
+    Parse Prometheus exposition text into a flat dict of {metric_name: float}.
+
+    Series that share a metric name (different labels) are summed.
+    """
+    parsed_metrics = {}
+    for name, _labels, value in _parse_prometheus_samples(text):
+        parsed_metrics[name] = parsed_metrics.get(name, 0.0) + value
     return parsed_metrics
+
+
+def _total(samples: list, metric: str, **labels):
+    """Sum of the samples of ``metric`` whose labels equal ``labels``; None when none matches."""
+    values = [v for n, lbl, v in samples if n == metric and all(lbl.get(k) == want for k, want in labels.items())]
+    return sum(values) if values else None
+
+
+def _by_collection(samples: list, metric: str, **labels) -> dict:
+    """Sum of the samples of ``metric`` per value of the ``collection`` label."""
+    result = {}
+    for n, lbl, v in samples:
+        if n == metric and "collection" in lbl and all(lbl.get(k) == want for k, want in labels.items()):
+            result[lbl["collection"]] = result.get(lbl["collection"], 0.0) + v
+    return result
+
+
+def _gc_kind(collector_name: str):
+    """Classify a garbage collector as "young", "old" or None (concurrent phases count only in the total)."""
+    lowered = collector_name.lower()
+    if "young" in lowered or "minor" in lowered or "eden" in lowered:
+        return "young"
+    if "old" in lowered or "major" in lowered or "tenured" in lowered:
+        return "old"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +776,11 @@ class SolrTelemetryDevice(TelemetryDevice):
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=self._sample_interval * 2 + 5)
+        # One last sample, so that counters that grow during the run are read at its end and not up to one interval before it.
+        try:
+            self._collect()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("%s: final collection error: %s", self.__class__.__name__, exc)
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -754,7 +806,7 @@ class SolrTelemetryDevice(TelemetryDevice):
         """
         raw = self._client.get_node_metrics()
         if isinstance(raw, str):
-            return "prometheus", _parse_prometheus_text(raw)
+            return "prometheus", _parse_prometheus_samples(raw)
         return "json", raw if isinstance(raw, dict) else {}
 
     @staticmethod
@@ -768,11 +820,6 @@ class SolrTelemetryDevice(TelemetryDevice):
             if current is None:
                 return default
         return current
-
-    @staticmethod
-    def _get_metric_prometheus(data: dict, metric_name: str, default=None):
-        """Look up a metric by exact base name from a parsed Prometheus dict."""
-        return data.get(metric_name, default)
 
     def _put(self, name: str, value, unit: str, task: str = "", meta: dict = None) -> None:
         """Write a single metric to the metrics store."""
@@ -872,20 +919,36 @@ class SolrJvmStats(SolrTelemetryDevice):
         if gc_old_time is not None:
             self._put("jvm_gc_old_time_ms", gc_old_time, "ms")
 
-    def _collect_prometheus(self, data: dict) -> None:
-        mapping = {
-            "jvm_memory_heap_used_bytes": ("jvm_heap_used_bytes", "bytes"),
-            "jvm_memory_heap_max_bytes": ("jvm_heap_max_bytes", "bytes"),
-            "jvm_gc_collection_count": ("jvm_gc_count", ""),
-            "jvm_gc_collection_time_ms": ("jvm_gc_time_ms", "ms"),
-            "jvm_threads_current": ("jvm_thread_count", ""),
-            "jvm_threads_peak": ("jvm_thread_peak_count", ""),
-            "jvm_buffer_pool_used_bytes": ("jvm_buffer_pool_direct_bytes", "bytes"),
-        }
-        for prom_name, (osb_name, unit) in mapping.items():
-            val = self._get_metric_prometheus(data, prom_name)
-            if val is not None:
-                self._put(osb_name, val, unit)
+    def _collect_prometheus(self, samples: list) -> None:
+        heap_used = _total(samples, "jvm_memory_used_bytes", jvm_memory_type="heap")
+        heap_max = _total(samples, "jvm_memory_limit_bytes", jvm_memory_type="heap")
+        threads = _total(samples, "jvm_thread_count")
+        direct = _total(samples, "jvm_buffer_memory_used_bytes", jvm_buffer_pool_name="direct")
+        mapped = _total(samples, "jvm_buffer_memory_used_bytes", jvm_buffer_pool_name="mapped")
+        for name, value, unit in (("jvm_heap_used_bytes", heap_used, "bytes"),
+                                  ("jvm_heap_max_bytes", heap_max, "bytes"),
+                                  ("jvm_thread_count", threads, ""),
+                                  ("jvm_buffer_pool_direct_bytes", direct, "bytes"),
+                                  ("jvm_buffer_pool_mapped_bytes", mapped, "bytes")):
+            if value is not None:
+                self._put(name, value, unit)
+
+        counts = {"": 0.0, "young": 0.0, "old": 0.0}
+        seconds = {"": 0.0, "young": 0.0, "old": 0.0}
+        seen = False
+        for sample_name, labels, value in samples:
+            if sample_name not in ("jvm_gc_duration_seconds_count", "jvm_gc_duration_seconds_sum"):
+                continue
+            seen = True
+            target = counts if sample_name.endswith("_count") else seconds
+            target[""] += value
+            kind = _gc_kind(labels.get("jvm_gc_name", ""))
+            if kind:
+                target[kind] += value
+        if seen:
+            for kind, prefix in (("", "jvm_gc"), ("young", "jvm_gc_young"), ("old", "jvm_gc_old")):
+                self._put(prefix + "_count", counts[kind], "")
+                self._put(prefix + "_time_ms", seconds[kind] * 1000.0, "ms")
 
 
 # ---------------------------------------------------------------------------
@@ -963,17 +1026,10 @@ class SolrNodeStats(SolrTelemetryDevice):
         if http_requests is not None:
             self._put("node_http_requests_total", http_requests, "")
 
-    def _collect_metrics_prometheus(self, data: dict) -> None:
-        mapping = {
-            "solr_metrics_core_query_requests_total": ("query_handler_requests_total", ""),
-            "solr_metrics_core_query_errors_total": ("query_handler_errors_total", ""),
-            "solr_metrics_core_query_request_times_mean_ms": ("query_handler_avg_latency_ms", "ms"),
-            "solr_metrics_jetty_requests_total": ("node_http_requests_total", ""),
-        }
-        for prom_name, (osb_name, unit) in mapping.items():
-            val = self._get_metric_prometheus(data, prom_name)
-            if val is not None:
-                self._put(osb_name, val, unit)
+    def _collect_metrics_prometheus(self, samples: list) -> None:
+        requests = _total(samples, "solr_node_requests_times_milliseconds_count")
+        if requests is not None:
+            self._put("node_http_requests_total", requests, "")
 
 
 # ---------------------------------------------------------------------------
@@ -1000,31 +1056,44 @@ class SolrCollectionStats(SolrTelemetryDevice):
             cluster = self._client.get_cluster_status()
             col_state = cluster.get("collections", {})
             target_collections = self._collections or list(col_state.keys())
+            samples = self._prometheus_samples()
 
             for col_name in target_collections:
-                self._collect_collection(col_name)
+                self._collect_collection(col_name, samples)
         except Exception as exc:
             logging.getLogger(__name__).debug("SolrCollectionStats: cluster status error: %s", exc)
 
-    def _collect_collection(self, collection: str) -> None:
+    def _prometheus_samples(self) -> list:
+        """The samples of /admin/metrics, or an empty list when the node does not serve Prometheus text."""
         try:
-            resp = self._client._get(f"/api/collections/{collection}/core-properties")
-            data = resp.json()
-            num_docs = 0
-            index_size = 0
-            for _core_name, props in data.get("core-properties", {}).items():
-                num_docs += props.get("numDocs", 0)
-                index_size += props.get("indexHeapUsageBytes", 0)
-
-            self._put("num_docs", num_docs, "docs", meta={"collection": collection})
-            if index_size:
-                self._put("index_size_bytes", index_size, "bytes",
-                          meta={"collection": collection})
-        except Exception:
-            pass
+            fmt, data = self._fetch_node_metrics_parsed()
+        except Exception as exc:
+            logging.getLogger(__name__).debug("SolrCollectionStats: metrics error: %s", exc)
+            return []
+        return data if fmt == "prometheus" else []
+    def _collect_collection(self, collection: str, samples: list = ()) -> None:
+        sizes = _by_collection(samples, "solr_core_index_size_megabytes")
+        if collection in sizes:
+            meta = {"collection": collection}
+            self._put("index_size_bytes", sizes[collection] * 1024 * 1024, "bytes", meta=meta)
+            for metric, prom_name, unit in (("num_docs", "solr_core_indexsearcher_index_num_docs", "docs"),
+                                            ("segment_count", "solr_core_segments", ""),
+                                            ("tlog_size_bytes", "solr_core_update_log_size_remaining_bytes", "bytes")):
+                value = _by_collection(samples, prom_name).get(collection)
+                if value is not None:
+                    self._put(metric, value, unit, meta=meta)
+        else:
+            try:
+                resp = self._client._get(f"/api/collections/{collection}/core-properties")
+                data = resp.json()
+                num_docs = 0
+                for _core_name, props in data.get("core-properties", {}).items():
+                    num_docs += props.get("numDocs", 0)
+                self._put("num_docs", num_docs, "docs", meta={"collection": collection})
+            except Exception:
+                pass
 
         self._fetch_luke_stats(collection)
-
     def _fetch_luke_stats(self, collection: str) -> None:
         try:
             resp = self._client._get(
@@ -1032,7 +1101,9 @@ class SolrCollectionStats(SolrTelemetryDevice):
             )
             info = resp.json().get("index", {})
             num_docs = info.get("numDocs")
-            deleted_docs = info.get("deletedDocs") or info.get("numDeletedDocs")
+            deleted_docs = info.get("deletedDocs")
+            if deleted_docs is None:
+                deleted_docs = info.get("numDeletedDocs")
             segment_count = info.get("segmentCount")
 
             if num_docs is not None:
@@ -1088,19 +1159,22 @@ class SolrQueryStats(SolrTelemetryDevice):
             if val is not None:
                 self._put(osb_name, val, unit)
 
-    def _collect_prometheus(self, data: dict) -> None:
-        mapping = {
-            "solr_metrics_core_query_request_times_p50_ms": ("query_latency_p50_ms", "ms"),
-            "solr_metrics_core_query_request_times_p99_ms": ("query_latency_p99_ms", "ms"),
-            "solr_metrics_core_query_request_times_p999_ms": ("query_latency_p999_ms", "ms"),
-            "solr_metrics_core_query_requests_total": ("query_requests_total", ""),
-            "solr_metrics_core_query_errors_total": ("query_errors_total", ""),
-            "solr_metrics_core_cache_hitratio": ("query_cache_hit_ratio", ""),
-        }
-        for prom_name, (osb_name, unit) in mapping.items():
-            val = self._get_metric_prometheus(data, prom_name)
-            if val is not None:
-                self._put(osb_name, val, unit)
+    def _collect_prometheus(self, samples: list) -> None:
+        requests = _total(samples, "solr_core_requests_total", category="QUERY")
+        errors = _total(samples, "solr_node_requests_errors_total", category="QUERY")
+        time_ms = _total(samples, "solr_core_requests_times_milliseconds_sum", category="QUERY")
+        time_count = _total(samples, "solr_core_requests_times_milliseconds_count", category="QUERY")
+        hits = _total(samples, "solr_core_indexsearcher_cache_lookups_total", name="filterCache", result="hit")
+        misses = _total(samples, "solr_core_indexsearcher_cache_lookups_total", name="filterCache", result="miss")
+
+        if requests is not None:
+            self._put("query_requests_total", requests, "")
+        if errors is not None:
+            self._put("query_errors_total", errors, "")
+        if time_ms is not None and time_count:
+            self._put("query_avg_latency_ms", time_ms / time_count, "ms")
+        if hits is not None and misses is not None and hits + misses > 0:
+            self._put("query_cache_hit_ratio", hits / (hits + misses), "")
 
 
 # ---------------------------------------------------------------------------
@@ -1140,18 +1214,24 @@ class SolrIndexingStats(SolrTelemetryDevice):
             if val is not None:
                 self._put(osb_name, val, unit)
 
-    def _collect_prometheus(self, data: dict) -> None:
-        mapping = {
-            "solr_metrics_core_update_requests_total": ("indexing_requests_total", ""),
-            "solr_metrics_core_update_errors_total": ("indexing_errors_total", ""),
-            "solr_metrics_core_update_request_times_mean_ms": ("indexing_avg_time_ms", "ms"),
-            "solr_metrics_core_index_merge_major_running": ("index_merge_major_running", ""),
-            "solr_metrics_core_index_merge_minor_running": ("index_merge_minor_running", ""),
-        }
-        for prom_name, (osb_name, unit) in mapping.items():
-            val = self._get_metric_prometheus(data, prom_name)
-            if val is not None:
-                self._put(osb_name, val, unit)
+    def _collect_prometheus(self, samples: list) -> None:
+        requests = _total(samples, "solr_core_requests_total", category="UPDATE")
+        errors = _total(samples, "solr_node_requests_errors_total", category="UPDATE")
+        time_ms = _total(samples, "solr_core_requests_times_milliseconds_sum", category="UPDATE")
+        time_count = _total(samples, "solr_core_requests_times_milliseconds_count", category="UPDATE")
+        added = _total(samples, "solr_core_update_cumulative_ops", ops="adds")
+        flushes = _total(samples, "solr_core_indexwriter_flushes_total")
+        pending = _total(samples, "solr_core_update_docs_pending_commit")
+
+        for name, value, unit in (("indexing_requests_total", requests, ""),
+                                  ("indexing_errors_total", errors, ""),
+                                  ("indexing_docs_added_total", added, "docs"),
+                                  ("index_flushes_total", flushes, ""),
+                                  ("indexing_docs_pending_commit", pending, "docs")):
+            if value is not None:
+                self._put(name, value, unit)
+        if time_ms is not None and time_count:
+            self._put("indexing_avg_time_ms", time_ms / time_count, "ms")
 
 
 # ---------------------------------------------------------------------------
@@ -1201,15 +1281,20 @@ class SolrCacheStats(SolrTelemetryDevice):
             if hitratio is not None:
                 self._put("cache_hit_ratio", hitratio, "", meta=meta)
 
-    def _collect_prometheus(self, data: dict) -> None:
-        aggregate_mappings = {
-            "solr_metrics_core_cache_hits_total": ("cache_hits_total", ""),
-            "solr_metrics_core_cache_inserts_total": ("cache_inserts_total", ""),
-            "solr_metrics_core_cache_evictions_total": ("cache_evictions_total", ""),
-            "solr_metrics_core_cache_ram_bytes_used": ("cache_memory_bytes", "bytes"),
-            "solr_metrics_core_cache_hitratio": ("cache_hit_ratio", ""),
-        }
-        for prom_name, (osb_name, unit) in aggregate_mappings.items():
-            val = self._get_metric_prometheus(data, prom_name)
-            if val is not None:
-                self._put(osb_name, val, unit, meta={"cache": "aggregate"})
+    def _collect_prometheus(self, samples: list) -> None:
+        for cache_name in self.CACHE_NAMES:
+            hits = _total(samples, "solr_core_indexsearcher_cache_lookups_total", name=cache_name, result="hit")
+            misses = _total(samples, "solr_core_indexsearcher_cache_lookups_total", name=cache_name, result="miss")
+            inserts = _total(samples, "solr_core_indexsearcher_cache_ops_total", name=cache_name, ops="inserts")
+            evictions = _total(samples, "solr_core_indexsearcher_cache_ops_total", name=cache_name, ops="evictions")
+            ram = _total(samples, "solr_core_indexsearcher_cache_ram_used_bytes", name=cache_name)
+
+            meta = {"cache": cache_name}
+            for name, value, unit in (("cache_hits_total", hits, ""),
+                                      ("cache_inserts_total", inserts, ""),
+                                      ("cache_evictions_total", evictions, ""),
+                                      ("cache_memory_bytes", ram, "bytes")):
+                if value is not None:
+                    self._put(name, value, unit, meta=meta)
+            if hits is not None and misses is not None and hits + misses > 0:
+                self._put("cache_hit_ratio", hits / (hits + misses), "", meta=meta)
