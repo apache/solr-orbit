@@ -451,6 +451,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
     _rename_operation_references(output_dir, _renamed_operations)
+    _write_workloads_parts(output_dir, issues)
+    _write_workloads_tasks(output_dir, issues)
     _drop_inert_keys(output_dir)
     _name_solr_in_descriptions(output_dir)
 
@@ -756,6 +758,109 @@ def _drop_inert_keys(output_dir: str):
                 if new_text != text:
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(new_text)
+
+
+# The two shared parts of a converted workload in Solr's terms: the cluster state read for a health check, and an optimize alone
+_CHECK_CLUSTER_HEALTH_PART = """{
+  "name": "check-cluster-health",
+  "operation": {
+    "operation-type": "raw-request",
+    "method": "GET",
+    "path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"
+  }
+}
+"""
+_OPTIMIZE_PART = """{
+  "operation": {
+    "operation-type": "optimize"{% if max_segments is defined %},
+    "max-segments": {{ max_segments }}{% endif %}
+  }
+}
+"""
+
+
+def _write_workloads_parts(output_dir: str, issues: list):
+    """
+    Write the cluster-health and force-merge parts of a converted workload for Solr.
+
+    Upstream waits for the cluster to be green, which a Solr collection creation already is when it returns, and after a
+    force-merge refreshes and waits for merges, which Solr's synchronous optimize has finished. A part that is not the
+    converted upstream one is left as it is.
+    """
+    parts = os.path.join(output_dir, "common_operations")
+    for filename, marker, text, said in (
+        ("check_cluster_health.json", '"operation-type": "cluster-health"', _CHECK_CLUSTER_HEALTH_PART,
+         "check-cluster-health reads the cluster state and does not wait for a status: a Solr collection creation has returned when it is read"),
+        ("force_merge.json", '"operation-type": "wait-for-merges"', _OPTIMIZE_PART,
+         "the force-merge part is an optimize alone: Solr's optimize returns when the merge is done, "
+         "so the refresh and the wait for merges that follow it upstream are left out"),
+    ):
+        path = os.path.join(parts, filename)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                if marker not in f.read():
+                    continue
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            issues.append(f"{filename}: {said}")
+
+
+_CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"operation-type": "raw-request", "method": "GET", '
+                              '"path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"}}')
+_OPTIMIZE_OPERATION = '{"operation-type": "optimize"{% if max_segments is defined %}, "max-segments": {{ max_segments }}{% endif %}}'
+# the task after a force merge is named after a commit by the time this runs: the rename of refresh-after-* comes first
+_AFTER_FORCE_MERGE_TASKS = ("commit-after-force-merge", "refresh-after-force-merge", "wait-until-merges-finish")
+
+
+def _write_workloads_tasks(output_dir: str, issues: list):
+    """
+    The same forms as ``_write_workloads_parts`` for the tasks a test procedure writes inline.
+
+    The cluster-health task, the force-merge operation (upstream gives it a request timeout and a parameter of its own) and
+    the refresh and the wait for merges after it. Textual, like the exclusions, because Jinja2 keeps the file from being parsed.
+    """
+    folder = os.path.join(output_dir, "test_procedures")
+    if not os.path.isdir(folder):
+        return
+    for entry in sorted(os.listdir(folder)):
+        if not entry.endswith(".json"):
+            continue
+        path = os.path.join(folder, entry)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        spans = _object_spans(text)
+        edits = []   # (start, end, replacement or None to remove the task)
+        for start, end in spans.items():
+            body = text[start:end]
+            head = body[:body.find("{", 1)] if "{" in body[1:] else body
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+            inner = any(start < s2 and e2 <= end for s2, e2 in spans.items())
+            if name and name.group(1) == "check-cluster-health" and '"operation-type": "cluster-health"' in body:
+                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK, "the check-cluster-health task"))
+            elif name and name.group(1) in _AFTER_FORCE_MERGE_TASKS and ('"operation-type": "wait-for-merges"' in body
+                                                                         or '"operation-type": "commit"' in body):
+                edits.append((start, end, None, f"the {name.group(1)} task"))
+            elif re.match(r'\{\s*"operation-type"\s*:\s*"optimize"', body) and not inner and "request-timeout" in body:
+                collection = re.search(r'"collection"\s*:\s*("(?:[^"\\]|\\.)*")', body)
+                replacement = _OPTIMIZE_OPERATION if not collection else _OPTIMIZE_OPERATION.replace(
+                    '"optimize"', '"optimize", "collection": ' + collection.group(1), 1)
+                edits.append((start, end, replacement, "the optimize operation"))
+        if not edits:
+            continue
+        for start, end, new, _what in sorted(edits, reverse=True):
+            if new is None:
+                after = re.match(r"\s*,", text[end:])
+                if after:
+                    end += after.end()
+                else:
+                    before = re.search(r",\s*$", text[:start])
+                    start = before.start() if before else start
+                text = text[:start] + text[end:]
+            else:
+                text = text[:start] + new + text[end:]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        issues.extend(f"{entry}: {what} written as in the shared parts" for *_rest, what in sorted(edits))
 
 
 def _has_auto_date_histogram(aggs: dict) -> bool:
