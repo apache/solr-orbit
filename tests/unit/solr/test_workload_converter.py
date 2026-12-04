@@ -29,6 +29,8 @@ from solrorbit.conversion.workload_converter import (
     _convert_merge_wait_text,
     _convert_operations_text,
     _convert_operation,
+    _excluded_operations,
+    _remove_excluded_tasks,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -288,6 +290,73 @@ class TestRenameReachesOnlyReferences(unittest.TestCase):
         _setup_in_place(tasks)
         self.assertEqual({"operation": "commit", "collection": "a"}, tasks[0])
         self.assertEqual({"operation": {"operation-type": "commit", "collection": "b"}}, tasks[1])
+class TestWorkloadPyTodos(unittest.TestCase):
+    """The sources a copied workload.py registers are marked in the file and listed in CONVERTED.md."""
+
+    WORKLOAD_PY = ("import random\n\n\n"
+                   "def register(registry):\n"
+                   "    registry.register_param_source(\"terms-source\", TermsSource)\n"
+                   "    registry.register_standard_value_source(\"range\", \"total_amount\", total_amount)\n"
+                   "    registry.register_standard_value_source(\"auto_histo\", \"when\", when)\n"
+                   "    registry.register_runner(\"delete-snapshot\", delete_snapshot, async_runner=True)\n")
+
+    def _todos(self, text, skipped=()):
+        from solrorbit.conversion.workload_converter import _workload_py_todos
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "workload.py")
+            if text is not None:
+                with open(path, "w") as f:
+                    f.write(text)
+            todos = _workload_py_todos(tmp, list(skipped))
+            written = open(path).read() if text is not None else None
+            return todos, written
+
+    def test_each_registered_source_is_listed_with_its_line_in_the_file_as_written(self):
+        todos, written = self._todos(self.WORKLOAD_PY)
+        lines = written.split("\n")
+        self.assertEqual(4, len(todos))
+        for line, call, _ in todos:
+            self.assertIn(call.split("(")[0], lines[line - 1])
+            self.assertIn("TODO(solr-orbit)", lines[line - 2])
+
+    def test_the_comment_has_the_indentation_of_the_call_and_is_not_added_twice(self):
+        from solrorbit.conversion.workload_converter import _workload_py_todos
+        _, written = self._todos(self.WORKLOAD_PY)
+        self.assertTrue(all(line.startswith("    # TODO(solr-orbit)") for line in written.split("\n") if "TODO" in line))
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "workload.py"), "w") as f:
+                f.write(written)
+            again = _workload_py_todos(tmp, [])
+            self.assertEqual(written, open(os.path.join(tmp, "workload.py")).read())
+            self.assertEqual(4, len(again))
+
+    def test_a_source_of_a_left_out_operation_says_to_remove_it(self):
+        todos, _ = self._todos(self.WORKLOAD_PY, skipped=["auto_histo (auto_date_histogram)", "delete-snapshot"])
+        hints = {call.split("(")[1].split(",")[0].strip("'"): hint for _, call, hint in todos}
+        self.assertIn("remove this line", hints["auto_histo"])
+        self.assertIn("remove this line", hints["delete-snapshot"])
+        self.assertNotIn("remove this line", hints["range"])
+
+    def test_without_a_workload_py_there_is_nothing_to_port(self):
+        self.assertEqual(([], None), self._todos(None))
+
+    def test_a_workload_py_that_is_not_python_is_one_line(self):
+        todos, _ = self._todos("def register(:\n")
+        self.assertEqual(1, len(todos))
+        self.assertIn("by hand", todos[0][2])
+
+    def test_converted_md_lists_them_under_their_own_heading(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [], "operations": [], "test_procedures": []}, f)
+        with open(os.path.join(src, "workload.py"), "w") as f:
+            f.write(self.WORKLOAD_PY)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "CONVERTED.md")) as f:
+            record = f.read()
+        self.assertIn("## workload.py: to port", record)
+        self.assertEqual(4, record.count("- line "))
+        self.assertIn("register_param_source('terms-source', TermsSource)", record)
 
 
 class TestOperationNamesUseFacet(unittest.TestCase):
@@ -1424,3 +1493,458 @@ class TestMetricsOperationNames(unittest.TestCase):
               "condition": {"path": "_all.total.merges.current", "expected-value": 0}}
         _convert_operation(op, [], [], "", "")
         self.assertEqual("wait-for-merges", op["operation-type"])
+class TestExcludedOperations(unittest.TestCase):
+    """An operation the translator cannot carry is left out and reported, never emitted as a stub."""
+
+    def setUp(self):
+        _excluded_operations.clear()
+
+    def _op(self, name, body):
+        op = {"name": name, "operation-type": "search", "body": body}
+        skipped = []
+        return op, _convert_operation(op, [], skipped, "", ""), skipped
+
+    def test_a_search_with_pages_and_an_untranslatable_query_is_left_out_not_run_as_a_match_all(self):
+        op = {"name": "paged", "operation-type": "search", "pages": 3, "results-per-page": 10,
+              "body": {"query": {"script_score": {"query": {"match_all": {}}, "script": {}}}}}
+        skipped = []
+        kept = _convert_operation(op, [], skipped, "", "")
+        self.assertFalse(kept)
+        self.assertIn("script_score", _excluded_operations["paged"])
+        self.assertEqual(1, len(skipped))
+
+    def test_an_operation_whose_body_file_cannot_be_translated_is_left_out(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            with open(os.path.join(src, "q.json"), "w") as f:
+                json.dump({"query": {"script_score": {"query": {"match_all": {}}, "script": {}}}}, f)
+            op = {"name": "from-file", "operation-type": "search", "body-params": {"body": "q.json"}}
+            skipped = []
+            kept = _convert_operation(op, [], skipped, src, out)
+            self.assertFalse(kept)
+            self.assertIn("q.json", _excluded_operations["from-file"])
+            self.assertFalse(os.path.exists(os.path.join(out, "q.json")))
+
+    def test_an_untranslatable_query_leaves_the_operation_out_with_its_reason(self):
+        _, kept, skipped = self._op("scripted", {"query": {"script_score": {"query": {"match_all": {}}, "script": {}}}})
+        self.assertFalse(kept)
+        self.assertIn("scripted", _excluded_operations)
+        self.assertIn("script_score", _excluded_operations["scripted"])
+        self.assertEqual(["scripted (not translated: %s)" % _excluded_operations["scripted"][len("not translated: "):]], skipped)
+
+    def test_an_unsupported_aggregation_leaves_the_operation_out(self):
+        _, kept, _ = self._op("sampled", {"size": 0, "aggs": {"s": {"sampler": {"shard_size": 100}}}})
+        self.assertFalse(kept)
+        self.assertIn("sampler", _excluded_operations["sampled"])
+
+    def test_a_translatable_operation_is_kept_and_translated(self):
+        op, kept, skipped = self._op("all", {"query": {"match_all": {}}})
+        self.assertTrue(kept)
+        self.assertEqual({}, _excluded_operations)
+        self.assertEqual([], skipped)
+        self.assertEqual("*:*", op["body"]["query"])
+
+    def test_an_operation_type_with_no_solr_counterpart_is_left_out_with_a_reason(self):
+        op = {"name": "polling-ingest", "operation-type": "produce-stream-message"}
+        self.assertFalse(_convert_operation(op, [], [], "", ""))
+        self.assertIn("produce-stream-message", _excluded_operations["polling-ingest"])
+
+
+class TestRemoveExcludedTasks(unittest.TestCase):
+    PROCEDURES = """[
+    {
+      "name": "default",
+      "schedule": [
+        {
+          "operation": "keep-first",
+          "iterations": {{ keep_first_iterations or iterations | default(10) | tojson }}
+        },
+        {
+          "operation": "gone",
+          "iterations": {{ gone_iterations or iterations | default(10) | tojson }}
+        },
+        {
+          "parallel": {
+            "tasks": [
+              {"operation": "keep-second"},
+              {"operation": "gone"}
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "only-for-gone",
+      "schedule": [
+        {"operation": "gone"},
+        {"operation": "keep-third"}
+      ]
+    }
+]"""
+
+    def setUp(self):
+        _excluded_operations.clear()
+        _excluded_operations["gone"] = "no Solr translation"
+
+    def _run(self, files, workload="w"):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            for name, text in files.items():
+                with open(os.path.join(out, "test_procedures", name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            issues = []
+            _remove_excluded_tasks(out, workload, issues)
+            result = {}
+            for name in files:
+                path = os.path.join(out, "test_procedures", name)
+                result[name] = open(path, encoding="utf-8").read() if os.path.exists(path) else None
+            return result, issues
+
+    def test_tasks_of_a_skipped_operation_are_removed_wherever_they_stand(self):
+        result, issues = self._run({"default.json": self.PROCEDURES})
+        text = result["default.json"]
+        self.assertNotIn('"gone"', text)
+        for kept in ("keep-first", "keep-second", "keep-third"):
+            self.assertIn('"%s"' % kept, text)
+        self.assertEqual(3, len([i for i in issues if "task of 'gone'" in i]))
+        self.assertEqual(3, len(issues))
+        # what is left is still a comma-correct list: Jinja2 expressions aside, it parses
+        rendered = text.replace("{{ keep_first_iterations or iterations | default(10) | tojson }}", "10")
+        self.assertEqual(["default", "only-for-gone"], [p["name"] for p in json.loads(rendered)])
+
+    def test_a_listed_procedure_is_removed_for_its_workload_only(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._EXCLUDED_PROCEDURES[("w", "only-for-gone")] = "reason"
+        try:
+            result, issues = self._run({"default.json": self.PROCEDURES})
+            self.assertNotIn("only-for-gone", result["default.json"])
+            self.assertTrue(any("procedure 'only-for-gone': reason" in i for i in issues))
+            other, _ = self._run({"default.json": self.PROCEDURES}, workload="other")
+            self.assertIn("only-for-gone", other["default.json"])
+        finally:
+            del wc._EXCLUDED_PROCEDURES[("w", "only-for-gone")]
+
+    def test_a_file_that_held_only_a_removed_procedure_is_deleted(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._EXCLUDED_PROCEDURES[("w", "alone")] = "reason"
+        try:
+            result, _ = self._run({"alone.json": '{\n  "name": "alone",\n  "schedule": [ {"operation": "x"} ]\n}\n'})
+            self.assertIsNone(result["alone.json"])
+        finally:
+            del wc._EXCLUDED_PROCEDURES[("w", "alone")]
+
+    def test_nothing_is_touched_when_nothing_was_skipped(self):
+        _excluded_operations.clear()
+        result, issues = self._run({"default.json": self.PROCEDURES})
+        self.assertEqual(self.PROCEDURES, result["default.json"])
+        self.assertEqual([], issues)
+
+
+class TestTrailingCommas(unittest.TestCase):
+    def test_a_comma_before_the_closing_bracket_goes_and_the_others_stay(self):
+        from solrorbit.conversion.workload_converter import _without_trailing_commas
+        text = '{"schedule": [\n {% with a=1 %}\n {{ benchmark.collect(parts="x.json") }},\n {% endwith %}\n ], "n": [1, 2], "s": "a,]"}'
+        self.assertEqual('{"schedule": [\n {% with a=1 %}\n {{ benchmark.collect(parts="x.json") }}\n {% endwith %}\n ], "n": [1, 2], "s": "a,]"}',
+                         _without_trailing_commas(text))
+
+    def test_a_comma_before_an_expression_is_not_a_trailing_comma(self):
+        from solrorbit.conversion.workload_converter import _without_trailing_commas
+        text = '[{"a": 1},\n {{ benchmark.collect(parts="x.json") }}\n ]'
+        self.assertEqual(text, _without_trailing_commas(text))
+
+    def test_a_procedure_left_with_only_its_setup_stays_loadable(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "default.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('[{"name": "p", "schedule": [\n {{ benchmark.collect(parts="setup.json") }},\n'
+                        ' {"operation": "gone"}\n ]}]')
+            _excluded_operations.clear()
+            _excluded_operations["gone"] = "no Solr translation"
+            _remove_excluded_tasks(out, "w", [])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual('[{"name": "p", "schedule": [\n {{ benchmark.collect(parts="setup.json") }}\n ]}]', f.read())
+
+
+class TestSnapshotBranch(unittest.TestCase):
+    SETUP = ('{% if use_snapshot %}\n  {% with a=1 %}\n    {{ benchmark.collect(parts="restore_snapshot.json") }}\n  {% endwith %}\n'
+             '{% else %}\n  {{ benchmark.collect(parts="create_index.json") }},\n  {{ benchmark.collect(parts="index_append.json") }}\n{% endif %}')
+
+    def test_only_the_indexing_path_is_kept_and_the_restore_part_is_deleted(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "common_operations"))
+        for name, text in (("workload_setup.json", self.SETUP), ("restore_snapshot.json", "{}"), ("other.json", "{% if x %}a{% endif %}")):
+            with open(os.path.join(out, "common_operations", name), "w", encoding="utf-8") as f:
+                f.write(text)
+        issues = []
+        wc._drop_snapshot_branch(out, issues)
+        with open(os.path.join(out, "common_operations", "workload_setup.json"), encoding="utf-8") as f:
+            kept = f.read()
+        self.assertEqual('{{ benchmark.collect(parts="create_index.json") }},\n  {{ benchmark.collect(parts="index_append.json") }}', kept)
+        self.assertEqual(["other.json", "workload_setup.json"], sorted(os.listdir(os.path.join(out, "common_operations"))))
+        self.assertEqual(1, len(issues))
+
+    def test_an_if_inside_the_snapshot_branch_does_not_end_it_early(self):
+        from solrorbit.conversion.workload_converter import _without_snapshot_branch
+        text = "{% if use_snapshot %}{% if x %}A{% else %}B{% endif %}restore{% else %}index{% endif %}"
+        self.assertEqual(("index", 1), _without_snapshot_branch(text))
+
+    def test_a_block_without_an_else_does_not_swallow_the_next_if(self):
+        from solrorbit.conversion.workload_converter import _without_snapshot_branch
+        text = '{"a": 1}, {% if use_snapshot %}{"r": 1},{% endif %}{% if y %}{"b": 2}{% else %}{"c": 3}{% endif %}'
+        self.assertEqual(('{"a": 1}, {% if y %}{"b": 2}{% else %}{"c": 3}{% endif %}', 1), _without_snapshot_branch(text))
+
+    def test_the_negated_condition_keeps_its_if_branch(self):
+        from solrorbit.conversion.workload_converter import _without_snapshot_branch
+        self.assertEqual(("index", 1), _without_snapshot_branch("{% if not use_snapshot %}index{% else %}restore{% endif %}"))
+
+    def test_a_block_with_an_elif_is_left_as_it_is(self):
+        from solrorbit.conversion.workload_converter import _without_snapshot_branch
+        text = "{% if use_snapshot %}a{% elif z %}b{% else %}c{% endif %}"
+        self.assertEqual((text, 0), _without_snapshot_branch(text))
+
+    def test_a_procedure_is_left_out_by_the_workloads_collection_not_by_the_name_of_its_folder(self):
+        for folder in ("geonames", "geo-copy"):
+            with tempfile.TemporaryDirectory() as parent, tempfile.TemporaryDirectory() as dst:
+                src = os.path.join(parent, folder)
+                os.makedirs(src)
+                with open(os.path.join(src, "index.json"), "w") as f:
+                    json.dump({"mappings": {"properties": {"name": {"type": "keyword"}}}}, f)
+                with open(os.path.join(src, "workload.json"), "w") as f:
+                    json.dump({"indices": [{"name": "geonames", "body": "index.json"}], "operations": [],
+                               "challenges": [{"name": "append-fast-with-conflicts", "schedule": [{"operation": "x"}]},
+                                              {"name": "append-no-conflicts", "schedule": [{"operation": "x"}]}]}, f)
+                convert_opensearch_workload(src, dst)
+                with open(os.path.join(dst, "workload.json")) as f:
+                    written = f.read()
+                self.assertNotIn("append-fast-with-conflicts", written, folder)
+                self.assertIn("append-no-conflicts", written, folder)
+
+    def test_a_workload_without_shared_parts_is_left_alone(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        wc._drop_snapshot_branch(out, [])
+        self.assertEqual([], os.listdir(out))
+
+    def test_the_snapshot_operations_give_the_node_setting_reason(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._excluded_operations.clear()
+        skipped = []
+        for op_type in ("create-snapshot", "restore-snapshot", "delete-snapshot", "create-snapshot-repository"):
+            _convert_operation({"name": op_type, "operation-type": op_type}, [], skipped, "", "")
+        self.assertEqual(4, len(skipped))
+        self.assertTrue(all(wc._excluded_operations[n].startswith("snapshots need a repository") for n in skipped))
+
+    def test_an_operations_file_left_empty_is_deleted_and_one_with_operations_is_kept(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "operations"))
+        for name, text in (("snapshot.json", "\n"), ("default.json", '{"name": "a"}')):
+            with open(os.path.join(out, "operations", name), "w", encoding="utf-8") as f:
+                f.write(text)
+        wc._remove_empty_operation_files(out)
+        self.assertEqual(["default.json"], os.listdir(os.path.join(out, "operations")))
+
+
+class TestReasonsForWhatIsLeftOut(unittest.TestCase):
+    BODY = {"size": 0, "query": {"range": {"dropoff_datetime": {"gte": "2015-01-01 00:00:00", "lt": "2016-01-01 00:00:00",
+                                                                "format": "yyyy-MM-dd HH:mm:ss"}}},
+            "aggs": {"a": {"auto_date_histogram": {"field": "dropoff_datetime", "buckets": 12}}}}
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._excluded_operations.clear()
+
+    def test_auto_date_histogram_is_left_out_with_its_reason(self):
+        from solrorbit.conversion import workload_converter as wc
+        op, skipped = {"name": "auto", "operation-type": "search", "body": json.loads(json.dumps(self.BODY))}, []
+        _convert_operation(op, [], skipped, "", "")
+        self.assertEqual(["auto (auto_date_histogram)"], skipped)
+        self.assertTrue(wc._excluded_operations["auto"].startswith("auto_date_histogram picks its bucket interval from the matched data"))
+
+    def test_a_search_with_a_date_histogram_is_kept(self):
+        body = json.loads(json.dumps(self.BODY))
+        body["aggs"] = {"a": {"date_histogram": {"field": "dropoff_datetime", "calendar_interval": "month"}}}
+        op, skipped = {"name": "kept", "operation-type": "search", "body": body}, []
+        _convert_operation(op, [], skipped, "", "")
+        self.assertEqual([], skipped)
+
+    def test_put_settings_says_what_the_setting_was_for(self):
+        from solrorbit.conversion import workload_converter as wc
+        _convert_operation({"name": "set-timeout", "operation-type": "put-settings"}, [], [], "", "")
+        self.assertIn("search.default_search_timeout", wc._excluded_operations["set-timeout"])
+        self.assertIn("timeAllowed", wc._excluded_operations["set-timeout"])
+
+
+
+
+class TestFastWithConflictsIsLeftOut(unittest.TestCase):
+    PROCEDURES = """[
+  {"name": "append-no-conflicts-index-only", "schedule": [{"operation": "index-append"}]},
+  {"name": "append-fast-with-conflicts", "schedule": [{"operation": "index-append"}]}
+]"""
+
+    def test_the_procedure_is_removed_from_geonames_with_its_reason_and_the_other_is_kept(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._excluded_operations.clear()
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "test_procedures"))
+        path = os.path.join(out, "test_procedures", "default.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self.PROCEDURES)
+        issues = []
+        _remove_excluded_tasks(out, "geonames", issues)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("append-fast-with-conflicts", text)
+        self.assertIn("append-no-conflicts-index-only", text)
+        self.assertTrue(any("append-fast-with-conflicts" in i and "Solr does not read" in i for i in issues))
+
+    def test_another_workload_keeps_a_procedure_of_that_name(self):
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "test_procedures"))
+        path = os.path.join(out, "test_procedures", "default.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self.PROCEDURES)
+        _remove_excluded_tasks(out, "another", [])
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("append-fast-with-conflicts", f.read())
+
+
+class TestWhatStrictModeRefuses(unittest.TestCase):
+    """A request body or an aggregation option the translation does not carry leaves the operation out, instead of measuring
+    another request."""
+
+    def _strict(self, body):
+        from solrorbit.conversion.query import translate_to_solr_json_dsl
+        return translate_to_solr_json_dsl(body, strict=True)
+
+    def test_a_body_key_that_is_not_carried_is_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for key in ("post_filter", "collapse", "min_score", "from", "_source", "highlight", "terminate_after", "search_after"):
+            with self.assertRaises(UntranslatableError, msg=key):
+                self._strict({"query": {"match_all": {}}, "size": 10, key: {}})
+
+    def test_the_keys_that_are_carried_are_accepted(self):
+        self.assertEqual({"query": "*:*", "limit": 10, "sort": "a asc"},
+                         self._strict({"query": {"match_all": {}}, "size": 10, "sort": [{"a": "asc"}], "track_total_hits": False}))
+
+    def test_a_terms_option_that_changes_the_buckets_is_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for option in ({"include": "a.*"}, {"missing": "n/a"}, {"order": {"_count": "asc"}}, {"min_doc_count": 5}):
+            with self.assertRaises(UntranslatableError, msg=str(option)):
+                self._strict({"aggs": {"a": {"terms": dict({"field": "f", "size": 3}, **option)}}})
+        self.assertEqual({"type": "terms", "field": "f", "limit": 3},
+                         self._strict({"aggs": {"a": {"terms": {"field": "f", "size": 3}}}})["facet"]["a"])
+
+    def test_an_aggregation_with_no_field_is_refused_where_it_used_to_be_dropped(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for agg in ({"terms": {"script": "x"}}, {"avg": {"script": "x"}}, {"date_histogram": {"calendar_interval": "day"}}):
+            with self.assertRaises(UntranslatableError, msg=str(agg)):
+                self._strict({"aggs": {"a": agg}})
+
+
+class TestInlineOperationsAreLeftOutToo(unittest.TestCase):
+    """An untranslatable operation written inside a procedure is left out with its task, like one in operations/."""
+
+    PREFIX = {"operation-type": "search", "index": "i", "body": {"query": {"prefix": {"title": "x"}}}}
+
+    def setUp(self):
+        _excluded_operations.clear()
+
+    def _convert(self, files, workload):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "index.json"), "w") as f:
+                json.dump({"mappings": {"properties": {"title": {"type": "keyword"}}}}, f)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump(workload, f)
+            for name, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(src, name)), exist_ok=True)
+                with open(os.path.join(src, name), "w") as f:
+                    f.write(text)
+            convert_opensearch_workload(src, dst)
+            out = {}
+            for root, _, entries in os.walk(dst):
+                for entry in entries:
+                    if entry.endswith((".json", ".md")):
+                        with open(os.path.join(root, entry)) as f:
+                            out[os.path.relpath(os.path.join(root, entry), dst)] = f.read()
+            return out
+
+    def test_in_a_procedure_file(self):
+        procedures = json.dumps([{"name": "keep", "schedule": [{"operation": "match-all"}, {"operation": dict(self.PREFIX)}]},
+                                 {"name": "only-prefix", "schedule": [{"operation": dict(self.PREFIX)}]}])
+        out = self._convert({"test_procedures/p.json": procedures},
+                            {"indices": [{"name": "i", "body": "index.json"}], "operations": [], "test_procedures": []})
+        written = json.loads(out["test_procedures/p.json"])
+        self.assertEqual(["keep"], [p["name"] for p in written])
+        self.assertEqual([{"operation": "match-all"}], written[0]["schedule"])
+        self.assertIn("only-prefix", out["CONVERTED.md"])
+
+    def test_in_a_procedure_written_in_workload_json_and_inside_a_parallel_task(self):
+        workload = {"indices": [{"name": "i", "body": "index.json"}], "operations": [],
+                    "test_procedures": [{"name": "p", "schedule": [
+                        {"parallel": {"tasks": [{"operation": dict(self.PREFIX)}]}},
+                        {"operation": dict(self.PREFIX)}, {"operation": "match-all"}]}]}
+        out = self._convert({}, workload)
+        self.assertEqual([{"operation": "match-all"}], json.loads(out["workload.json"])["test_procedures"][0]["schedule"])
+
+    def test_an_inline_operation_with_no_name_does_not_take_a_task_named_after_its_type_with_it(self):
+        procedures = json.dumps([{"name": "p", "schedule": [{"operation": "search"}, {"operation": dict(self.PREFIX)}]}])
+        operations = json.dumps([{"name": "search", "operation-type": "search", "body": {"query": {"match_all": {}}}}])
+        out = self._convert({"test_procedures/p.json": procedures, "operations/o.json": operations},
+                            {"indices": [{"name": "i", "body": "index.json"}], "operations": [], "test_procedures": []})
+        self.assertEqual([{"operation": "search"}], json.loads(out["test_procedures/p.json"])[0]["schedule"])
+
+
+class TestEmptySchedules(unittest.TestCase):
+    def test_a_procedure_and_a_parallel_with_no_task_left_go(self):
+        from solrorbit.conversion.workload_converter import _without_empty_schedules
+        text = ('[{"name": "a", "schedule": []},\n {"name": "b", "schedule": [{"parallel": {"tasks": []}}, {"operation": "x"}]},\n'
+                ' {"name": "c", "schedule": [{"operation": "y"}]}]')
+        written, taken = _without_empty_schedules(text)
+        self.assertEqual([{"name": "b", "schedule": [{"operation": "x"}]}, {"name": "c", "schedule": [{"operation": "y"}]}],
+                         json.loads(written))
+        self.assertEqual(["a parallel task with no task left", "procedure 'a' with no task left"], sorted(taken))
+
+    def test_a_procedure_whose_tasks_were_all_left_out_by_name_is_taken_out_with_them(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "p.json")
+            with open(path, "w") as f:
+                f.write('[{"name": "only", "schedule": [{"operation": "gone"}]}, {"name": "kept", "schedule": [{"operation": "ok"}]}]')
+            _excluded_operations.clear()
+            _excluded_operations["gone"] = "no Solr translation"
+            issues = []
+            _remove_excluded_tasks(out, "w", issues)
+            with open(path) as f:
+                self.assertEqual(["kept"], [p["name"] for p in json.load(f)])
+            self.assertTrue(any("only" in i for i in issues))
+
+
+class TestFieldTypes(unittest.TestCase):
+    def test_the_type_of_each_field_is_known_per_collection_after_the_config_sets_are_written(self):
+        from solrorbit.conversion import workload_converter as wc
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "a.json"), "w") as f:
+                json.dump({"mappings": {"properties": {"n": {"type": "long"}}}}, f)
+            with open(os.path.join(src, "b.json"), "w") as f:
+                json.dump({"mappings": {"properties": {"n": {"type": "integer"}}}}, f)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": "a", "body": "a.json"}, {"name": "b", "body": "b.json"}], "operations": [],
+                           "challenges": []}, f)
+            convert_opensearch_workload(src, dst)
+        self.assertEqual("plong", wc._field_types[("a", "n")])
+        self.assertEqual("pint", wc._field_types[("b", "n")])
+
+
+class TestTasksCutFromTheTextOfAProcedure(unittest.TestCase):
+    def test_the_comma_before_the_closing_bracket_goes_when_the_last_tasks_do(self):
+        from solrorbit.conversion.workload_converter import _convert_operations_text, _without_trailing_commas
+        _excluded_operations.clear()
+        text = ('{"name": "t", "schedule": [\n {% with a=1 %}\n {{ benchmark.collect(parts="setup.json") }},\n {% endwith %}\n'
+                ' {"name": "x", "operation": {"operation-type": "create-transform", "id": "t"}}\n ]}')
+        converted = _convert_operations_text(text, [], [])
+        self.assertNotIn("create-transform", converted)
+        self.assertEqual(converted, _without_trailing_commas(converted))   # nothing is left to remove
+        self.assertNotRegex(converted, r",\s*(\{%[^%]*%\}\s*)*\]")
