@@ -181,6 +181,7 @@ _OP_MAP = {
     "index": "bulk-index",
     "search": "search",
     "force-merge": "optimize",
+    "refresh": "commit",
     "create-index": "create-collection",
     "delete-index": "delete-collection",
     "raw-request": "raw-request",
@@ -214,6 +215,15 @@ _UNSUPPORTED_OPS = {
 _METRICS_OPERATIONS = {"index-stats": "collection-metrics", "node-stats": "node-metrics"}
 
 _AGG_TOKEN = re.compile(r"(?<![A-Za-z0-9])agg(?![A-Za-z0-9])")
+
+# Words of an upstream operation name that name an OpenSearch feature, and what Solr calls the same thing:
+# a scroll is paging with a cursor, a date histogram is a range facet over dates, and a function_score is a
+# function query. Renamed like the operations named after agg, with their ``<name>_*`` parameters.
+_SOLR_TERMS = (
+    (re.compile(r"(?<![A-Za-z0-9])scroll(?![A-Za-z0-9])"), "cursor_pagination"),
+    (re.compile(r"(?<![A-Za-z0-9])date_histogram(?![A-Za-z0-9])"), "date_range"),
+    (re.compile(r"(?<![A-Za-z0-9])function_score(?![A-Za-z0-9])"), "function_query"),
+)
 _renamed_operations = {}
 
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
@@ -253,6 +263,16 @@ def _setup_operation(op_type: str):
     return None
 
 
+def _commit_task_name(name):
+    """Upstream names the task that follows a bulk load or a force merge refresh-after-*; the step is a Solr commit."""
+    return "commit-" + name[len("refresh-"):] if isinstance(name, str) and name.startswith("refresh-after-") else name
+
+
+def _is_refresh(op) -> bool:
+    """An upstream refresh step, written as a bare operation name or as an object with the operation type."""
+    return op == "refresh" or (isinstance(op, dict) and op.get("operation-type") == "refresh")
+
+
 def _setup_text(text: str) -> str:
     """Text form of _setup_in_place, for a fragment Jinja2 keeps from being parsed: a bare refresh or delete-index."""
     for name in ("refresh", "delete-index"):
@@ -260,7 +280,11 @@ def _setup_text(text: str) -> str:
         if setup:
             text = re.sub(rf'"operation"(\s*):(\s*)"{name}"',
                           lambda m, setup=setup: '"operation"' + m.group(1) + ":" + m.group(2) + json.dumps(setup), text)
-    return text
+    # the task named after a refresh, when the operation that follows its name is a refresh (or already a commit)
+    text = re.sub(r'("name"\s*:\s*)"refresh-(after-[^"]*)"(\s*,\s*"operation"\s*:\s*(?:"(?:refresh|commit)"|\{[^{}]*?"operation-type"\s*:\s*"(?:refresh|commit)"))',
+                  r'\1"commit-\2"\3', text)
+    text = re.sub(r'("operation"\s*:\s*)"refresh"', r'\1"commit"', text)
+    return re.sub(r'("operation-type"\s*:\s*)"refresh"', r'\1"commit"', text)
 
 
 def _setup_in_place(node):
@@ -270,10 +294,22 @@ def _setup_in_place(node):
             _setup_in_place(item)
     elif isinstance(node, dict):
         op = node.get("operation")
+        was_refresh = _is_refresh(op)
         if isinstance(op, str):
             replacement = _setup_operation(op)
             if replacement:
                 node["operation"] = replacement
+            elif op == "refresh":
+                node["operation"] = "commit"
+        elif was_refresh:
+            op["operation-type"] = "commit"
+        if was_refresh:
+            # the step names its target as a collection, whether the index sits on the task or on the operation
+            for holder in (node, op if isinstance(op, dict) else {}):
+                if "index" in holder and "collection" not in holder:
+                    holder["collection"] = holder.pop("index")
+        if was_refresh and "name" in node:
+            node["name"] = _commit_task_name(node["name"])
         for value in node.values():
             if isinstance(value, (list, dict)):
                 _setup_in_place(value)
@@ -415,6 +451,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
     _rename_operation_references(output_dir, _renamed_operations)
+    _drop_inert_keys(output_dir)
+    _name_solr_in_descriptions(output_dir)
 
     # --- Write CONVERTED.md marker ---
     _write_converted_marker(output_dir, source_dir, skipped, issues)
@@ -638,6 +676,15 @@ def _convert_task(task, workload, source_dir, output_dir, issues, skipped):
         return
 
     if isinstance(op, dict):
+        loop = _rest_loop(op)
+        if loop:
+            task["operation"] = loop[0]
+            task.update(loop[1])
+            if task.get("name") == loop[2][0]:
+                task["name"] = loop[2][1]
+            issues.append(f"{op.get('method')} {op.get('path')}: written as {_LOOP_NOTES[loop[0]['operation-type']]}, "
+                          f"{loop[1]['clients']} client every {loop[1]['target-interval']} s")
+            return
         _convert_operation(op, issues, skipped, source_dir, output_dir)
         return
 
@@ -645,13 +692,19 @@ def _convert_task(task, workload, source_dir, output_dir, issues, skipped):
 def _rename_operation_references(output_dir: str, renames: dict):
     """Rewrite references to renamed operations: schedules, `<name>_*` parameters, `workload.py` keys.
 
-    A parameter spells a hyphenated name with underscores, so both spellings are rewritten. Textual,
-    because a test procedure whose Jinja2 cannot be parsed is copied as text; longest name first.
+    Only the places that name an operation are rewritten, never a field, a term or a corpus that happens to spell the same:
+    the value of an ``"operation"``, ``"name"`` or ``"operation-type"`` key, a name or a ``<name>_*`` parameter inside a Jinja2 tag, and a string
+    literal of ``workload.py`` that is the name or starts with ``<name>_``. A parameter spells a hyphenated name with
+    underscores, so both spellings are rewritten. Textual, because a test procedure whose Jinja2 cannot be parsed is copied as
+    text; longest name first.
     """
     spellings = dict(renames)
     spellings.update({old.replace("-", "_"): new.replace("-", "_") for old, new in renames.items()})
-    patterns = [(re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(old)}(?![A-Za-z0-9])"), spellings[old])
-                for old in sorted(spellings, key=len, reverse=True)]
+    names = "|".join(re.escape(old) for old in sorted(spellings, key=len, reverse=True))
+    value = re.compile(rf'("(?:operation|name|operation-type)"\s*:\s*")({names})(")')
+    tag = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
+    in_tag = re.compile(rf"(?<![A-Za-z0-9_'\".-])({names})(?=_[A-Za-z0-9_]*|(?![A-Za-z0-9_-]))")
+    literal = re.compile(rf"""(["'])({names})((?:_[A-Za-z0-9_]*)?)\1""")
     for root, dirs, files in os.walk(output_dir):
         dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
         for entry in files:
@@ -659,9 +712,11 @@ def _rename_operation_references(output_dir: str, renames: dict):
                 path = os.path.join(root, entry)
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
-                new_text = text
-                for pattern, new in patterns:
-                    new_text = pattern.sub(new, new_text)
+                if entry.endswith(".py"):
+                    new_text = literal.sub(lambda m: m.group(1) + spellings[m.group(2)] + m.group(3) + m.group(1), text)
+                else:
+                    new_text = value.sub(lambda m: m.group(1) + spellings[m.group(2)] + m.group(3), text)
+                    new_text = tag.sub(lambda m: in_tag.sub(lambda n: spellings[n.group(1)], m.group(0)), new_text)
                 if new_text != text:
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(new_text)
@@ -673,6 +728,43 @@ def _find_operation(workload, op_name):
         if isinstance(op, dict) and op.get("name") == op_name:
             return op
     return None
+
+
+_DESCRIPTION = re.compile(r'("description"\s*:\s*")((?:[^"\\]|\\.)*)(")')
+
+
+def _name_solr_in_descriptions(output_dir: str):
+    """Say Solr where a workload's or a procedure's description says OpenSearch (the wording is otherwise upstream's)."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _DESCRIPTION.sub(lambda m: m.group(1) + re.sub(r"\bOpenSearch\b", "Solr", m.group(2)) + m.group(3), text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+
+
+_INERT_KEY = re.compile(r'"(?:#COMMENT|data-url)"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*|,\s*"(?:#COMMENT|data-url)"\s*:\s*"(?:[^"\\]|\\.)*"')
+
+
+def _drop_inert_keys(output_dir: str):
+    """Remove the keys upstream writes that nothing in solr-orbit reads: ``"#COMMENT"`` in tasks and corpora, and ``"data-url"``
+    at the top of a workload (the corpora carry their own ``base-url``)."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _INERT_KEY.sub("", text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
 
 
 def _has_auto_date_histogram(aggs: dict) -> bool:
@@ -812,6 +904,76 @@ def _object_spans(text: str) -> dict:
     return spans
 
 
+# REST calls that a benchmark task repeats on a schedule, with the Solr request that takes their place: the cluster state of
+# the collection for the statistics of every index (CLUSTERSTATUS), and a commit for a refresh. These are lighter or different
+# work than the original, not the same: the state carries no index statistics, and a commit flushes to disk where a refresh
+# only reopens the reader. The task's own clients and interval are replaced with a fixed rate (one client, every 10 s for the
+# state and every 30 s for the commit), and the task takes the name of what it now does.
+_LOOP_NOTES = {
+    "raw-request": "the cluster state, without the index statistics of the original call",
+    "commit": "a commit, which flushes to disk, where the original only reopens the reader",
+}
+
+_REST_LOOPS = [
+    (re.compile(r"GET /_stats"), lambda collection, _m: (
+        {"operation-type": "raw-request", "method": "GET",
+         "path": "/solr/admin/collections?action=CLUSTERSTATUS" + (f"&collection={collection}" if collection else "") + "&wt=json"},
+        {"clients": 1, "target-interval": 10}, ("segment-stats-loop", "cluster-status-loop"))),
+    (re.compile(r"POST /(?P<index>[^/_*,][^/*,]*)/_refresh"), lambda _c, m: (
+        {"operation-type": "commit", "collection": m.group("index")}, {"clients": 1, "target-interval": 30},
+        ("refresh-loop", "commit-loop"))),
+]
+
+
+def _rest_loop(op):
+    """(the operation, the task's clients and interval, the task's upstream and new name) that replace a raw request for
+    one of ``_REST_LOOPS``, or None."""
+    if not isinstance(op, dict) or op.get("operation-type") != "raw-request":
+        return None
+    call = "%s %s" % (str(op.get("method", "GET")).upper(), op.get("path", ""))
+    for pattern, build in _REST_LOOPS:
+        found = pattern.fullmatch(call)
+        if found:
+            return build(_setup["collection"], found)
+    return None
+
+
+def _convert_rest_loops_text(text: str, issues: list) -> str:
+    """Rewrite the tasks of a procedure Jinja2 cannot parse that repeat one of ``_REST_LOOPS``, with their rate."""
+    spans = _object_spans(text)
+    starts = sorted(spans)
+    for m in reversed(list(re.finditer(r'"operation"\s*:\s*(?=\{(?![{%#]))', text))):
+        start = m.end()
+        end = spans.get(start)
+        if end is None:
+            continue
+        try:
+            op, tokens = _parse_jinja_fragment(text[start:end])
+        except ValueError:
+            continue
+        loop = _rest_loop(op)
+        task = max((st for st in starts if st < m.start() and spans[st] > end), default=None)
+        if not loop or task is None:
+            continue
+        new_op, rate, (old_name, new_name) = loop
+        before = re.sub(rf'("name"\s*:\s*"){re.escape(old_name)}(")', rf"\g<1>{new_name}\g<2>", text[task:m.start()], count=1)
+        after = text[end:spans[task]]
+        for key, value in rate.items():
+            after, count = re.subn(rf'("{key}"\s*:\s*)\d+(?:\.\d+)?', rf"\g<1>{value}", after, count=1)
+            if not count:
+                issues.append(f"{op.get('method')} {op.get('path')}: the task has no plain {key} to set to {value}")
+        line_start = text.rfind("\n", 0, start) + 1
+        indent = text[line_start:start]
+        indent = indent[:len(indent) - len(indent.lstrip())]
+        rendered = _jinja_restore(json.dumps(new_op, indent=2), tokens).replace("\n", "\n" + indent)
+        text = text[:task] + before + text[m.start():start] + rendered + after + text[spans[task]:]
+        issues.append(f"{op.get('method')} {op.get('path')}: written as {_LOOP_NOTES[new_op['operation-type']]}, "
+                      f"{rate['clients']} client every {rate['target-interval']} s")
+        spans = _object_spans(text)
+        starts = sorted(spans)
+    return text
+
+
 def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
     """
     Convert every ``"operation": {...}`` object of a fragment Jinja2 keeps from being parsed as JSON.
@@ -821,6 +983,7 @@ def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
     removed with its comma. An object that still cannot be parsed (a Jinja2 block inside it) gets its
     operation type and parameter renamed in place.
     """
+    text = _convert_rest_loops_text(text, issues)
     spans = _object_spans(text)
     starts = sorted(spans)
     for m in reversed(list(re.finditer(r'"operation"\s*:\s*(?=\{(?![{%#]))', text))):
@@ -877,8 +1040,13 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """
     op_type = op.get("operation-type") or op.get("type", "")
     op_name = op.get("name", op_type)
-    if "name" in op and _AGG_TOKEN.search(op["name"]):
-        op["name"] = _renamed_operations.setdefault(op["name"], _AGG_TOKEN.sub("facet", op["name"]))
+    if "name" in op:
+        upstream_name = solr_name = op["name"]
+        solr_name = _AGG_TOKEN.sub("facet", solr_name)
+        for token, replacement in _SOLR_TERMS:
+            solr_name = token.sub(replacement, solr_name)
+        if solr_name != upstream_name:
+            op["name"] = _renamed_operations.setdefault(upstream_name, solr_name)
 
     if op_type == "index-stats" and _is_merge_wait(op):
         _convert_merge_wait(op)
@@ -1083,6 +1251,7 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
                 if not isinstance(item, dict):
                     continue
                 op = item.get("operation")
+                was_refresh = _is_refresh(op)
                 if isinstance(op, str):
                     setup = _setup_operation(op)
                     if setup:
@@ -1093,6 +1262,8 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
                             item["operation"] = new_op
                 elif isinstance(op, dict):
                     _convert_operation(op, issues, skipped, "", "")
+                if was_refresh and "name" in item:
+                    item["name"] = _commit_task_name(item["name"])
             return _serialise_jinja_fragment(ops_list, tokens, wrap_array=True)
         except ValueError:
             # Complex Jinja2 — fall back to text substitution for known op-type strings

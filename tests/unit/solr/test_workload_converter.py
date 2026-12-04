@@ -29,6 +29,9 @@ from solrorbit.conversion.workload_converter import (
     _convert_merge_wait_text,
     _convert_operations_text,
     _convert_operation,
+    _convert_rest_loops_text,
+    _convert_task,
+    _rest_loop,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -199,6 +202,95 @@ class TestConvertOpensearchWorkload(unittest.TestCase):
             self._make_source_workload(src, {"indices": [], "challenges": []})
             result = convert_opensearch_workload(src, dst)
             self.assertEqual(os.path.abspath(dst), result["output_dir"])
+
+
+class TestOperationNamesUseSolrTerms(unittest.TestCase):
+    """The names of an OpenSearch feature in an operation name become what Solr calls it, with every reference."""
+
+    def _convert(self, operations, schedule, extra_files=None):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        files = {"workload.json": json.dumps({
+            "indices": [],
+            "operations": [dict(op, **{"operation-type": "search", "body": {"query": {"match_all": {}}}}) for op in operations],
+            "test_procedures": [{"name": "default", "schedule": schedule}]})}
+        files.update(extra_files or {})
+        for rel, text in files.items():
+            with open(os.path.join(src, rel), "w") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return f.read()
+
+    def test_scroll_is_cursor_pagination(self):
+        out = self._convert([{"name": "scroll"}],
+                            [{"operation": "scroll", "iterations": "{{ scroll_iterations | default(10) }}"}])
+        self.assertIn('"name": "cursor_pagination"', out)
+        self.assertIn('"operation": "cursor_pagination"', out)
+        self.assertIn("cursor_pagination_iterations", out)
+        self.assertNotIn("scroll", out)
+
+    def test_a_date_histogram_is_a_date_range(self):
+        out = self._convert([{"name": "date_histogram_calendar_interval"}, {"name": "date_histogram_agg"}],
+                            [{"operation": "date_histogram_calendar_interval"}, {"operation": "date_histogram_agg"}])
+        self.assertIn('"operation": "date_range_calendar_interval"', out)
+        self.assertIn('"operation": "date_range_facet"', out)
+        self.assertNotIn("date_histogram", out)
+
+    def test_a_function_score_is_a_function_query(self):
+        out = self._convert([{"name": "decay_geo_gauss_function_score"}],
+                            [{"operation": "decay_geo_gauss_function_score",
+                              "target-throughput": "{{ decay_geo_gauss_function_score_target_throughput | default(5) }}"}])
+        self.assertIn('"operation": "decay_geo_gauss_function_query"', out)
+        self.assertIn("decay_geo_gauss_function_query_target_throughput", out)
+        self.assertNotIn("function_score", out)
+
+    def test_the_name_scroll_does_not_reach_the_type_scroll_search(self):
+        from solrorbit.conversion.workload_converter import _rename_operation_references
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "workload.json")
+            with open(path, "w") as f:
+                f.write('{"operation": "scroll", "operation-type": "scroll-search"}')
+            _rename_operation_references(tmp, {"scroll": "cursor_pagination"})
+            with open(path) as f:
+                self.assertEqual('{"operation": "cursor_pagination", "operation-type": "scroll-search"}', f.read())
+
+
+class TestRenameReachesOnlyReferences(unittest.TestCase):
+    def _rename(self, files, renames):
+        from solrorbit.conversion.workload_converter import _rename_operation_references
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            _rename_operation_references(tmp, renames)
+            return {name: open(os.path.join(tmp, name)).read() for name in files}
+
+    def test_a_field_or_a_term_with_the_same_spelling_is_left_alone(self):
+        written = self._rename({
+            "default.json": '{"name": "scroll", "operation-type": "search", "body": {"query": "scroll_id:abc AND title:scroll"}},'
+                            '{"term": {"scroll_id": "abc"}, "match": {"title": "scroll"}}',
+            "procedure.json": '{"operation": "scroll", "iterations": {{ scroll_iterations or iterations | default(5) }}}'},
+            {"scroll": "cursor_pagination"})
+        self.assertIn('"name": "cursor_pagination"', written["default.json"])
+        self.assertIn('scroll_id:abc AND title:scroll', written["default.json"])
+        self.assertIn('{"term": {"scroll_id": "abc"}, "match": {"title": "scroll"}}', written["default.json"])
+        self.assertIn('"operation": "cursor_pagination"', written["procedure.json"])
+        self.assertIn("{{ cursor_pagination_iterations or iterations", written["procedure.json"])
+
+    def test_the_keys_a_workload_py_registers_are_renamed_and_its_other_strings_are_not(self):
+        written = self._rename({"workload.py": 'register("scroll", f)\nregister("scroll_foo", g)\nx = "a scroll here"\ny = "scroll_id"\n'},
+                               {"scroll": "cursor_pagination"})["workload.py"]
+        self.assertIn('register("cursor_pagination", f)', written)
+        self.assertIn('register("cursor_pagination_foo", g)', written)
+        self.assertIn('x = "a scroll here"', written)
+        self.assertIn('"cursor_pagination_id"', written)  # a literal that starts with <name>_ is renamed as a key would be
+
+    def test_a_refresh_task_with_an_index_names_a_collection_after_the_conversion(self):
+        from solrorbit.conversion.workload_converter import _setup_in_place
+        tasks = [{"operation": "refresh", "index": "a"}, {"operation": {"operation-type": "refresh", "index": "b"}}]
+        _setup_in_place(tasks)
+        self.assertEqual({"operation": "commit", "collection": "a"}, tasks[0])
+        self.assertEqual({"operation": {"operation-type": "commit", "collection": "b"}}, tasks[1])
 
 
 class TestOperationNamesUseFacet(unittest.TestCase):
@@ -1140,7 +1232,49 @@ class TestSetupStepsForm(unittest.TestCase):
     def test_with_several_collections_the_setup_steps_stay_bare(self):
         out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
         self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])
-        self.assertIn('"operation": "refresh"', out["test_procedures/default.json"])
+        self.assertIn('"operation": "commit"', out["test_procedures/default.json"])
+        self.assertNotIn("refresh", out["test_procedures/default.json"])
+
+    def test_the_task_named_after_a_refresh_is_named_after_a_commit(self):
+        out, _ = self._convert_with_setup_steps(["c"], '{"settings": {}}')
+        self.assertIn('"name": "commit-after-index"', out["test_procedures/default.json"])
+
+    def test_a_task_is_renamed_because_its_operation_is_a_refresh(self):
+        from solrorbit.conversion.workload_converter import _setup_in_place, _setup_text
+        steps = [{"name": "refresh-after-index", "operation": {"operation-type": "refresh", "collection": "c"}},
+                 {"name": "refresh-after-merge", "operation": "refresh"},
+                 {"name": "refresh-after-index", "operation": "force-merge"}]
+        for text in (json.dumps(steps), json.dumps(steps, separators=(",", ":"))):
+            out = _setup_text(text)
+            self.assertIn('commit-after-index', out)
+            self.assertEqual(1, out.count("refresh-after-index"), out)
+            self.assertNotIn('"operation-type": "refresh"', out.replace('":"', '": "'))
+        _setup_in_place(steps)
+        self.assertEqual(["commit-after-index", "commit-after-merge", "refresh-after-index"], [t["name"] for t in steps])
+        self.assertEqual("commit", steps[0]["operation"]["operation-type"])
+        self.assertEqual("force-merge", steps[2]["operation"])
+
+    def test_a_refresh_in_a_collected_part_is_a_commit_and_its_task_is_named_after_one(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src, dst = os.path.join(tmpdir, "w"), os.path.join(tmpdir, "out")
+            os.makedirs(src)
+            # the shared steps sit next to the workload directory, as solr-orbit-workloads and upstream keep them
+            os.makedirs(os.path.join(tmpdir, "common_operations"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": "c"}], "challenges": []}, f)
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{\n  "name": "default",\n  "schedule": [\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/append.json") }}\n  ]\n}')
+            with open(os.path.join(tmpdir, "common_operations", "append.json"), "w") as f:
+                f.write('{"name": "refresh-after-index", "operation": {"operation-type": "refresh", "index": "c"}},\n'
+                        '{"name": "refresh-after-merge", "operation": "refresh"}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "common_operations", "append.json")) as f:
+                out = f.read()
+        self.assertNotIn("refresh", out)
+        self.assertIn("commit-after-index", out)
+        self.assertIn("commit-after-merge", out)
 
 
 class TestScrollConversion(unittest.TestCase):
@@ -1153,7 +1287,7 @@ class TestScrollConversion(unittest.TestCase):
         return op
 
     def test_a_scroll_over_match_all(self):
-        self.assertEqual({"name": "scroll", "operation-type": "paginated-search", "pages": 25, "results-per-page": 1000,
+        self.assertEqual({"name": "cursor_pagination", "operation-type": "paginated-search", "pages": 25, "results-per-page": 1000,
                           "q": "*:*", "sort": "id asc"}, self._op())
 
     def test_no_fl_so_whole_documents_come_back(self):
@@ -1179,6 +1313,178 @@ class TestScrollConversion(unittest.TestCase):
         op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
         _convert_operation(op, [], [], "", "")
         self.assertEqual("search", op["operation-type"])
+
+
+class TestInertKeys(unittest.TestCase):
+    def _drop(self, text):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        with open(os.path.join(out, "w.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        wc._drop_inert_keys(out)
+        with open(os.path.join(out, "w.json"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_comment_key_is_removed_wherever_it_stands(self):
+        first = self._drop('{"#COMMENT": "note", "a": 1, "b": 2}')
+        last = self._drop('{"a": 1, "b": 2, "#COMMENT": "note"}')
+        self.assertEqual({"a": 1, "b": 2}, json.loads(first))
+        self.assertEqual({"a": 1, "b": 2}, json.loads(last))
+
+    def test_the_top_level_data_url_is_removed(self):
+        self.assertEqual({"version": 2, "corpora": []},
+                         json.loads(self._drop('{"version": 2, "data-url": "https://example.org/c", "corpora": []}')))
+
+    def test_text_without_one_is_untouched(self):
+        text = '{"a": "#COMMENT is not a key here", "b": 2}'
+        self.assertEqual(text, self._drop(text))
+
+
+class TestDescriptions(unittest.TestCase):
+    def test_a_description_says_solr_and_nothing_else_changes(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        text = ('{"description": "queries OpenSearch while indexing, \\"OpenSearch\\" twice", '
+                '"name": "OpenSearch stays", "other": "OpenSearchy"}')
+        with open(os.path.join(out, "w.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        wc._name_solr_in_descriptions(out)
+        with open(os.path.join(out, "w.json"), encoding="utf-8") as f:
+            read = json.load(f)
+        self.assertEqual('queries Solr while indexing, "Solr" twice', read["description"])
+        self.assertEqual("OpenSearch stays", read["name"])
+        self.assertEqual("OpenSearchy", read["other"])
+
+    def test_a_converted_workload_has_no_data_url_and_says_solr(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src, dst = os.path.join(tmpdir, "w"), os.path.join(tmpdir, "out")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": [], "data-url": "https://example.org/c"}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{"name": "default", "description": "queries OpenSearch", "schedule": []}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                self.assertIn("queries Solr", f.read())
+            with open(os.path.join(dst, "workload.json")) as f:
+                self.assertNotIn("data-url", f.read())
+class TestRestLoops(unittest.TestCase):
+    TEXT = """[
+  {
+    "name": "p",
+    "schedule": [
+      {
+        "name": "segment-stats-loop",
+        "operation": {
+          "operation-type": "raw-request",
+          "method": "GET",
+          "path": "/_stats",
+          "request-timeout": 60
+        },
+        "clients": 5,
+        "target-interval": 1,
+        "time-period": {{ default_time_period or time_period | default(300) | tojson }}
+      },
+      {
+        "name": "refresh-loop",
+        "operation": {
+          "operation-type": "raw-request",
+          "method": "POST",
+          "path": "/nyc_taxis/_refresh",
+          "request-timeout": 60
+        },
+        "clients": 1,
+        "target-interval": 1,
+        "time-period": {{ default_time_period or time_period | default(300) | tojson }}
+      },
+      {
+        "name": "other",
+        "operation": {"operation-type": "raw-request", "method": "GET", "path": "/_cat/indices"},
+        "clients": 2,
+        "target-interval": 3
+      }
+    ]
+  }
+]"""
+
+    def test_a_refresh_of_several_collections_or_a_pattern_is_not_taken_for_a_commit_of_one(self):
+        from solrorbit.conversion.workload_converter import _rest_loop
+        for path in ("/logs-*/_refresh", "/a,b/_refresh", "/*/_refresh"):
+            self.assertIsNone(_rest_loop({"operation-type": "raw-request", "method": "POST", "path": path}), path)
+        self.assertIsNotNone(_rest_loop({"operation-type": "raw-request", "method": "POST", "path": "/logs/_refresh"}))
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        wc._setup["collection"] = "nyc_taxis"
+
+    def tearDown(self):
+        self.wc._setup["collection"] = None
+
+    def test_the_stats_call_asks_for_the_cluster_state_of_the_collection(self):
+        op, rate, names = _rest_loop({"operation-type": "raw-request", "method": "GET", "path": "/_stats"})
+        self.assertEqual(("segment-stats-loop", "cluster-status-loop"), names)
+        self.assertEqual({"operation-type": "raw-request", "method": "GET",
+                          "path": "/solr/admin/collections?action=CLUSTERSTATUS&collection=nyc_taxis&wt=json"}, op)
+        self.assertEqual({"clients": 1, "target-interval": 10}, rate)
+
+    def test_without_a_collection_it_asks_for_every_collection(self):
+        self.wc._setup["collection"] = None
+        op, _, _ = _rest_loop({"operation-type": "raw-request", "method": "GET", "path": "/_stats"})
+        self.assertEqual("/solr/admin/collections?action=CLUSTERSTATUS&wt=json", op["path"])
+
+    def test_a_refresh_of_an_index_is_a_commit_of_the_collection(self):
+        op, rate, names = _rest_loop({"operation-type": "raw-request", "method": "POST", "path": "/nyc_taxis/_refresh"})
+        self.assertEqual(("refresh-loop", "commit-loop"), names)
+        self.assertEqual({"operation-type": "commit", "collection": "nyc_taxis"}, op)
+        self.assertEqual({"clients": 1, "target-interval": 30}, rate)
+
+    def test_other_raw_requests_are_not_taken_for_these_loops(self):
+        for method, path in (("GET", "/_cat/indices"), ("POST", "/_refresh"), ("POST", "/_all/_refresh"), ("GET", "/nyc_taxis/_stats"),
+                             ("DELETE", "/nyc_taxis/_refresh")):
+            self.assertIsNone(_rest_loop({"operation-type": "raw-request", "method": method, "path": path}), (method, path))
+        self.assertIsNone(_rest_loop({"operation-type": "search", "method": "GET", "path": "/_stats"}))
+
+    def test_a_procedure_in_text_gets_the_operation_and_the_rate_and_nothing_else_changes(self):
+        issues = []
+        out = _convert_rest_loops_text(self.TEXT, issues)
+        self.assertIn('"path": "/solr/admin/collections?action=CLUSTERSTATUS&collection=nyc_taxis&wt=json"', out)
+        self.assertIn('"operation-type": "commit"', out)
+        self.assertNotIn("request-timeout", out)
+        self.assertEqual(2, out.count("{{ default_time_period or time_period | default(300) | tojson }}"))
+        rendered = out.replace("{{ default_time_period or time_period | default(300) | tojson }}", "300")
+        tasks = json.loads(rendered)[0]["schedule"]
+        self.assertEqual([(1, 10), (1, 30), (2, 3)], [(t["clients"], t["target-interval"]) for t in tasks])
+        self.assertEqual(["cluster-status-loop", "commit-loop", "other"], [t["name"] for t in tasks])
+        self.assertEqual("/_cat/indices", tasks[2]["operation"]["path"])
+        self.assertEqual(2, len(issues))
+
+    def test_a_parsed_procedure_gets_the_same(self):
+        task = {"name": "t", "operation": {"operation-type": "raw-request", "method": "POST", "path": "/c/_refresh"},
+                "clients": 1, "target-interval": 1}
+        issues = []
+        _convert_task(task, {}, "", "", issues, [])
+        self.assertEqual({"operation-type": "commit", "collection": "c"}, task["operation"])
+        self.assertEqual((1, 30), (task["clients"], task["target-interval"]))
+        self.assertEqual("t", task["name"])   # a task that is not the one upstream names keeps its name
+        task = {"name": "refresh-loop", "operation": {"operation-type": "raw-request", "method": "POST", "path": "/c/_refresh"}}
+        _convert_task(task, {}, "", "", [], [])
+        self.assertEqual("commit-loop", task["name"])
+
+    def test_each_rewrite_says_it_is_not_the_same_work(self):
+        issues = []
+        _convert_rest_loops_text(self.TEXT, issues)
+        said = " | ".join(issues)
+        self.assertIn("without the index statistics of the original call", said)
+        self.assertIn("flushes to disk, where the original only reopens the reader", said)
+
+    def test_a_rate_that_is_not_a_plain_number_is_left_and_reported(self):
+        text = '[{"name": "t", "operation": {"operation-type": "raw-request", "method": "GET", "path": "/_stats"}, "clients": {{ n }}, "target-interval": 1}]'
+        issues = []
+        out = _convert_rest_loops_text(text, issues)
+        self.assertIn('"clients": {{ n }}', out)
+        self.assertTrue(any("no plain clients" in i for i in issues))
+
 
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
