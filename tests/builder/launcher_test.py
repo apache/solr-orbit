@@ -336,6 +336,28 @@ class ProcessLauncherTests(TestCase):
             self.assertEqual(ret, 4321)
 
 
+class ProcessLauncherRootTests(TestCase):
+    """bin/solr start refuses to run as root unless a force flag is passed."""
+
+    def _start_command(self, version):
+        with mock.patch('os.chdir'), \
+                mock.patch('solrorbit.builder.launcher.wait_for_pidfile', return_value=MOCK_PID_VALUE), \
+                mock.patch.object(launcher.ProcessLauncher, '_run_subprocess', return_value=0) as run:
+            launcher.ProcessLauncher._start_process("/solr", {"SOLR_PORT": "8983"}, version)
+        return run.call_args[1]["command_line"].split()
+
+    @mock.patch('os.geteuid', return_value=0)
+    def test_root_adds_force_flag(self, _):
+        self.assertIn("-force", self._start_command("9.10.1"))
+        self.assertIn("--force", self._start_command("10.0.0"))
+
+    @mock.patch('os.geteuid', return_value=1000)
+    def test_non_root_has_no_force_flag(self, _):
+        cmd = self._start_command("10.0.0")
+        self.assertNotIn("--force", cmd)
+        self.assertNotIn("-force", cmd)
+
+
 class IterationBasedStopWatch:
     __test__ = False
 

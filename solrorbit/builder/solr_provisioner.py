@@ -54,6 +54,20 @@ def _solr_major_version(version_str: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def solr_force_args(major_version: int) -> list:
+    """
+    Return the ``bin/solr start`` arguments needed to start Solr as the current user.
+
+    ``bin/solr start`` refuses to run as root unless ``--force`` is passed, so when
+    Solr Orbit itself runs as root (e.g. in a container) the flag is added
+    automatically. Solr 10+ only accepts ``--force``; earlier versions use ``-force``.
+    """
+    if os.name != "posix" or os.geteuid() != 0:
+        return []
+    logger.warning("Running as root; passing force flag to bin/solr start")
+    return ["--force"] if major_version >= 10 else ["-force"]
+
+
 # Apache Solr download locations
 # Latest versions available at downloads.apache.org
 _DOWNLOADS_URL = "https://downloads.apache.org/solr/solr"
@@ -204,6 +218,7 @@ class SolrProvisioner:
             cmd.append("-c")  # SolrCloud flag (removed in Solr 10+; cloud is default from 10+)
         elif mode == "user-managed" and major >= 10:
             cmd.append("--user-managed")  # standalone mode flag (Solr 10+)
+        cmd += solr_force_args(major)
 
         logger.info("Starting Solr with: %s", " ".join(cmd))
         result = subprocess.run(cmd, capture_output=True, text=True, env=self._build_env())

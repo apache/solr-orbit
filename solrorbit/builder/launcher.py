@@ -34,6 +34,7 @@ import psutil
 
 from solrorbit import time, exceptions, telemetry
 from solrorbit.builder import cluster, java_resolver
+from solrorbit.builder.solr_provisioner import solr_force_args
 from solrorbit.utils import docker, io, opts, process
 
 
@@ -228,8 +229,6 @@ class ProcessLauncher:
 
     @staticmethod
     def _start_process(binary_path, env, distribution_version=None):
-        if os.name == "posix" and os.geteuid() == 0:
-            raise exceptions.LaunchError("Cannot launch Solr as root. Please run as a non-root user.")
         os.chdir(binary_path)
         # Solr uses bin/solr instead of bin/opensearch
         cmd = [io.escape_path(os.path.join(".", "bin", "solr"))]
@@ -242,6 +241,7 @@ class ProcessLauncher:
         cmd += ["-p", env.get("SOLR_PORT", "8983")]
 
         # Determine if we need --cloud flag based on version
+        major_version = 10
         if distribution_version:
             # Extract major version (handle formats like "9.10.1", "10.0.0-SNAPSHOT", "11.0.0-SNAPSHOT")
             version_parts = distribution_version.split("-")[0].split(".")
@@ -258,6 +258,8 @@ class ProcessLauncher:
                     # If we can't parse version, assume newer Solr (no flag)
                     logging.warning("Could not parse Solr version from '%s', assuming 10.x+ (no --cloud flag)",
                                   distribution_version)
+
+        cmd += solr_force_args(major_version)
 
         ret = ProcessLauncher._run_subprocess(command_line=" ".join(cmd), env=env)
         if ret != 0:
