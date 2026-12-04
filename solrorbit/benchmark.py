@@ -170,14 +170,19 @@ def create_arg_parser():
         help="Defines a comma-separated list of tasks not to run. By default all tasks of a test_procedure are run.")
 
     synthetic_data_generator_parser = subparsers.add_parser("generate-data",
-                                                            help="Generate synthetic data based on existing index mappings or custom module." +
+                                                            help="Generate synthetic data based on a Solr schema, OpenSearch index mappings or a custom module." +
                                                             "This data can be ported into Solr Orbit workloads." )
 
     exclusive_file_inputs = synthetic_data_generator_parser.add_mutually_exclusive_group(required=True)
     exclusive_file_inputs.add_argument(
-        "--index-mappings",
+        "--solr-schema",
+        help="Solr schema (JSON) to generate synthetic data from: the response of GET /solr/<collection>/schema, "
+             "or the file that create-workload writes."
+    )
+    exclusive_file_inputs.add_argument(
+        "--opensearch-mappings",
         "-i",
-        help="Index mappings (JSON) to generate synthetic data from."
+        help="Index mappings in the OpenSearch format (JSON) to generate synthetic data from."
     )
     exclusive_file_inputs.add_argument(
         "--custom-module",
@@ -196,10 +201,10 @@ def create_arg_parser():
         help="Total size in GB of synthetically generated data corpora"
     )
     synthetic_data_generator_parser.add_argument(
-        "--index-name",
+        "--collection-name",
         "-n",
         required=True,
-        help="Index name associated with generated corpora"
+        help="Collection name associated with generated corpora"
     )
     synthetic_data_generator_parser.add_argument(
         "--output-path",
@@ -228,11 +233,10 @@ def create_arg_parser():
         required=True,
         help="Name of the generated workload")
     create_workload_parser.add_argument(
-        "--indices",
-        "-i",
+        "--collections",
         type=non_empty_list,
         required=True,
-        help="Comma-separated list of indices to include in the workload")
+        help="Comma-separated list of collections to include in the workload")
     create_workload_parser.add_argument(
         "--target-hosts",
         "-t",
@@ -257,16 +261,16 @@ def create_arg_parser():
         action=opts.StoreKeyPairAsDict,
         nargs='+',
         metavar="KEY:VAL",
-        help="Map of index name and integer doc count to extract. Ensure that index name also exists in --indices parameter. " +
-        "To specify several indices and doc counts, use format: <index1>:<doc_count1> <index2>:<doc_count2> ...")
+        help="Map of collection name and integer doc count to extract. Ensure that the collection name also exists in --collections parameter. " +
+        "To specify several collections and doc counts, use format: <collection1>:<doc_count1> <collection2>:<doc_count2> ...")
     create_workload_parser.add_argument(
         "--sample-frequency",
         action=opts.StoreKeyPairAsDict,
         nargs='+',
         metavar="KEY:VAL",
-        help="Map of index name and an integer, representing the sample frequency of docs that should be extracted per index. " +
-        "Ensure that index name also exists in --indices parameter. " +
-        "To specify several indices and doc counts, use format: <index1>:<sample-frequency-1> <index2>:<sample-frequency-2> ...")
+        help="Map of collection name and an integer, representing the sample frequency of docs that should be extracted per collection. " +
+        "Ensure that the collection name also exists in --collections parameter. " +
+        "To specify several collections and doc counts, use format: <collection1>:<sample-frequency-1> <collection2>:<sample-frequency-2> ...")
 
     convert_workload_parser = subparsers.add_parser(
         "convert-workload",
@@ -1289,8 +1293,9 @@ def dispatch_sub_command(arg_parser, args, cfg):
             else:
                 console.info("Please enter a valid number of test iterations")
         elif sub_command == "generate-data":
-            cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "index_name", args.index_name)
-            cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "index_mappings", args.index_mappings)
+            cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "collection_name", args.collection_name)
+            cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "opensearch_mappings", args.opensearch_mappings)
+            cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "solr_schema", args.solr_schema)
             cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "custom_module", args.custom_module)
             cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "custom_config", args.custom_config)
             cfg.add(config.Scope.applicationOverride, "synthetic_data_generator", "output_path", args.output_path)
@@ -1300,7 +1305,7 @@ def dispatch_sub_command(arg_parser, args, cfg):
             synthetic_data_generator_orchestrator.orchestrate_data_generation(cfg)
 
         elif sub_command == "create-workload":
-            cfg.add(config.Scope.applicationOverride, "generator", "indices", args.indices)
+            cfg.add(config.Scope.applicationOverride, "generator", "collections", args.collections)
             cfg.add(config.Scope.applicationOverride, "generator", "number_of_docs", args.number_of_docs)
             cfg.add(config.Scope.applicationOverride, "generator", "output.path", args.output_path)
             cfg.add(config.Scope.applicationOverride, "workload", "workload.name", args.workload)

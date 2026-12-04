@@ -16,7 +16,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from solrorbit import exceptions
 from solrorbit.utils import io, console
-from solrorbit.workload_generator.config import CustomWorkload, Index
+from solrorbit.workload_generator.config import CustomWorkload, Collection
 
 
 BASE_WORKLOAD = "base-workload"
@@ -134,73 +134,73 @@ class QueryProcessor:
 
         return processed_queries
 
-def process_indices(indices, sample_frequency_mapping, indices_docs_mapping):
-    processed_indices = []
-    for index_name in indices:
+def process_collections(collections, sample_frequency_mapping, collections_docs_mapping):
+    processed_collections = []
+    for collection_name in collections:
         try:
-            # Setting number_of_docs_for_index to None means Solr Orbit will grab all docs available in index
-            number_of_docs_for_index = None
-            if indices_docs_mapping and index_name in indices_docs_mapping:
-                number_of_docs_for_index = int(indices_docs_mapping[index_name])
-                if number_of_docs_for_index <= 0:
+            # Setting number_of_docs_for_collection to None means Solr Orbit will grab all docs available in the collection
+            number_of_docs_for_collection = None
+            if collections_docs_mapping and collection_name in collections_docs_mapping:
+                number_of_docs_for_collection = int(collections_docs_mapping[collection_name])
+                if number_of_docs_for_collection <= 0:
                     raise exceptions.SystemSetupError(
                         "Values specified with --number-of-docs must be greater than 0")
 
             # Do this if sample frequency is specified
-            sample_frequency_for_index = None
-            if sample_frequency_mapping and index_name in sample_frequency_mapping:
-                sample_frequency_for_index = int(sample_frequency_mapping[index_name])
-                if sample_frequency_for_index <= 1:
+            sample_frequency_for_collection = None
+            if sample_frequency_mapping and collection_name in sample_frequency_mapping:
+                sample_frequency_for_collection = int(sample_frequency_mapping[collection_name])
+                if sample_frequency_for_collection <= 1:
                     raise exceptions.SystemSetupError(
                         "Values specified with --sample-frequency must be greater than 1")
 
-            index = Index(
-                name=index_name,
-                sample_frequency=sample_frequency_for_index,
-                number_of_docs=number_of_docs_for_index
+            collection = Collection(
+                name=collection_name,
+                sample_frequency=sample_frequency_for_collection,
+                number_of_docs=number_of_docs_for_collection
             )
-            processed_indices.append(index)
+            processed_collections.append(collection)
 
         except ValueError as e:
             raise exceptions.SystemSetupError("Ensure you are using integers if providing --number-of-docs.", e)
 
-    return processed_indices
+    return processed_collections
 
-def validate_index_documents_map(indices, indices_docs_map):
+def validate_collection_documents_map(collections, collections_docs_map):
     logger = logging.getLogger(__name__)
-    logger.info("Indices Docs Map: [%s]", indices_docs_map)
-    documents_limited = indices_docs_map is not None and len(indices_docs_map) > 0
+    logger.info("Collections Docs Map: [%s]", collections_docs_map)
+    documents_limited = collections_docs_map is not None and len(collections_docs_map) > 0
     if not documents_limited:
         return
 
-    if len(indices) < len(indices_docs_map):
+    if len(collections) < len(collections_docs_map):
         raise exceptions.SystemSetupError(
-            "Number of <index>:<doc_count> pairs in --number-of-docs exceeds number of indices in --indices. " +
-            "Ensure number of <index>:<doc_count> pairs is less than or equal to number of indices."
+            "Number of <collection>:<doc_count> pairs in --number-of-docs exceeds number of collections in --collections. " +
+            "Ensure number of <collection>:<doc_count> pairs is less than or equal to number of collections."
         )
 
-    for index_name in indices_docs_map:
-        if index_name not in indices:
+    for collection_name in collections_docs_map:
+        if collection_name not in collections:
             raise exceptions.SystemSetupError(
-                f"Index {index_name} provided in --number-of-docs was not found in --indices. " +
-                "Ensure that all indices in --number-of-docs are present in --indices."
+                f"Collection {collection_name} provided in --number-of-docs was not found in --collections. " +
+                "Ensure that all collections in --number-of-docs are present in --collections."
             )
 
-def validate_sample_frequency_mapping(indices, sample_frequency_mapping):
+def validate_sample_frequency_mapping(collections, sample_frequency_mapping):
     sample_frequency_enabled = sample_frequency_mapping is not None and len(sample_frequency_mapping) > 0
 
     if not sample_frequency_enabled:
         return
 
-    if len(indices) < len(sample_frequency_mapping):
+    if len(collections) < len(sample_frequency_mapping):
         raise exceptions.SystemSetupError(
-            "Number of <index>:<doc_count> pairs exceeds number of indices in --indices. " +
-            "Ensure number of <index>:<doc_count> pairs is less than or equal to number of indices in --indices."
+            "Number of <collection>:<doc_count> pairs exceeds number of collections in --collections. " +
+            "Ensure number of <collection>:<doc_count> pairs is less than or equal to number of collections in --collections."
         )
 
-    for index_name in sample_frequency_mapping:
-        if index_name not in indices:
+    for collection_name in sample_frequency_mapping:
+        if collection_name not in collections:
             raise exceptions.SystemSetupError(
-                "Index from <index>:<sample-frequency> pair was not found in --indices. " +
-                "Ensure that indices from all <index>:<sample-frequency> pairs exist in --indices."
+                "Collection from <collection>:<sample-frequency> pair was not found in --collections. " +
+                "Ensure that collections from all <collection>:<sample-frequency> pairs exist in --collections."
             )
