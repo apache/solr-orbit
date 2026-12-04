@@ -500,7 +500,27 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
         if zone and facets:
             result["params"] = {"TZ": zone}
 
+    min_exact_count = _min_exact_count(body.get("track_total_hits"))
+    if min_exact_count is not None:
+        result["params"] = dict(result.get("params", {}), minExactCount=min_exact_count)
+
     return result
+
+
+def _min_exact_count(track_total_hits):
+    """
+    Solr's minExactCount for an OpenSearch track_total_hits, or None when Solr's default already does the same work.
+
+    ``false`` (or -1) asks OpenSearch to count nothing; it then hands Lucene a threshold of 1, which Lucene raises to
+    the number of hits requested, and Solr's minExactCount reaches the same code. ``true`` or Integer.MAX_VALUE counts
+    every hit, which is what Solr does by default. A search that does not state it is left as it is: OpenSearch's
+    default of 10,000 is a known difference, not a request of the workload.
+    """
+    if track_total_hits is False or track_total_hits == -1:
+        return 1
+    if isinstance(track_total_hits, int) and not isinstance(track_total_hits, bool) and 0 <= track_total_hits < 2 ** 31 - 1:
+        return track_total_hits
+    return None
 
 
 def _range_bounds(bounds: dict) -> tuple:

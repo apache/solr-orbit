@@ -243,6 +243,14 @@ class TestOperationNamesUseSolrTerms(unittest.TestCase):
         self.assertIn("decay_geo_gauss_function_query_target_throughput", out)
         self.assertNotIn("function_score", out)
 
+    def test_a_search_after_is_a_cursor(self):
+        out = self._convert([{"name": "asc_sort_with_after_population"}],
+                            [{"operation": "asc_sort_with_after_population",
+                              "iterations": "{{ asc_sort_with_after_population_iterations | default(10) }}"}])
+        self.assertIn('"operation": "asc_sort_with_cursor_population"', out)
+        self.assertIn("asc_sort_with_cursor_population_iterations", out)
+        self.assertNotIn("with_after", out)
+
     def test_the_name_scroll_does_not_reach_the_type_scroll_search(self):
         from solrorbit.conversion.workload_converter import _rename_operation_references
         with tempfile.TemporaryDirectory() as tmp:
@@ -430,6 +438,17 @@ class TestOperationNamesUseFacet(unittest.TestCase):
 
 class TestTermsFacetLimit(unittest.TestCase):
     """A terms facet carries a limit only when the aggregation states a size: both engines default to 10."""
+
+    def test_track_total_hits_becomes_min_exact_count(self):
+        def params(value):
+            return translate_to_solr_json_dsl({"track_total_hits": value, "query": {"match_all": {}}}).get("params")
+
+        self.assertEqual({"minExactCount": 1}, params(False))
+        self.assertEqual({"minExactCount": 1}, params(-1))
+        self.assertEqual({"minExactCount": 500}, params(500))
+        self.assertIsNone(params(True))
+        self.assertIsNone(params(2147483647))
+        self.assertNotIn("params", translate_to_solr_json_dsl({"query": {"match_all": {}}}))
 
     def test_no_size_no_limit(self):
         body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country"}}}})
@@ -1343,6 +1362,78 @@ class TestSetupStepsForm(unittest.TestCase):
         self.assertIn("commit-after-merge", out)
 
 
+class TestSearchAfter(unittest.TestCase):
+    """search_after becomes a cursorMark built from the values, on a sort ending with the uniqueKey."""
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        wc._field_types.clear()
+        wc._excluded_operations.clear()
+        wc._setup.update(collection="c")
+        for field, kind in (("geonameid", "plong"), ("population", "plong"), ("name", "string"), ("n", "pint")):
+            wc._field_types[("c", field)] = kind
+
+    def _op(self, body):
+        op = {"name": "after", "operation-type": "search", "body": body}
+        issues = []
+        _convert_operation(op, issues, [], "", "")
+        return op, issues
+
+    def test_ascending_and_descending_marks(self):
+        op, _ = self._op({"track_total_hits": False, "query": {"match_all": {}}, "sort": [{"geonameid": "asc"}], "search_after": [5000000]})
+        self.assertEqual({"query": "*:*", "sort": "geonameid asc,id asc", "params": {"minExactCount": 1, "cursorMark": "AoJwtIkTIX4="}}, op["body"])
+        op, _ = self._op({"query": {"match_all": {}}, "sort": [{"geonameid": "desc"}], "search_after": [5000000]})
+        self.assertEqual({"query": "*:*", "sort": "geonameid desc,id desc", "params": {"cursorMark": "AoJwtIkTIA=="}}, op["body"])
+
+    def test_the_encoding_of_small_and_large_values(self):
+        self.assertEqual("AoJgIX4=", self.wc._cursor_mark([0, "~"]))
+        self.assertEqual("AoJwpOgDIX4=", self.wc._cursor_mark([1000000, "~"]))
+
+    def test_what_was_not_measured_leaves_the_operation_out_with_the_reason(self):
+        for body in ({"query": {"match_all": {}}, "sort": [{"name": "asc"}], "search_after": ["x"]},
+                     {"query": {"match_all": {}}, "sort": [{"n": "asc"}], "search_after": [1]},
+                     {"query": {"match_all": {}}, "sort": [{"population": "asc"}], "search_after": [-1]},
+                     {"query": {"match_all": {}}, "sort": [{"population": "asc"}], "search_after": [1, 2]}):
+            self.wc._excluded_operations.clear()
+            op = {"name": "after", "operation-type": "search", "body": body}
+            skipped = []
+            kept = _convert_operation(op, [], skipped, "", "")
+            self.assertFalse(kept, body)
+            self.assertIn("search_after", self.wc._excluded_operations["after"], body)
+            self.assertEqual(1, len(skipped), body)
+
+    def test_a_bare_sort_field_gets_its_direction(self):
+        op, _ = self._op({"query": {"match_all": {}}, "sort": ["geonameid"], "search_after": [5]})
+        self.assertEqual("geonameid asc,id asc", op["body"]["sort"])
+        op, _ = self._op({"query": {"match_all": {}}, "sort": [{"geonameid": {"order": "DESC"}}], "search_after": [5]})
+        self.assertEqual("geonameid desc,id desc", op["body"]["sort"])
+
+    def test_the_type_of_a_field_is_the_one_of_the_operations_own_collection(self):
+        self.wc._field_types[("other", "geonameid")] = "pint"
+        op = {"name": "after", "operation-type": "search", "index": "other",
+              "body": {"query": {"match_all": {}}, "sort": [{"geonameid": "asc"}], "search_after": [5]}}
+        skipped = []
+        self.assertFalse(_convert_operation(op, [], skipped, "", ""))
+        self.assertEqual(1, len(skipped))
+
+    def test_a_sort_that_sets_missing_or_mode_is_not_turned_into_a_cursor(self):
+        for spec in ({"order": "asc", "missing": "_first"}, {"order": "desc", "mode": "max"}):
+            self.wc._excluded_operations.clear()
+            op = {"name": "after", "operation-type": "search",
+                  "body": {"query": {"match_all": {}}, "sort": [{"population": spec}], "search_after": [1]}}
+            skipped = []
+            self.assertFalse(_convert_operation(op, [], skipped, "", ""), spec)
+            self.assertEqual(1, len(skipped), spec)
+
+    def test_a_paged_operation_with_a_search_after_is_left_out(self):
+        op = {"name": "paged-after", "operation-type": "paginated-search",
+              "body": {"query": {"match_all": {}}, "sort": [{"geonameid": "asc"}], "search_after": [5]}}
+        skipped = []
+        self.assertFalse(_convert_operation(op, [], skipped, "", ""))
+        self.assertIn("search_after", self.wc._excluded_operations["paged-after"])
+
+
 class TestScrollConversion(unittest.TestCase):
     """A search with pages, OpenSearch Benchmark's scroll, becomes a paginated-search that pages with a cursor."""
 
@@ -1826,7 +1917,7 @@ class TestWhatStrictModeRefuses(unittest.TestCase):
                 self._strict({"query": {"match_all": {}}, "size": 10, key: {}})
 
     def test_the_keys_that_are_carried_are_accepted(self):
-        self.assertEqual({"query": "*:*", "limit": 10, "sort": "a asc"},
+        self.assertEqual({"query": "*:*", "limit": 10, "sort": "a asc", "params": {"minExactCount": 1}},
                          self._strict({"query": {"match_all": {}}, "size": 10, "sort": [{"a": "asc"}], "track_total_hits": False}))
 
     def test_a_terms_option_that_changes_the_buckets_is_refused(self):

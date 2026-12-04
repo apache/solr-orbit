@@ -34,6 +34,7 @@ The converter:
 """
 
 import ast
+import base64
 import json
 import logging
 import os
@@ -42,6 +43,7 @@ import shutil
 from datetime import datetime
 
 from .detector import is_opensearch_workload
+from .field import normalize_field_name
 from .query import translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
@@ -250,12 +252,13 @@ _METRICS_OPERATIONS = {"index-stats": "collection-metrics", "node-stats": "node-
 _AGG_TOKEN = re.compile(r"(?<![A-Za-z0-9])agg(?![A-Za-z0-9])")
 
 # Words of an upstream operation name that name an OpenSearch feature, and what Solr calls the same thing:
-# a scroll is paging with a cursor, a date histogram is a range facet over dates, and a function_score is a
-# function query. Renamed like the operations named after agg, with their ``<name>_*`` parameters.
+# a scroll is paging with a cursor, a date histogram is a range facet over dates, a function_score is a
+# function query, and a search_after (with_after) is a cursor that starts at given sort values. Renamed like the operations named after agg, with their ``<name>_*`` parameters.
 _SOLR_TERMS = (
     (re.compile(r"(?<![A-Za-z0-9])scroll(?![A-Za-z0-9])"), "cursor_pagination"),
     (re.compile(r"(?<![A-Za-z0-9])date_histogram(?![A-Za-z0-9])"), "date_range"),
     (re.compile(r"(?<![A-Za-z0-9])function_score(?![A-Za-z0-9])"), "function_query"),
+    (re.compile(r"(?<![A-Za-z0-9])with_after(?![A-Za-z0-9])"), "with_cursor"),
 )
 _renamed_operations = {}
 
@@ -277,7 +280,6 @@ _EXCLUDED_PROCEDURES = {
         "the setup it runs appends only, since upstream's index-append has no conflict parameters, so it would measure what "
         "append-no-conflicts-index-only measures under a name that promises more",
 }
-
 
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
 # and shard and replica counts a run can override (num_shards, replication_factor). Filled per workload.
@@ -935,6 +937,69 @@ def _convert_merge_wait_text(text: str) -> str:
     return _MERGE_WAIT_OBJECT.sub(replace, text)
 
 
+def _javabin_vlong(i: int) -> bytes:
+    out = bytearray()
+    while i & ~0x7F:
+        out.append((i & 0x7F) | 0x80)
+        i >>= 7
+    out.append(i)
+    return bytes(out)
+
+
+def _cursor_mark(values: list) -> str:
+    """
+    Solr's cursorMark for the given sort values: Base64 of the JavaBin of the list (CursorMark#getSerializedTotem).
+
+    Written for what was measured against Solr 10.1.0 and 11.0.0: non-negative longs (JavaBin SLONG) and strings.
+    """
+    body = bytes([0x80 | len(values)])
+    for v in values:
+        if isinstance(v, str):
+            b = v.encode("utf-8")
+            body += bytes([0x20 | len(b)]) + b if len(b) < 31 else bytes([0x20 | 31]) + _javabin_vlong(len(b)) + b
+        else:
+            body += bytes([0x60 | v]) if v < 0x0F else bytes([0x60 | (v & 0x0F) | 0x10]) + _javabin_vlong(v >> 4)
+    return base64.b64encode(bytes([2]) + body).decode()
+
+
+def _search_after_body(body: dict, collection: str):
+    """
+    The Solr body for an OpenSearch search_after, a cursorMark built from the values. Raises ``ValueError`` when it cannot be built.
+
+    A cursor's sort must end with the uniqueKey: ``id`` in the direction of the last sort clause, with a tie-break
+    value that sorts after every id (``~``) for asc and before every id (empty) for desc, so that documents equal to
+    the search_after values are skipped as OpenSearch skips them. Only plong sort fields with non-negative values are
+    carried, the case measured against OpenSearch; for anything else the operation is left out, because a search that
+    drops the values would fetch the first page again and report success.
+    """
+    after, sort = body.get("search_after"), body.get("sort")
+    clauses = sort if isinstance(sort, list) else [sort] if sort else []
+    fields = []
+    for clause in clauses:
+        if isinstance(clause, str):
+            fields.append((clause, "asc"))
+        elif isinstance(clause, dict) and len(clause) == 1:
+            (field, spec), = clause.items()
+            if isinstance(spec, dict) and set(spec) - {"order"}:
+                # missing and mode (and the like) decide which document a value belongs to; a cursor sorts by the value alone
+                raise ValueError("search_after over a sort that sets %s is not translated" % sorted(set(spec) - {"order"}))
+            order = spec.get("order", "asc") if isinstance(spec, dict) else spec
+            fields.append((field, str(order).lower()))
+        else:
+            fields = None
+            break
+    if (not isinstance(after, list) or not fields or len(after) != len(fields)
+            or any(order not in ("asc", "desc") for _, order in fields)
+            or any(_field_types.get((collection, normalize_field_name(f))) != "plong" for f, _ in fields)
+            or any(not isinstance(v, int) or isinstance(v, bool) or not 0 <= v < 2 ** 56 for v in after)):
+        raise ValueError("search_after is carried for plong sort fields with non-negative values only")
+    translated = translate_to_solr_json_dsl({k: v for k, v in body.items() if k not in ("search_after", "sort")}, strict=True)
+    direction = fields[-1][1]
+    translated["sort"] = ",".join(f"{normalize_field_name(f)} {order}" for f, order in fields) + f",id {direction}"
+    translated["params"] = dict(translated.get("params", {}), cursorMark=_cursor_mark(after + ["~" if direction == "asc" else ""]))
+    return translated
+
+
 def _without_doc_order(body: dict) -> dict:
     """*body* without the ``_doc`` clauses of its sort: Solr refuses a cursor over its internal document order."""
     if "sort" not in body:
@@ -970,6 +1035,7 @@ def _convert_scroll(op: dict) -> None:
     op["sort"] = "id asc" if not sort else (sort if re.search(r"(^|,)\s*id\s+(asc|desc)\s*$", sort) else sort + ",id asc")
     if "index" in op:
         op["collection"] = op.pop("index")
+
 
 def _object_spans(text: str) -> dict:
     """Start -> end of every JSON object in *text*, skipping strings and Jinja2 tags ({{ }}, {% %}, {# #})."""
@@ -1336,6 +1402,17 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         try:
             _convert_scroll(op)
         except ValueError as exc:  # UntranslatableError, or a terms list that no separator fits
+            logger.warning("Skipping operation '%s': %s", op.get("name", "?"), exc)
+            return _exclude(op, f"not translated: {exc}", skipped, label=f"{op.get('name', '?')} (not translated: {exc})")
+        return True
+
+    # A search_after is a page that starts after given sort values: Solr starts a cursor there
+    if op_type in ("search", "paginated-search", "scroll-search") and isinstance(op.get("body"), dict) and "search_after" in op["body"]:
+        try:
+            if op_type != "search":
+                raise ValueError("a paged operation starts its own cursor, so a search_after has nowhere to go")
+            op["body"] = _search_after_body(op["body"], op.get("collection") or op.get("index") or _setup["collection"])
+        except ValueError as exc:
             logger.warning("Skipping operation '%s': %s", op.get("name", "?"), exc)
             return _exclude(op, f"not translated: {exc}", skipped, label=f"{op.get('name', '?')} (not translated: {exc})")
         return True
