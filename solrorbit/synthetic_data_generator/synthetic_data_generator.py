@@ -102,7 +102,7 @@ class SyntheticDataGenerator:
 
         generated_dataset_details = []
 
-        helpers.check_for_existing_files(self.sdg_metadata.output_path, self.sdg_metadata.index_name)
+        helpers.check_for_existing_files(self.sdg_metadata.output_path, self.sdg_metadata.collection_name)
 
         timeseries_window: Generator = None
         workers: int = self.sdg_config.settings.workers
@@ -138,7 +138,7 @@ class SyntheticDataGenerator:
 
             helpers.setup_custom_tqdm_formatting(progress_bar)
             while current_size < total_size_bytes:
-                file_path = os.path.join(self.sdg_metadata.output_path, f"{self.sdg_metadata.index_name}_{file_counter}.json")
+                file_path = os.path.join(self.sdg_metadata.output_path, f"{self.sdg_metadata.collection_name}_{file_counter}.json")
                 file_size = 0
                 docs_written = 0
 

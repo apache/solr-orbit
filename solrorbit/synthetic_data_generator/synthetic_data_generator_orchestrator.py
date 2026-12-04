@@ -34,7 +34,10 @@ def orchestrate_data_generation(cfg):
 
         elif use_mappings_synthetic_data_generator(sdg_metadata):
             logger.info("Generating data with Mapping Strategy")
-            raw_mappings = helpers.load_mapping(sdg_metadata.index_mappings_path)
+            if sdg_metadata.solr_schema_path:
+                raw_mappings = helpers.load_solr_schema(sdg_metadata.solr_schema_path)
+            else:
+                raw_mappings = helpers.load_mapping(sdg_metadata.opensearch_mappings_path)
             strategy = MappingStrategy(sdg_metadata, sdg_config, raw_mappings)
 
         # Initialize SDG with Strategy chosen
