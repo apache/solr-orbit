@@ -42,7 +42,6 @@ import requests
 
 from solrorbit import exceptions, workload
 from solrorbit.client import RequestContextHolder, CollectionAlreadyExistsError, CollectionNotFoundError
-from solrorbit.telemetry import _parse_prometheus_text
 
 __RUNNERS = {}
 
@@ -1343,38 +1342,41 @@ class SolrNodeMetrics(SolrRunner):
 
 class SolrWaitForMerges(SolrRunner):
     """
-    Poll Solr node metrics until no active merge operations remain across any core.
+    Poll COLSTATUS until no merge is running on any shard leader.
 
     Params:
       - ``retry-wait-period`` (default 2.0s), ``max-wait-seconds`` (default 3600s)
+
+    ``COLSTATUS`` with ``segments=true`` asks each shard leader for its segments, including the merges
+    it is running, from whichever node receives the request. Solr 10 does not export running merges
+    as a metric, and a core's own segments API answers only on the node that holds the core. Only the
+    leaders are asked: a shard with several NRT replicas can still be merging on the others.
+
+    Like the condition it replaces (``_all.total.merges.current``), it waits for every collection in the cluster. A shard
+    whose leader cannot be asked, and a poll that fails, keep the wait going: the task is successful only when every leader
+    answered that it is running no merge, and fails at ``max-wait-seconds`` otherwise.
     """
 
     async def __call__(self, client, params):
         sc = client
         retry_wait = float(params.get("retry-wait-period", 2.0))
         max_wait = float(params.get("max-wait-seconds", 3600))
+        path = "/solr/admin/collections?action=COLSTATUS&segments=true&wt=json"
         start = time.perf_counter()
 
         while True:
-            raw = await _run_in_executor(sc.get_node_metrics)
-            total_running = 0
-
-            if isinstance(raw, str):
-                m = _parse_prometheus_text(raw)
-                for key, val in m.items():
-                    if "merge" in key and "running" in key:
-                        total_running += int(val)
-            elif isinstance(raw, dict):
-                for core_metrics in raw.get("metrics", {}).values():
-                    for key in ("INDEX.merge.major.running",
-                                "INDEX.merge.minor.running"):
-                        val = core_metrics.get(key, 0)
-                        if isinstance(val, dict):
-                            val = val.get("value", 0)
-                        total_running += int(val)
+            running, unknown = None, True
+            try:
+                resp = await _run_in_executor(sc.raw_request, "GET", path)
+                resp.raise_for_status()
+                running, unknown = self._running_merges(resp.json())
+            except Exception as exc:  # a node that restarts answers a poll with an error; the next poll may answer
+                self.logger.warning("wait-for-merges: COLSTATUS failed (%s), asking again", exc)
 
             elapsed = time.perf_counter() - start
-            if total_running == 0 or elapsed >= max_wait:
+            # no merge counted is only an answer when every shard leader was asked and answered
+            done = running == 0 and not unknown
+            if done or elapsed >= max_wait:
                 break
             await asyncio.sleep(retry_wait)
 
@@ -1382,8 +1384,28 @@ class SolrWaitForMerges(SolrRunner):
             "weight": 1,
             "unit": "ops",
             "took": time.perf_counter() - start,
-            "success": total_running == 0,
+            "success": done,
         }
+
+    @staticmethod
+    def _running_merges(status: dict):
+        """(merges running on the shard leaders that answered, whether some shard has no answer from its leader).
+
+        COLSTATUS leaves a shard's ``segInfos`` out when its leader is missing, inactive or could not be asked, so a shard
+        without them is unknown, which is not the same as having no merge."""
+        running, unknown = 0, False
+        for coll in status.values():
+            if not isinstance(coll, dict):
+                continue
+            for shard in (coll.get("shards") or {}).values():
+                if not isinstance(shard, dict):
+                    continue
+                seg_infos = (shard.get("leader") or {}).get("segInfos")
+                if seg_infos is None:
+                    unknown = True
+                else:
+                    running += len(seg_infos.get("runningMerges") or {})
+        return running, unknown
 
     def __str__(self):
         return "solr-wait-for-merges"

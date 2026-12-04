@@ -102,7 +102,7 @@ Issues an optimize (force-merge) command to reduce the number of index segments.
 
 ## wait-for-merges
 
-Polls the Solr node metrics API until all background merge operations have completed.
+Polls `COLSTATUS` with `segments=true` until no shard leader reports a running merge. Only the leaders are asked, so a shard with several NRT replicas can still be merging on the others.
 
 ```json
 {

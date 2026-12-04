@@ -28,6 +28,7 @@ from solrorbit.worker_coordinator.runner import (
     RawRequest,
     _translate_ndjson_batch,
     SolrBulkIndex,
+    SolrWaitForMerges,
     SolrCollectionMetrics,
     SolrNodeMetrics,
     SolrOptimize,
@@ -596,6 +597,90 @@ class TestRawRequest(unittest.TestCase):
     def test_not_found_is_a_transport_error(self):
         with self.assertRaises(exceptions.BenchmarkNotFoundError):
             _run(RawRequest()(self._client(404), {"path": "/api/collections/missing"}))
+
+
+class TestSolrWaitForMerges(unittest.TestCase):
+    @staticmethod
+    def _colstatus(running):
+        """COLSTATUS of collections a (shards s1, s2) and b (s1); running: (collection, shard) -> runningMerges map"""
+        shards = {"a": ("s1", "s2"), "b": ("s1",)}
+        body = {"responseHeader": {"status": 0}}
+        for coll, names in shards.items():
+            body[coll] = {"shards": {n: {"leader": {"segInfos": dict({"segments": {}}, **(
+                {"runningMerges": running[(coll, n)]} if running.get((coll, n)) else {}))}} for n in names}}
+        return body
+
+    def _client(self, polls):
+        sc = MagicMock()
+        responses = iter(polls)
+        def raw_request(method, path):
+            resp = MagicMock()
+            resp.json.return_value = self._colstatus(next(responses))
+            return resp
+        sc.raw_request.side_effect = raw_request
+        return sc
+
+    def test_waits_while_a_leader_merges(self):
+        sc = self._client([{("a", "s2"): {"_0": 100}}, {("a", "s2"): {"_0": 100}}, {}])
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        self.assertTrue(r["success"])
+        self.assertEqual(3, sc.raw_request.call_count)
+
+    def test_every_collection_is_asked_for(self):
+        sc = self._client([{}])
+        _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        self.assertEqual("/solr/admin/collections?action=COLSTATUS&segments=true&wt=json", sc.raw_request.call_args.args[1])
+
+    def test_waits_for_a_merge_in_any_collection(self):
+        sc = self._client([{("b", "s1"): {"_0": 7}}, {}])
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        self.assertTrue(r["success"])
+        self.assertEqual(2, sc.raw_request.call_count)
+
+    def test_gives_up_after_max_wait(self):
+        sc = self._client([{("b", "s1"): {"_0": 1}}] * 1000)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "max-wait-seconds": 0}))
+        self.assertFalse(r["success"])
+
+    @staticmethod
+    def _answers(*bodies):
+        sc = MagicMock()
+        results = iter(bodies)
+
+        def raw_request(method, path):
+            body = next(results)
+            if isinstance(body, Exception):
+                raise body
+            resp = MagicMock()
+            resp.json.return_value = body
+            return resp
+        sc.raw_request.side_effect = raw_request
+        return sc
+
+    def test_a_shard_whose_leader_cannot_be_asked_is_not_a_shard_without_merges(self):
+        down = {"c1": {"shards": {"s1": {"leader": {"coreNode": "n2", "state": "down"}},
+                                  "s2": {"leader": {"segInfos": {}}}}}}
+        sc = self._answers(*[down] * 1000)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "max-wait-seconds": 0}))
+        self.assertFalse(r["success"])
+        # and it keeps waiting while the leader may still come back
+        up = {"c1": {"shards": {"s1": {"leader": {"segInfos": {}}}, "s2": {"leader": {"segInfos": {}}}}}}
+        sc = self._answers(down, down, up)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        self.assertTrue(r["success"])
+        self.assertEqual(3, sc.raw_request.call_count)
+
+    def test_a_failed_poll_is_asked_again(self):
+        ok = {"c1": {"shards": {"s1": {"leader": {"segInfos": {}}}}}}
+        sc = self._answers(RuntimeError("503"), ok)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        self.assertTrue(r["success"])
+        self.assertEqual(2, sc.raw_request.call_count)
+
+    def test_a_shard_with_a_null_leader_is_unknown_and_does_not_raise(self):
+        sc = self._answers(*[{"c1": {"shards": {"s1": {"leader": None}}}}] * 1000)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "max-wait-seconds": 0}))
+        self.assertFalse(r["success"])
 
 
 if __name__ == "__main__":
