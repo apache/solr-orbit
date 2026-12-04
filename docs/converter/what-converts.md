@@ -25,7 +25,12 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `avg` / `sum` / `min` / `max` aggregations | Converted to Solr function query stats |
 | `stats` aggregations | Converted to four function facets, `<name>_min`, `<name>_max`, `<name>_sum` and `<name>_avg` |
 | Operation names with the token `agg` | Renamed to `facet` (`country_agg_cached` → `country_facet_cached`), along with the test procedures that schedule them, their `<name>_*` parameters and the keys `workload.py` registers value sources under; test procedure names are kept |
+| Operation names with the words `scroll`, `date_histogram` or `function_score` | Renamed `cursor_pagination`, `date_range` and `function_query`, what Solr calls them (`date_histogram_fixed_interval` → `date_range_fixed_interval`), with their `<name>_*` parameters like the ones named after agg |
+| `data-url` at the top of a workload, `#COMMENT` keys in tasks and corpora | Removed: solr-orbit reads each corpus's own `base-url` and nothing reads these keys |
+| The word OpenSearch in a workload's or procedure's `description` | Replaced with Solr; other fields are left as they are |
+| `workload.py` | Copied as it is. Each parameter source, value source and runner it registers is marked with a `# TODO(solr-orbit)` comment in the copy and listed in `CONVERTED.md` under "workload.py: to port", with what the port has to do; one whose operation was left out is marked for removal |
 | `index-stats` and `node-stats` | Renamed `collection-metrics` and `node-metrics`, together with their `<name>_*` parameters (`index_stats_iterations` becomes `collection_metrics_iterations`) |
+| `index.sort.field` and `index.sort.order` in a procedure's index settings | A config set named `<collection>_sorted` whose `SortingMergePolicyFactory` sorts the index the same way, passed to that procedure; a sort over a field without doc values is not applied and is reported |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
 | `cluster-health` | Kept, with `index` renamed to `collection`; Solr Orbit's runner waits for the collection's health in CLUSTERSTATUS |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |
@@ -51,6 +56,20 @@ These operations are not meaningful in Apache Solr and are replaced with a `// T
 | OpenSearch ML Commons operations | Not applicable to Solr |
 | `close-index` / `open-index` | Not applicable to Solr |
 | Vector search operations (`knn`, `approximate_knn`) | Solr uses different vector search syntax; manual conversion required |
+
+## Left out, with the reason in CONVERTED.md
+
+A search body with a query type or an aggregation that has no Solr translation is not converted into a match-all query or without the aggregation, which would measure something else. The operation is left out, together with the schedule tasks that ran it, and `CONVERTED.md` lists it with the reason.
+
+| Construct | Why it is left out |
+|-----------|--------------------|
+| Snapshot operations (`create-snapshot`, `restore-snapshot`, `delete-snapshot` and the repository operations) and the `searchable-snapshot` procedure | Solr backs a collection up to a repository that the node's own configuration declares, which a benchmark cannot set up; searchable snapshots have no Solr counterpart |
+| `put-settings` | It sets a cluster-wide default search timeout; Solr has a `timeAllowed` default per collection, set through the request handler's defaults once the collection exists |
+| `auto_date_histogram` | The interval comes from the matched data while the aggregation runs; a range facet is given the interval in the request |
+| The `polling-ingest-index-only` procedure of geonames | It measures OpenSearch pulling documents from a Kafka topic into an index; Solr has no such ingestion, its Kafka consumer is the CrossDC manager, a separate process that replays mirrored Solr requests |
+| The `append-fast-with-conflicts` procedure of geonames | Its settings are OpenSearch index settings that Solr does not read, and upstream's setup it runs appends only, so it would measure what `append-no-conflicts-index-only` measures under a name that promises more |
+
+The `use_snapshot` branch of a shared setup is dropped, so the corpus is always indexed.
 
 ## Date format mapping
 

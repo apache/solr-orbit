@@ -100,28 +100,6 @@ def load_cluster_config(repo, name, cluster_config_params=None):
     return ClusterConfigInstance(name, root_path, all_config_paths, variables=variables)
 
 
-def load_plugin(repo, name, config, plugin_params=None):
-    return PluginLoader(repo).load_plugin(name, config, plugin_params)
-
-
-def load_plugins(repo, plugin_names, plugin_params=None):
-    def name_and_config(p):
-        plugin_spec = p.split(":")
-        if len(plugin_spec) == 1:
-            return plugin_spec[0], None
-        elif len(plugin_spec) == 2:
-            return plugin_spec[0], plugin_spec[1].split("+")
-        else:
-            raise ValueError("Unrecognized plugin specification [%s]. Use either 'PLUGIN_NAME' or 'PLUGIN_NAME:PLUGIN_CONFIG'." % p)
-
-    plugins = []
-    if plugin_names:
-        for plugin in plugin_names:
-            plugin_name, plugin_config = name_and_config(plugin)
-            plugins.append(load_plugin(repo, plugin_name, plugin_config, plugin_params))
-    return plugins
-
-
 def cluster_config_path(cfg):
     root_path = cfg.opts("builder", "cluster_config.path", mandatory=False)
     if root_path:
@@ -291,162 +269,6 @@ class ClusterConfigInstance:
         return self.name
 
 
-class PluginLoader:
-    def __init__(self, cluster_config_root_path):
-        self.plugins_root_path = _path_for(cluster_config_root_path, "plugins")
-        self.logger = logging.getLogger(__name__)
-
-    def plugins(self, variables=None):
-        known_plugins = self._core_plugins(variables) + self._configured_plugins(variables)
-        sorted(known_plugins, key=lambda p: p.name)
-        return known_plugins
-
-    def _core_plugins(self, variables=None):
-        core_plugins = []
-        core_plugins_path = os.path.join(self.plugins_root_path, "core-plugins.txt")
-        if os.path.exists(core_plugins_path):
-            with open(core_plugins_path, mode="rt", encoding="utf-8") as f:
-                for line in f:
-                    if not line.startswith("#"):
-                        # be forward compatible and allow additional values (comma-separated). At the moment, we only use the plugin name.
-                        values = line.strip().split(",")
-                        core_plugins.append(PluginDescriptor(name=values[0], core_plugin=True, variables=variables))
-        return core_plugins
-
-    def _configured_plugins(self, variables=None):
-        configured_plugins = []
-        # each directory is a plugin, each .ini is a config (just go one level deep)
-        for entry in os.listdir(self.plugins_root_path):
-            plugin_path = os.path.join(self.plugins_root_path, entry)
-            if os.path.isdir(plugin_path):
-                for child_entry in os.listdir(plugin_path):
-                    if os.path.isfile(os.path.join(plugin_path, child_entry)) and io.has_extension(child_entry, ".ini"):
-                        f, _ = io.splitext(child_entry)
-                        plugin_name = self._file_to_plugin_name(entry)
-                        config = io.basename(f)
-                        configured_plugins.append(PluginDescriptor(name=plugin_name, config=config, variables=variables))
-        return configured_plugins
-
-    def _plugin_file(self, name, config):
-        return os.path.join(self._plugin_root_path(name), "%s.ini" % config)
-
-    def _plugin_root_path(self, name):
-        return os.path.join(self.plugins_root_path, self._plugin_name_to_file(name))
-
-    # As we allow to store Python files in the plugin directory and the plugin directory also serves as the root path of the corresponding
-    # module, we need to adhere to the Python restrictions here. For us, this is that hyphens in module names are not allowed. Hence, we
-    # need to switch from underscores to hyphens and vice versa.
-    #
-    # We are implicitly assuming that plugin names stick to the convention of hyphen separation to simplify implementation and usage a bit.
-    def _file_to_plugin_name(self, file_name):
-        return file_name.replace("_", "-")
-
-    def _plugin_name_to_file(self, plugin_name):
-        return plugin_name.replace("-", "_")
-
-    def _core_plugin(self, name, variables=None):
-        return next((p for p in self._core_plugins(variables) if p.name == name and p.config is None), None)
-
-    def load_plugin(self, name, config_names, plugin_params=None):
-        if config_names is not None:
-            self.logger.info("Loading plugin [%s] with configuration(s) [%s].", name, config_names)
-        else:
-            self.logger.info("Loading plugin [%s] with default configuration.", name)
-
-        root_path = self._plugin_root_path(name)
-        # used to determine whether this is a core plugin
-        core_plugin = self._core_plugin(name)
-        if not config_names:
-            # maybe we only have a config folder but nothing else (e.g. if there is only an install hook)
-            if io.exists(root_path):
-                return PluginDescriptor(name=name,
-                                        core_plugin=core_plugin is not None,
-                                        config=config_names,
-                                        root_path=root_path,
-                                        variables=plugin_params)
-            else:
-                if core_plugin:
-                    return core_plugin
-                # If we just have a plugin name then we assume that this is a community plugin and the user has specified a download URL
-                else:
-                    self.logger.info("The plugin [%s] is neither a configured nor an official plugin. Assuming that this is a community "
-                                     "plugin not requiring any configuration and you have set a proper download URL.", name)
-                    return PluginDescriptor(name, variables=plugin_params)
-        else:
-            variables = {}
-            config_paths = []
-            # used for deduplication
-            known_config_bases = set()
-
-            for config_name in config_names:
-                config_file = self._plugin_file(name, config_name)
-                # Do we have an explicit configuration for this plugin?
-                if not io.exists(config_file):
-                    if core_plugin:
-                        raise exceptions.SystemSetupError("Plugin [%s] does not provide configuration [%s]. List the available plugins "
-                                                          "and configurations with %s list cluster-configs "
-                                                          "--distribution-version=VERSION." % (name, config_name, PROGRAM_NAME))
-                    else:
-                        raise exceptions.SystemSetupError("Unknown plugin [%s]. List the available plugins with %s list "
-                                                          "cluster-configs --distribution-version=VERSION." % (name, PROGRAM_NAME))
-
-                config = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
-                # Do not modify the case of option keys but read them as is
-                config.optionxform = lambda option: option
-                config.read(config_file)
-                if "config" in config and "base" in config["config"]:
-                    config_bases = config["config"]["base"].split(",")
-                    for base in config_bases:
-                        if base and base not in known_config_bases:
-                            config_paths.append(os.path.join(root_path, base, "templates"))
-                        known_config_bases.add(base)
-
-                if "variables" in config.sections():
-                    for k, v in config["variables"].items():
-                        variables[k] = v
-                # add all plugin params here to override any defaults
-                if plugin_params:
-                    variables.update(plugin_params)
-
-            # maybe one of the configs is really just for providing variables. However, we still require one config base overall.
-            if len(config_paths) == 0:
-                raise exceptions.SystemSetupError("At least one config base is required for plugin [%s]" % name)
-            return PluginDescriptor(name=name, core_plugin=core_plugin is not None, config=config_names, root_path=root_path,
-                                    config_paths=config_paths, variables=variables)
-
-
-class PluginDescriptor:
-    # name of the initial Python file to load for plugins.
-    entry_point = "plugin"
-
-    def __init__(self, name, core_plugin=False, config=None, root_path=None, config_paths=None, variables=None):
-        if config_paths is None:
-            config_paths = []
-        if variables is None:
-            variables = {}
-        self.name = name
-        self.core_plugin = core_plugin
-        self.config = config
-        self.root_path = root_path
-        self.config_paths = config_paths
-        self.variables = variables
-
-    def __str__(self):
-        return "Plugin descriptor for [%s]" % self.name
-
-    def __repr__(self):
-        r = []
-        for prop, value in vars(self).items():
-            r.append("%s = [%s]" % (prop, repr(value)))
-        return ", ".join(r)
-
-    def __hash__(self):
-        return hash(self.name) ^ hash(self.config) ^ hash(self.core_plugin)
-
-    def __eq__(self, other):
-        return isinstance(other, type(self)) and (self.name, self.config, self.core_plugin) == (other.name, other.config, other.core_plugin)
-
-
 class BootstrapPhase(Enum):
     post_install = 10
 
@@ -471,7 +293,7 @@ class BootstrapHookHandler:
         Creates a new BootstrapHookHandler.
 
         :param component: The component that should be loaded.
-        In practice, this is a PluginDescriptor or a ClusterConfigInstance instance.
+        In practice, this is a ClusterConfigInstance instance.
         :param loader_class: The implementation that loads the provided component's code.
         """
         self.component = component
@@ -509,7 +331,7 @@ class BootstrapHookHandler:
             self.logger.info("Invoking phase [%s] for component [%s] in config [%s]", phase, self.component.name, self.component.config)
             for hook in self.hooks[phase]:
                 self.logger.info("Invoking bootstrap hook [%s].", hook.__name__)
-                # hooks should only take keyword arguments to be forwards compatible with OSB!
+                # hooks should only take keyword arguments to be forwards compatible!
                 hook(config_names=self.component.config, **kwargs)
         else:
             self.logger.debug("Component [%s] in config [%s] has no hook registered for phase [%s].",
