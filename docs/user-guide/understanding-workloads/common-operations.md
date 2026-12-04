@@ -114,6 +114,7 @@ Polls `COLSTATUS` with `segments=true` until no shard leader reports a running m
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `retry-wait-period` | `2.0` | Seconds between polling attempts |
+| `confirm-wait-period` | `1.0` | Seconds after a poll that shows no merge before it is checked again; the wait ends when the second poll shows no merge and the same segments |
 | `max-wait-seconds` | `3600` | Maximum seconds to wait |
 
 ## paginated-search

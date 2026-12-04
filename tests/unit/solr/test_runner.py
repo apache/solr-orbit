@@ -621,25 +621,25 @@ class TestSolrWaitForMerges(unittest.TestCase):
         return sc
 
     def test_waits_while_a_leader_merges(self):
-        sc = self._client([{("a", "s2"): {"_0": 100}}, {("a", "s2"): {"_0": 100}}, {}])
-        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        sc = self._client([{("a", "s2"): {"_0": 100}}, {("a", "s2"): {"_0": 100}}, {}, {}])
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0}))
         self.assertTrue(r["success"])
-        self.assertEqual(3, sc.raw_request.call_count)
+        self.assertEqual(4, sc.raw_request.call_count)
 
     def test_every_collection_is_asked_for(self):
-        sc = self._client([{}])
-        _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        sc = self._client([{}, {}])
+        _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0}))
         self.assertEqual("/solr/admin/collections?action=COLSTATUS&segments=true&wt=json", sc.raw_request.call_args.args[1])
 
     def test_waits_for_a_merge_in_any_collection(self):
-        sc = self._client([{("b", "s1"): {"_0": 7}}, {}])
-        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        sc = self._client([{("b", "s1"): {"_0": 7}}, {}, {}])
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0}))
         self.assertTrue(r["success"])
-        self.assertEqual(2, sc.raw_request.call_count)
+        self.assertEqual(3, sc.raw_request.call_count)
 
     def test_gives_up_after_max_wait(self):
         sc = self._client([{("b", "s1"): {"_0": 1}}] * 1000)
-        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "max-wait-seconds": 0}))
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0, "max-wait-seconds": 0}))
         self.assertFalse(r["success"])
 
     @staticmethod
@@ -661,26 +661,49 @@ class TestSolrWaitForMerges(unittest.TestCase):
         down = {"c1": {"shards": {"s1": {"leader": {"coreNode": "n2", "state": "down"}},
                                   "s2": {"leader": {"segInfos": {}}}}}}
         sc = self._answers(*[down] * 1000)
-        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "max-wait-seconds": 0}))
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0, "max-wait-seconds": 0}))
         self.assertFalse(r["success"])
         # and it keeps waiting while the leader may still come back
         up = {"c1": {"shards": {"s1": {"leader": {"segInfos": {}}}, "s2": {"leader": {"segInfos": {}}}}}}
-        sc = self._answers(down, down, up)
-        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        sc = self._answers(down, down, up, up)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0}))
         self.assertTrue(r["success"])
-        self.assertEqual(3, sc.raw_request.call_count)
+        self.assertEqual(4, sc.raw_request.call_count)
 
     def test_a_failed_poll_is_asked_again(self):
         ok = {"c1": {"shards": {"s1": {"leader": {"segInfos": {}}}}}}
-        sc = self._answers(RuntimeError("503"), ok)
-        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0}))
+        sc = self._answers(RuntimeError("503"), ok, ok)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0}))
         self.assertTrue(r["success"])
-        self.assertEqual(2, sc.raw_request.call_count)
+        self.assertEqual(3, sc.raw_request.call_count)
 
     def test_a_shard_with_a_null_leader_is_unknown_and_does_not_raise(self):
         sc = self._answers(*[{"c1": {"shards": {"s1": {"leader": None}}}}] * 1000)
-        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "max-wait-seconds": 0}))
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0, "max-wait-seconds": 0}))
         self.assertFalse(r["success"])
+
+    def test_a_finished_merge_whose_segment_is_not_there_yet_is_not_the_end(self):
+        """Measured on Solr 10.1: for 0.7 to 0.9 s after a merge ends, COLSTATUS shows no running merge and the old segments"""
+        def shard(running, *segments):
+            seg = {"segments": {name: {} for name in segments}}
+            if running:
+                seg["runningMerges"] = {"_a": 1}
+            return {"c1": {"shards": {"s1": {"leader": {"segInfos": seg}}}}}
+        merging = shard(True, "_0", "_1")
+        old = shard(False, "_0", "_1")      # the merge is over, its result is not listed yet
+        merged = shard(False, "_2")
+        sc = self._answers(merging, old, merged, merged)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0}))
+        self.assertTrue(r["success"])
+        self.assertEqual(4, sc.raw_request.call_count)
+
+    def test_a_merge_that_starts_between_the_two_polls_keeps_the_wait_going(self):
+        idle = {"c1": {"shards": {"s1": {"leader": {"segInfos": {"segments": {"_0": {}}}}}}}}
+        busy = {"c1": {"shards": {"s1": {"leader": {"segInfos": {"segments": {"_0": {}}, "runningMerges": {"_a": 1}}}}}}}
+        sc = self._answers(idle, busy, idle, idle)
+        r = _run(SolrWaitForMerges()(sc, {"retry-wait-period": 0, "confirm-wait-period": 0}))
+        self.assertTrue(r["success"])
+        self.assertEqual(4, sc.raw_request.call_count)
 
 
 if __name__ == "__main__":
