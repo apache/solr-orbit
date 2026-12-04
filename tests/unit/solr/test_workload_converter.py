@@ -32,6 +32,7 @@ from solrorbit.conversion.workload_converter import (
     _excluded_operations,
     _remove_excluded_tasks,
     _lucene_expression,
+    _painless_to_expression,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -2003,6 +2004,11 @@ class TestLuceneExpressions(unittest.TestCase):
         ET.fromstring(out["configsets/c/solrconfig.xml"])
         self.assertIn('<str name="expression">$1 &lt; 1000 &amp;&amp; $1 &gt; 10 ? 1 : 2</str>', out["configsets/c/solrconfig.xml"])
 
+    def test_a_method_call_or_a_java_literal_is_not_expression_syntax(self):
+        for source in ("doc['a'].get(1)", "doc['a'].value.intValue()", "doc['a'].size()", "doc['a'] * 10L", "doc['a'] * 1.5f"):
+            self.assertIsNone(_lucene_expression(source), source)
+        self.assertIsNotNone(_lucene_expression("doc['a'] * 1.5 + 10"))
+
     def test_over_a_scoring_query_the_inner_score_is_an_argument(self):
         from solrorbit.conversion import workload_converter as wc
         wc._setup["collection"] = "c"
@@ -2108,3 +2114,102 @@ class TestExpressionsAreWrittenEscaped(unittest.TestCase):
         self.assertIn("g&amp;h", text)
         wc._expressions.clear()
         wc._expression_geo_fields.clear()
+class TestPainlessScripts(unittest.TestCase):
+    """The four Painless scripts of geonames become Lucene expressions that compute the same number."""
+
+    STATIC = "Math.abs(Math.log(Math.abs((int)((List)doc.population).get(0)) + 1) + (double)(doc.location.lon) * (double)(doc.location.lat))/_score"
+    DYNAMIC = "Math.abs(Math.log(Math.abs(doc['population'].value) + 1) + doc['location'].lon * doc['location'].lat)/_score"
+    GAUSS = "decayGeoGauss(params.origin, params.scale, params.offset, params.decay, doc['location'].value)"
+    GAUSS_PARAMS = {"origin": "52.37, 4.8951", "scale": "500km", "offset": "0km", "decay": 0.1}
+
+    def test_an_integer_cast_is_carried_over_a_field_of_an_integer_type_only(self):
+        from solrorbit.conversion.workload_converter import _painless_to_expression
+        self.assertIsNotNone(_painless_to_expression("(int)doc['population'].value * 2"))
+        self.assertIsNone(_painless_to_expression("(int)doc['price'].value * 2"))  # a double: the cast truncates it
+        self.assertIsNone(_painless_to_expression("(int)doc['unknown'].value * 2"))
+
+    def test_a_decimal_literal_elsewhere_does_not_license_an_integer_division(self):
+        from solrorbit.conversion.workload_converter import _painless_to_expression
+        for source in ("doc['population'].value / doc['a'].value + 0.5", "(doc['population'].value + 1) / 2 * 1.0"):
+            self.assertIsNone(_painless_to_expression(source), source)
+        for source in ("doc['population'].value / 2.0", "1.0 / doc['population'].value", "(double)doc['population'].value / 3"):
+            self.assertIsNotNone(_painless_to_expression(source), source)
+
+    def test_integer_arithmetic_of_painless_is_not_carried_over_as_floating_point(self):
+        from solrorbit.conversion.workload_converter import _painless_to_expression
+        for source in ("doc['a'].value / 3", "doc['a'].value % 2", "(int)(doc['a'].value / 3.0)", "1 / 3 * doc['a'].value",
+                       "(long)(Math.log(doc['a'].value))"):
+            self.assertIsNone(_painless_to_expression(source), source)
+        for source in ("doc['a'].value / 3.0", "(double)doc['a'].value / 3", "(int)doc['a'].value * 2", "doc['a'].value * 2 / _score"):
+            self.assertIsNotNone(_painless_to_expression(source), source)
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        wc._expressions.clear()
+        wc._expression_geo_fields.clear()
+        wc._setup["collection"] = "geonames"
+        wc._field_types.clear()
+        wc._field_types.update({("geonames", "population"): "plong", ("geonames", "a"): "plong", ("geonames", "price"): "pdouble"})
+
+    def tearDown(self):
+        self.wc._expressions.clear()
+        self.wc._expression_geo_fields.clear()
+        self.wc._setup["collection"] = None
+
+    def _expression(self, source, params=None):
+        text = _painless_to_expression(source, params)
+        return text and _lucene_expression(text)[0]
+
+    def test_static_and_dynamic_typing_give_the_same_expression(self):
+        self.assertEqual("abs(ln(abs($1) + 1) + $2 * $3)", self._expression(self.DYNAMIC))
+        # the casts and the list access are gone; what they left behind are redundant parentheses
+        self.assertEqual("abs(ln(abs(($1)) + 1) + ($2) * ($3))", self._expression(self.STATIC))
+
+    def test_math_log10_and_arithmetic(self):
+        self.assertEqual("log10($1 * 1.2 + 2)", self._expression("Math.log10(doc['population'].value * 1.2 + 2)"))
+
+    def test_decay_geo_gauss_is_written_out_with_meters(self):
+        # exp(0.5 * d^2 / scaling) with scaling = 0.5 * scale^2 / ln(decay), d = max(0, distance - offset), in meters
+        self.assertEqual("exp(pow(max(0, haversinMeters(52.37, 4.8951, $1, $2) - 0.0), 2) * ln(0.1) / 250000000000.0)",
+                         self._expression(self.GAUSS, self.GAUSS_PARAMS))
+
+    def test_scripts_beyond_the_numeric_subset_are_refused(self):
+        for source in ("for (int i = 0; i < 3; i++) { }", "Math.random()", "def x = doc['a'].value; x", "new int[3]",
+                       "doc['a'].value; return 1", "params.missing + 1"):
+            self.assertIsNone(_painless_to_expression(source, {}), source)
+
+    def test_a_gauss_call_with_an_unreadable_distance_or_decay_is_refused(self):
+        for params in (dict(self.GAUSS_PARAMS, scale="5 parsecs"), dict(self.GAUSS_PARAMS, decay=1.5),
+                       dict(self.GAUSS_PARAMS, origin="not,a point"), {k: v for k, v in self.GAUSS_PARAMS.items() if k != "scale"}):
+            self.assertIsNone(_painless_to_expression(self.GAUSS, params), params)
+
+    def test_dividing_by_the_score_of_match_all_is_dividing_by_one(self):
+        self.assertEqual("$1", _lucene_expression("doc['a'].value / _score")[0])
+        self.assertEqual("$1", _lucene_expression("doc['a'].value * _score")[0])
+
+    def _convert(self, query, name="op"):
+        op = {"name": name, "operation-type": "search", "body": {"query": query}}
+        kept = _convert_operation(op, [], [], "", "")
+        return kept, op
+
+    def test_a_function_score_with_a_painless_script_becomes_a_registered_function(self):
+        kept, op = self._convert({"function_score": {"query": {"match_all": {}}, "functions": [
+            {"script_score": {"script": {"source": self.DYNAMIC, "lang": "painless"}}}]}}, "painless_dynamic")
+        self.assertTrue(kept)
+        self.assertEqual("{!func}custom_func_painless_dynamic(population,location_lon,location_lat)", op["body"]["query"])
+        self.assertEqual(["location"], self.wc._expression_geo_fields)
+
+    def test_a_script_score_query_without_a_lang_is_painless_and_replaces_the_score(self):
+        kept, op = self._convert({"script_score": {"query": {"match_all": {}}, "script": {"source": "Math.log10(doc['population'].value * 1.2 + 2)"}}}, "fv")
+        self.assertTrue(kept)
+        self.assertEqual("{!func}custom_func_fv(population)", op["body"]["query"])
+
+    def test_a_script_with_params_is_converted_and_one_it_cannot_carry_is_left_out(self):
+        kept, op = self._convert({"script_score": {"query": {"match_all": {}}, "script": {
+            "source": self.GAUSS, "params": self.GAUSS_PARAMS}}}, "gauss")
+        self.assertTrue(kept)
+        self.assertEqual("{!func}custom_func_gauss(location_lat,location_lon)", op["body"]["query"])
+        _, op = self._convert({"script_score": {"query": {"match_all": {}}, "script": {"source": "Math.random()"}}}, "random")
+        self.assertNotIn("custom_func", op["body"]["query"])
+
