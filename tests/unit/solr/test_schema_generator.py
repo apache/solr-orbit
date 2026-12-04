@@ -142,6 +142,17 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
 class TestGenerateSchemaXML(unittest.TestCase):
     """Test schema.xml generation."""
 
+    def test_the_schema_is_named_after_the_collection_when_one_is_given(self):
+        fields = {"title": {"type": "text_general", "indexed": True, "stored": True}}
+        self.assertIn('<schema name="geonames" version="1.6">', generate_schema_xml(fields, name="geonames"))
+        self.assertIn('<schema name="auto-generated" version="1.6">', generate_schema_xml(fields))
+
+    def test_a_name_with_xml_characters_leaves_the_schema_well_formed(self):
+        import xml.etree.ElementTree as ET
+        fields = {"title": {"type": "text_general", "indexed": True, "stored": True}}
+        root = ET.fromstring(generate_schema_xml(fields, name='a&b"c'))
+        self.assertEqual('a&b"c', root.get("name"))
+
     def test_simple_schema_generation(self):
         """Test basic schema generation without multi-fields."""
         field_defs = {
