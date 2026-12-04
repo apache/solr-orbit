@@ -256,7 +256,11 @@ _SOLR_TERMS = (
     (re.compile(r"(?<![A-Za-z0-9])scroll(?![A-Za-z0-9])"), "cursor_pagination"),
     (re.compile(r"(?<![A-Za-z0-9])date_histogram(?![A-Za-z0-9])"), "date_range"),
     (re.compile(r"(?<![A-Za-z0-9])function_score(?![A-Za-z0-9])"), "function_query"),
+    (re.compile(r"(?<![A-Za-z0-9])significant_text(?![A-Za-z0-9])"), "relatedness"),
 )
+
+# The test procedure that runs the significant_text operations is named after the aggregation too.
+_SOLR_TEST_PROCEDURES = {"significant-text": "relatedness"}
 _renamed_operations = {}
 
 # Operations left out of the output, by name (after renaming), with the reason; filled as operations are converted
@@ -511,6 +515,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues)
     _drop_snapshot_branch(output_dir, issues)
     _remove_empty_operation_files(output_dir)
+    _rename_test_procedures(output_dir, _SOLR_TEST_PROCEDURES)
 
     # --- Write CONVERTED.md marker ---
     todos = _workload_py_todos(output_dir, skipped)
@@ -775,6 +780,35 @@ def _convert_procedures(procedures, workload, source_dir, output_dir, issues, sk
                 continue
         kept.append(procedure)
     return kept
+
+
+def _rename_test_procedures(output_dir: str, renames: dict):
+    """Rename the test procedures that carry the name of an OpenSearch feature, where a procedure's own name is written."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            spans = _object_spans(text)
+            edits = []
+            for old, new in renames.items():
+                for found in re.finditer(rf'("name"\s*:\s*)"{re.escape(old)}"', text):
+                    # only the object that holds the name directly, and only when it is a procedure (it has a schedule): an
+                    # operation or a corpus with the same name is not renamed, since nothing would rename what refers to it
+                    around = [(a, b) for a, b in spans.items() if a < found.start() < b]
+                    if around:
+                        a, b = max(around)
+                        if '"schedule"' in text[a:b]:
+                            edits.append((found.start(), found.end(), found.group(1) + f'"{new}"'))
+            new_text = text
+            for a, b, replacement in sorted(edits, reverse=True):
+                new_text = new_text[:a] + replacement + new_text[b:]
+            if new_text != text:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(new_text)
 
 
 def _rename_operation_references(output_dir: str, renames: dict):

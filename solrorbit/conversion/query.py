@@ -26,6 +26,7 @@ Native Solr workloads should not go through this translation layer.
 """
 
 import contextvars
+import json
 import logging
 import math
 import re
@@ -499,6 +500,11 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
         zone = next(iter(zones), None)
         if zone and facets:
             result["params"] = {"TZ": zone}
+        if _RELATEDNESS in json.dumps(facets):
+            if fq_list:
+                raise ValueError("significant_text over a query with filters not translated: relatedness() needs the "
+                                 "whole foreground as one query")
+            result["params"] = dict(result.get("params", {}), fore=q, back="*:*")
 
     return result
 
@@ -686,6 +692,9 @@ def _date_histogram_zones(aggs):
     return zones
 
 
+_RELATEDNESS = "relatedness($fore,$back)"
+
+
 def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
     """
     Convert OpenSearch aggregations to Solr JSON Facet API format.
@@ -699,6 +708,7 @@ def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
       - ``min``            → ``"min(field)"`` function expression
       - ``max``            → ``"max(field)"`` function expression
       - ``value_count``    → ``"countvals(field)"`` function expression
+      - ``significant_text`` → a terms facet sorted by ``relatedness()`` of the query against the whole collection
 
     Nested aggregations within bucket aggs are recursively converted.
     Unsupported aggregation types are skipped with a WARN log.
@@ -741,6 +751,35 @@ def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
     return result
 
 
+def _significant_text_facet(agg_name: str, agg_def: dict) -> dict:
+    """
+    A significant_text aggregation as a terms facet sorted by relatedness() of the query (``$fore``) against the
+    whole collection (``$back``), which ``translate_to_solr_json_dsl`` supplies as request parameters.
+
+    The score is not OpenSearch's JLH and no text is re-analysed; the counts and the order of the terms are what
+    agree. ``min_doc_count`` and ``size`` are carried when stated; each engine keeps its own defaults otherwise
+    (OpenSearch 3 and 10, Solr 1 and 10). Any other setting (a background filter, a heuristic, duplicate filtering) or a
+    sub-aggregation changes the answer in a way that was not compared, so it is refused rather than dropped.
+    """
+    conf = agg_def["significant_text"]
+    unsupported = sorted(set(conf) - {"field", "size", "min_doc_count"})
+    if agg_def.get("aggs") or agg_def.get("aggregations"):
+        unsupported.append("sub-aggregations")
+    if unsupported:
+        raise ValueError("significant_text aggregation '%s' not translated: %s" % (agg_name, ", ".join(unsupported)))
+    field = normalize_field_name(conf.get("field", ""))
+    if not field:
+        raise ValueError("significant_text aggregation '%s' has no field" % agg_name)
+    facet_def = {"type": "terms", "field": field}
+    if "size" in conf:
+        facet_def["limit"] = conf["size"]
+    if "min_doc_count" in conf:
+        facet_def["mincount"] = conf["min_doc_count"]
+    facet_def["sort"] = "relatedness desc"
+    facet_def["facet"] = {"relatedness": _RELATEDNESS}
+    return facet_def
+
+
 def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
     """Convert a single named OpenSearch aggregation to a Solr facet entry."""
     # --- bucket aggregations ---
@@ -765,6 +804,9 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
             if sub:
                 facet_def["facet"] = sub
         return facet_def
+
+    if "significant_text" in agg_def:
+        return _significant_text_facet(agg_name, agg_def)
 
     if "date_histogram" in agg_def:
         dh_conf = agg_def["date_histogram"]

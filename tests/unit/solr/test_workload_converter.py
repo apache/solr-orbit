@@ -243,6 +243,25 @@ class TestOperationNamesUseSolrTerms(unittest.TestCase):
         self.assertIn("decay_geo_gauss_function_query_target_throughput", out)
         self.assertNotIn("function_score", out)
 
+    def test_significant_text_is_relatedness_and_so_is_its_test_procedure(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [],
+                       "operations": [{"name": "significant_text_selective", "operation-type": "search",
+                                       "body": {"query": {"match_all": {}}}}],
+                       "test_procedures": [{"name": "significant-text", "schedule": [{
+                           "operation": "significant_text_selective",
+                           "iterations": "{{ significant_text_selective_iterations | default(10) }}"}]},
+                           {"name": "other", "schedule": [{"operation": "significant_text_selective"}]}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            out = f.read()
+        self.assertIn('"name": "relatedness_selective"', out)
+        self.assertIn('"name": "relatedness"', out)
+        self.assertIn("relatedness_selective_iterations", out)
+        self.assertIn('"name": "other"', out)
+        self.assertNotIn("significant", out)
+
     def test_the_name_scroll_does_not_reach_the_type_scroll_search(self):
         from solrorbit.conversion.workload_converter import _rename_operation_references
         with tempfile.TemporaryDirectory() as tmp:
@@ -430,6 +449,30 @@ class TestOperationNamesUseFacet(unittest.TestCase):
 
 class TestTermsFacetLimit(unittest.TestCase):
     """A terms facet carries a limit only when the aggregation states a size: both engines default to 10."""
+
+    def test_significant_text_becomes_a_terms_facet_sorted_by_relatedness(self):
+        body = translate_to_solr_json_dsl({"size": 0, "query": {"match": {"alternatenames": "street"}},
+                                           "aggs": {"sig": {"significant_text": {"field": "alternatenames"}}}})
+        self.assertEqual({"query": "alternatenames:street", "limit": 0,
+                          "facet": {"sig": {"type": "terms", "field": "alternatenames", "sort": "relatedness desc",
+                                            "facet": {"relatedness": "relatedness($fore,$back)"}}},
+                          "params": {"fore": "alternatenames:street", "back": "*:*"}}, body)
+
+    def test_significant_text_size_and_min_doc_count_are_carried(self):
+        body = translate_to_solr_json_dsl({"query": {"match": {"timezone": "America"}}, "aggs": {
+            "sig": {"significant_text": {"field": "alternatenames", "size": 25, "min_doc_count": 5}}}})
+        self.assertEqual(25, body["facet"]["sig"]["limit"])
+        self.assertEqual(5, body["facet"]["sig"]["mincount"])
+
+    def test_significant_text_settings_that_change_the_answer_are_refused(self):
+        for agg in ({"significant_text": {"field": "alternatenames", "background_filter": {"term": {"country_code": "US"}}}},
+                    {"significant_text": {"field": "alternatenames", "filter_duplicate_text": True}},
+                    {"significant_text": {"field": "alternatenames"}, "aggs": {"c": {"terms": {"field": "country_code"}}}}):
+            with self.assertRaises(ValueError, msg=agg):
+                translate_to_solr_json_dsl({"query": {"match_all": {}}, "aggs": {"sig": agg}})
+        with self.assertRaises(ValueError):
+            translate_to_solr_json_dsl({"query": {"bool": {"must": {"match": {"name": "x"}}, "filter": {"term": {"country_code": "US"}}}},
+                                        "aggs": {"sig": {"significant_text": {"field": "alternatenames"}}}})
 
     def test_no_size_no_limit(self):
         body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country"}}}})
@@ -1341,6 +1384,27 @@ class TestSetupStepsForm(unittest.TestCase):
         self.assertNotIn("refresh", out)
         self.assertIn("commit-after-index", out)
         self.assertIn("commit-after-merge", out)
+
+
+class TestRenamedProcedures(unittest.TestCase):
+    def _rename(self, files):
+        from solrorbit.conversion.workload_converter import _rename_test_procedures
+        with tempfile.TemporaryDirectory() as out:
+            for name, text in files.items():
+                with open(os.path.join(out, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            _rename_test_procedures(out, {"significant-text": "relatedness"})
+            return {name: open(os.path.join(out, name), encoding="utf-8").read() for name in files}
+
+    def test_a_procedure_is_renamed_and_an_operation_with_the_same_name_is_not(self):
+        written = self._rename({
+            "default.json": '[{"name": "significant-text", "schedule": [{"operation": "significant-text"}]}]',
+            "operations.json": '{"name": "significant-text", "operation-type": "search"}',
+            "corpus.json": '{"corpora": [{"name": "significant-text"}]}'})
+        self.assertIn('"name": "relatedness"', written["default.json"])
+        self.assertIn('{"operation": "significant-text"}', written["default.json"])
+        self.assertEqual('{"name": "significant-text", "operation-type": "search"}', written["operations.json"])
+        self.assertEqual('{"corpora": [{"name": "significant-text"}]}', written["corpus.json"])
 
 
 class TestScrollConversion(unittest.TestCase):
