@@ -201,6 +201,95 @@ class TestConvertOpensearchWorkload(unittest.TestCase):
             self.assertEqual(os.path.abspath(dst), result["output_dir"])
 
 
+class TestOperationNamesUseSolrTerms(unittest.TestCase):
+    """The names of an OpenSearch feature in an operation name become what Solr calls it, with every reference."""
+
+    def _convert(self, operations, schedule, extra_files=None):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        files = {"workload.json": json.dumps({
+            "indices": [],
+            "operations": [dict(op, **{"operation-type": "search", "body": {"query": {"match_all": {}}}}) for op in operations],
+            "test_procedures": [{"name": "default", "schedule": schedule}]})}
+        files.update(extra_files or {})
+        for rel, text in files.items():
+            with open(os.path.join(src, rel), "w") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return f.read()
+
+    def test_scroll_is_cursor_pagination(self):
+        out = self._convert([{"name": "scroll"}],
+                            [{"operation": "scroll", "iterations": "{{ scroll_iterations | default(10) }}"}])
+        self.assertIn('"name": "cursor_pagination"', out)
+        self.assertIn('"operation": "cursor_pagination"', out)
+        self.assertIn("cursor_pagination_iterations", out)
+        self.assertNotIn("scroll", out)
+
+    def test_a_date_histogram_is_a_date_range(self):
+        out = self._convert([{"name": "date_histogram_calendar_interval"}, {"name": "date_histogram_agg"}],
+                            [{"operation": "date_histogram_calendar_interval"}, {"operation": "date_histogram_agg"}])
+        self.assertIn('"operation": "date_range_calendar_interval"', out)
+        self.assertIn('"operation": "date_range_facet"', out)
+        self.assertNotIn("date_histogram", out)
+
+    def test_a_function_score_is_a_function_query(self):
+        out = self._convert([{"name": "decay_geo_gauss_function_score"}],
+                            [{"operation": "decay_geo_gauss_function_score",
+                              "target-throughput": "{{ decay_geo_gauss_function_score_target_throughput | default(5) }}"}])
+        self.assertIn('"operation": "decay_geo_gauss_function_query"', out)
+        self.assertIn("decay_geo_gauss_function_query_target_throughput", out)
+        self.assertNotIn("function_score", out)
+
+    def test_the_name_scroll_does_not_reach_the_type_scroll_search(self):
+        from solrorbit.conversion.workload_converter import _rename_operation_references
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "workload.json")
+            with open(path, "w") as f:
+                f.write('{"operation": "scroll", "operation-type": "scroll-search"}')
+            _rename_operation_references(tmp, {"scroll": "cursor_pagination"})
+            with open(path) as f:
+                self.assertEqual('{"operation": "cursor_pagination", "operation-type": "scroll-search"}', f.read())
+
+
+class TestRenameReachesOnlyReferences(unittest.TestCase):
+    def _rename(self, files, renames):
+        from solrorbit.conversion.workload_converter import _rename_operation_references
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            _rename_operation_references(tmp, renames)
+            return {name: open(os.path.join(tmp, name)).read() for name in files}
+
+    def test_a_field_or_a_term_with_the_same_spelling_is_left_alone(self):
+        written = self._rename({
+            "default.json": '{"name": "scroll", "operation-type": "search", "body": {"query": "scroll_id:abc AND title:scroll"}},'
+                            '{"term": {"scroll_id": "abc"}, "match": {"title": "scroll"}}',
+            "procedure.json": '{"operation": "scroll", "iterations": {{ scroll_iterations or iterations | default(5) }}}'},
+            {"scroll": "cursor_pagination"})
+        self.assertIn('"name": "cursor_pagination"', written["default.json"])
+        self.assertIn('scroll_id:abc AND title:scroll', written["default.json"])
+        self.assertIn('{"term": {"scroll_id": "abc"}, "match": {"title": "scroll"}}', written["default.json"])
+        self.assertIn('"operation": "cursor_pagination"', written["procedure.json"])
+        self.assertIn("{{ cursor_pagination_iterations or iterations", written["procedure.json"])
+
+    def test_the_keys_a_workload_py_registers_are_renamed_and_its_other_strings_are_not(self):
+        written = self._rename({"workload.py": 'register("scroll", f)\nregister("scroll_foo", g)\nx = "a scroll here"\ny = "scroll_id"\n'},
+                               {"scroll": "cursor_pagination"})["workload.py"]
+        self.assertIn('register("cursor_pagination", f)', written)
+        self.assertIn('register("cursor_pagination_foo", g)', written)
+        self.assertIn('x = "a scroll here"', written)
+        self.assertIn('"cursor_pagination_id"', written)  # a literal that starts with <name>_ is renamed as a key would be
+
+    def test_a_refresh_task_with_an_index_names_a_collection_after_the_conversion(self):
+        from solrorbit.conversion.workload_converter import _setup_in_place
+        tasks = [{"operation": "refresh", "index": "a"}, {"operation": {"operation-type": "refresh", "index": "b"}}]
+        _setup_in_place(tasks)
+        self.assertEqual({"operation": "commit", "collection": "a"}, tasks[0])
+        self.assertEqual({"operation": {"operation-type": "commit", "collection": "b"}}, tasks[1])
+
+
 class TestOperationNamesUseFacet(unittest.TestCase):
     """Operations named with the token `agg` are renamed to `facet`, and so is every reference to them."""
 
@@ -901,7 +990,7 @@ class TestMergeWaitConversion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
             shared = os.path.join(tmpdir, "common_operations")
             os.makedirs(shared)
-            with open(os.path.join(shared, "force_merge.json"), "w") as f:
+            with open(os.path.join(shared, "merge_everything.json"), "w") as f:
                 f.write(fragment)
 
             src = os.path.join(tmpdir, "my_workload")
@@ -910,12 +999,12 @@ class TestMergeWaitConversion(unittest.TestCase):
                 json.dump({"indices": [], "challenges": []}, f)
             with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
                 f.write('{\n  "name": "default",\n  "schedule": [\n'
-                        '    {{ benchmark.collect(parts="../../common_operations/force_merge.json") }}\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/merge_everything.json") }}\n'
                         "  ]\n}")
 
             convert_opensearch_workload(src, dst)
 
-            with open(os.path.join(dst, "common_operations", "force_merge.json")) as f:
+            with open(os.path.join(dst, "common_operations", "merge_everything.json")) as f:
                 out = f.read()
             self.assertNotIn("index-stats", out)
             self.assertIn('"operation-type": "wait-for-merges"', out)
@@ -1140,7 +1229,49 @@ class TestSetupStepsForm(unittest.TestCase):
     def test_with_several_collections_the_setup_steps_stay_bare(self):
         out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
         self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])
-        self.assertIn('"operation": "refresh"', out["test_procedures/default.json"])
+        self.assertIn('"operation": "commit"', out["test_procedures/default.json"])
+        self.assertNotIn("refresh", out["test_procedures/default.json"])
+
+    def test_the_task_named_after_a_refresh_is_named_after_a_commit(self):
+        out, _ = self._convert_with_setup_steps(["c"], '{"settings": {}}')
+        self.assertIn('"name": "commit-after-index"', out["test_procedures/default.json"])
+
+    def test_a_task_is_renamed_because_its_operation_is_a_refresh(self):
+        from solrorbit.conversion.workload_converter import _setup_in_place, _setup_text
+        steps = [{"name": "refresh-after-index", "operation": {"operation-type": "refresh", "collection": "c"}},
+                 {"name": "refresh-after-merge", "operation": "refresh"},
+                 {"name": "refresh-after-index", "operation": "force-merge"}]
+        for text in (json.dumps(steps), json.dumps(steps, separators=(",", ":"))):
+            out = _setup_text(text)
+            self.assertIn('commit-after-index', out)
+            self.assertEqual(1, out.count("refresh-after-index"), out)
+            self.assertNotIn('"operation-type": "refresh"', out.replace('":"', '": "'))
+        _setup_in_place(steps)
+        self.assertEqual(["commit-after-index", "commit-after-merge", "refresh-after-index"], [t["name"] for t in steps])
+        self.assertEqual("commit", steps[0]["operation"]["operation-type"])
+        self.assertEqual("force-merge", steps[2]["operation"])
+
+    def test_a_refresh_in_a_collected_part_is_a_commit_and_its_task_is_named_after_one(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src, dst = os.path.join(tmpdir, "w"), os.path.join(tmpdir, "out")
+            os.makedirs(src)
+            # the shared steps sit next to the workload directory, as solr-orbit-workloads and upstream keep them
+            os.makedirs(os.path.join(tmpdir, "common_operations"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": "c"}], "challenges": []}, f)
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{\n  "name": "default",\n  "schedule": [\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/append.json") }}\n  ]\n}')
+            with open(os.path.join(tmpdir, "common_operations", "append.json"), "w") as f:
+                f.write('{"name": "refresh-after-index", "operation": {"operation-type": "refresh", "index": "c"}},\n'
+                        '{"name": "refresh-after-merge", "operation": "refresh"}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "common_operations", "append.json")) as f:
+                out = f.read()
+        self.assertNotIn("refresh", out)
+        self.assertIn("commit-after-index", out)
+        self.assertIn("commit-after-merge", out)
 
 
 class TestScrollConversion(unittest.TestCase):
@@ -1153,7 +1284,7 @@ class TestScrollConversion(unittest.TestCase):
         return op
 
     def test_a_scroll_over_match_all(self):
-        self.assertEqual({"name": "scroll", "operation-type": "paginated-search", "pages": 25, "results-per-page": 1000,
+        self.assertEqual({"name": "cursor_pagination", "operation-type": "paginated-search", "pages": 25, "results-per-page": 1000,
                           "q": "*:*", "sort": "id asc"}, self._op())
 
     def test_no_fl_so_whole_documents_come_back(self):
@@ -1179,6 +1310,196 @@ class TestScrollConversion(unittest.TestCase):
         op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
         _convert_operation(op, [], [], "", "")
         self.assertEqual("search", op["operation-type"])
+
+
+class TestInertKeys(unittest.TestCase):
+    def _drop(self, text):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        with open(os.path.join(out, "w.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        wc._drop_inert_keys(out)
+        with open(os.path.join(out, "w.json"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_comment_key_is_removed_wherever_it_stands(self):
+        first = self._drop('{"#COMMENT": "note", "a": 1, "b": 2}')
+        last = self._drop('{"a": 1, "b": 2, "#COMMENT": "note"}')
+        self.assertEqual({"a": 1, "b": 2}, json.loads(first))
+        self.assertEqual({"a": 1, "b": 2}, json.loads(last))
+
+    def test_the_top_level_data_url_is_removed(self):
+        self.assertEqual({"version": 2, "corpora": []},
+                         json.loads(self._drop('{"version": 2, "data-url": "https://example.org/c", "corpora": []}')))
+
+    def test_text_without_one_is_untouched(self):
+        text = '{"a": "#COMMENT is not a key here", "b": 2}'
+        self.assertEqual(text, self._drop(text))
+
+
+class TestDescriptions(unittest.TestCase):
+    def test_a_description_says_solr_and_nothing_else_changes(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        text = ('{"description": "queries OpenSearch while indexing, \\"OpenSearch\\" twice", '
+                '"name": "OpenSearch stays", "other": "OpenSearchy"}')
+        with open(os.path.join(out, "w.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        wc._name_solr_in_descriptions(out)
+        with open(os.path.join(out, "w.json"), encoding="utf-8") as f:
+            read = json.load(f)
+        self.assertEqual('queries Solr while indexing, "Solr" twice', read["description"])
+        self.assertEqual("OpenSearch stays", read["name"])
+        self.assertEqual("OpenSearchy", read["other"])
+
+    def test_a_converted_workload_has_no_data_url_and_says_solr(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src, dst = os.path.join(tmpdir, "w"), os.path.join(tmpdir, "out")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": [], "data-url": "https://example.org/c"}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{"name": "default", "description": "queries OpenSearch", "schedule": []}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                self.assertIn("queries Solr", f.read())
+            with open(os.path.join(dst, "workload.json")) as f:
+                self.assertNotIn("data-url", f.read())
+
+class TestWorkloadsParts(unittest.TestCase):
+    """The cluster-health and force-merge parts of a converted workload are written for Solr."""
+
+    def _write(self, files):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "common_operations"))
+        for name, text in files.items():
+            with open(os.path.join(out, "common_operations", name), "w", encoding="utf-8") as f:
+                f.write(text)
+        issues = []
+        wc._write_workloads_parts(out, issues)
+        read = {}
+        for name in files:
+            with open(os.path.join(out, "common_operations", name), encoding="utf-8") as f:
+                read[name] = f.read()
+        return read, issues
+
+    def test_the_converted_upstream_parts_are_replaced(self):
+        read, issues = self._write({
+            "check_cluster_health.json": '{"name": "check-cluster-health", "operation": {"operation-type": "cluster-health"}}',
+            "force_merge.json": '{"operation": {"operation-type": "optimize"}}, {"operation": {"operation-type": "wait-for-merges"}}'})
+        self.assertIn("action=CLUSTERSTATUS", read["check_cluster_health.json"])
+        self.assertNotIn("cluster-health", read["check_cluster_health.json"].replace("check-cluster-health", ""))
+        self.assertNotIn("wait-for-merges", read["force_merge.json"])
+        self.assertIn("{% if max_segments is defined %}", read["force_merge.json"])
+        self.assertEqual(2, len(issues))
+
+    def test_a_conversion_writes_them(self):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            shared = os.path.join(tmpdir, "common_operations")
+            os.makedirs(shared)
+            with open(os.path.join(shared, "check_cluster_health.json"), "w") as f:
+                f.write('{"name": "check-cluster-health", "operation": {"operation-type": "cluster-health", "index": "{{ index_name }}"}}')
+            with open(os.path.join(shared, "force_merge.json"), "w") as f:
+                f.write('{"operation": {"operation-type": "force-merge"}},\n'
+                        '{"name": "wait-until-merges-finish", "operation": {"operation-type": "index-stats", "index": "_all", '
+                        '"condition": {"path": "_all.total.merges.current", "expected-value": 0}, "retry-until-success": true}}')
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{"name": "default", "schedule": [\n'
+                        '{{ benchmark.collect(parts="../../common_operations/check_cluster_health.json") }},\n'
+                        '{{ benchmark.collect(parts="../../common_operations/force_merge.json") }}\n]}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "common_operations", "check_cluster_health.json")) as f:
+                self.assertIn("action=CLUSTERSTATUS", f.read())
+            with open(os.path.join(dst, "common_operations", "force_merge.json")) as f:
+                self.assertNotIn("wait-for-merges", f.read())
+
+    def test_a_part_that_is_not_the_converted_upstream_one_is_left_alone(self):
+        text = '{"name": "mine", "operation": {"operation-type": "raw-request", "method": "GET", "path": "/x"}}'
+        read, issues = self._write({"check_cluster_health.json": text, "force_merge.json": text})
+        self.assertEqual({"check_cluster_health.json": text, "force_merge.json": text}, read)
+        self.assertEqual([], issues)
+
+    def test_a_workload_without_shared_parts_is_left_alone(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        wc._write_workloads_parts(out, [])
+        self.assertEqual([], os.listdir(out))
+
+
+class TestWorkloadsTasks(unittest.TestCase):
+    """The same steps written inline in a procedure."""
+
+    PROCEDURE = """[{
+  "name": "default",
+  "schedule": [
+    {"name": "check-cluster-health", "operation": {"operation-type": "cluster-health", "collection": "{{ index_name }}"}},
+    {"operation": {"operation-type": "optimize", "request-timeout": {{ request_timeout | default(60) | tojson }}}},
+    {"name": "refresh-after-force-merge", "operation": {"operation-type": "commit", "collection": "geonames"}},
+    {"name": "wait-until-merges-finish", "operation": {"operation-type": "wait-for-merges"}},
+    {"name": "keep", "operation": {"operation-type": "search"}}
+  ]
+}]"""
+
+    def _convert(self, text):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "test_procedures"))
+        with open(os.path.join(out, "test_procedures", "default.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        issues = []
+        wc._write_workloads_tasks(out, issues)
+        with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+            return f.read(), issues
+
+    def test_the_health_check_and_the_optimize_are_written_for_solr_and_the_steps_after_it_are_left_out(self):
+        text, issues = self._convert(self.PROCEDURE)
+        self.assertIn("action=CLUSTERSTATUS", text)
+        self.assertNotIn('"cluster-health"', text.replace("check-cluster-health", ""))
+        self.assertIn('{"operation-type": "optimize"{% if max_segments is defined %}', text)
+        self.assertNotIn("request-timeout", text)
+        self.assertNotIn("refresh-after-force-merge", text)
+        self.assertNotIn("wait-until-merges-finish", text)
+        self.assertIn('"name": "keep"', text)
+        self.assertEqual(4, len(issues))
+
+    def test_the_collection_an_inline_force_merge_names_is_kept(self):
+        text, _ = self._convert(self.PROCEDURE.replace(
+            '{"operation-type": "optimize", "request-timeout"', '{"operation-type": "optimize", "collection": "osm", "request-timeout"'))
+        self.assertIn('{"operation-type": "optimize", "collection": "osm"{% if max_segments is defined %}', text)
+
+    def test_the_task_after_a_force_merge_is_left_out_under_the_name_the_rename_gives_it(self):
+        text, issues = self._convert(self.PROCEDURE.replace("refresh-after-force-merge", "commit-after-force-merge"))
+        self.assertNotIn("commit-after-force-merge", text)
+        self.assertNotIn("wait-until-merges-finish", text)
+        self.assertEqual(4, len(issues))
+
+    def test_a_whole_conversion_leaves_out_the_task_after_the_force_merge(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "c"}], "operations": [], "challenges": []}, f)
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write('{"name": "default", "schedule": [\n'
+                    '  {"operation": {"operation-type": "force-merge", "request-timeout": {{ request_timeout | default(60) }}}},\n'
+                    '  {"name": "refresh-after-force-merge", "operation": "refresh"},\n'
+                    '  {"name": "keep", "operation": {"operation-type": "search"}}\n]}')
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+            out = f.read()
+        self.assertNotIn("after-force-merge", out)
+        self.assertIn('"name": "keep"', out)
+
+    def test_a_procedure_with_none_of_them_is_untouched(self):
+        text = '[{"name": "p", "schedule": [{"name": "keep", "operation": {"operation-type": "search"}}]}]'
+        converted, issues = self._convert(text)
+        self.assertEqual(text, converted)
+        self.assertEqual([], issues)
+
 
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
