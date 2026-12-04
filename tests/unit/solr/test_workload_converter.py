@@ -31,6 +31,7 @@ from solrorbit.conversion.workload_converter import (
     _convert_operation,
     _excluded_operations,
     _remove_excluded_tasks,
+    _sampled_search,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -2012,3 +2013,50 @@ class TestTasksCutFromTheTextOfAProcedure(unittest.TestCase):
         self.assertNotIn("create-transform", converted)
         self.assertEqual(converted, _without_trailing_commas(converted))   # nothing is left to remove
         self.assertNotRegex(converted, r",\s*(\{%[^%]*%\}\s*)*\]")
+class TestSampledSearch(unittest.TestCase):
+    @staticmethod
+    def _body(sampler=None, query=None, aggs=None):
+        return {"size": 0, "query": query or {"match": {"alternatenames": "street"}},
+                "aggs": aggs or {"s": {"sampler": sampler if sampler is not None else {"shard_size": 100},
+                                       "aggs": {"sig": {"significant_text": {"field": "alternatenames"}}}}}}
+
+    def test_a_sampler_around_significant_text_becomes_a_sample_and_the_facets(self):
+        sample, facets = _sampled_search(self._body())
+        self.assertEqual({"query": "alternatenames:street", "size": 100}, sample)
+        self.assertEqual(0, facets["limit"])
+        self.assertEqual("relatedness desc", facets["facet"]["sig"]["sort"])
+        self.assertEqual({"fore": "*:*", "back": "*:*"}, facets["params"])  # the sample replaces both at run time
+
+    def test_the_default_shard_size_is_the_one_opensearch_uses(self):
+        self.assertEqual(100, _sampled_search(self._body(sampler={}))[0]["size"])
+        self.assertEqual(7, _sampled_search(self._body(sampler={"shard_size": 7}))[0]["size"])
+
+    def test_the_query_filters_pick_the_sample(self):
+        query = {"bool": {"must": [{"match": {"alternatenames": "street"}}], "filter": [{"term": {"feature_class": "S"}}]}}
+        sample, facets = _sampled_search(self._body(query=query))
+        self.assertEqual(["feature_class:S"], sample["filter"])
+        self.assertNotIn("filter", facets)
+
+    def test_a_terms_filter_stays_exact_when_a_value_contains_the_separator(self):
+        from solrorbit.conversion.query import translate_to_solr_json_dsl
+        body = {"query": {"bool": {"filter": [{"terms": {"name": ["a,b", "c"]}}]}}}
+        self.assertEqual(["{!terms f=name separator='|'}a,b|c"], translate_to_solr_json_dsl(body)["filter"])
+
+    def test_a_key_that_narrows_the_hits_leaves_the_operation_out(self):
+        with self.assertRaises(ValueError):
+            _sampled_search(dict(self._body(), post_filter={"term": {"a": "b"}}))
+
+    def test_other_shapes_are_not_taken_for_a_sampled_search(self):
+        self.assertIsNone(_sampled_search({"query": {"match_all": {}}}))
+        self.assertIsNone(_sampled_search(self._body(sampler={"shard_size": 100, "max_docs_per_value": 2})))
+        self.assertIsNone(_sampled_search(self._body(aggs={"s": {"sampler": {}}})))
+        two = self._body(aggs={"s": {"sampler": {}, "aggs": {"a": {"terms": {"field": "x"}}}}, "t": {"terms": {"field": "y"}}})
+        self.assertIsNone(_sampled_search(two))
+
+    def test_the_operation_is_converted_and_not_left_out(self):
+        op = {"name": "sampled", "operation-type": "search", "body": self._body()}
+        skipped = []
+        self.assertTrue(_convert_operation(op, [], skipped, "", ""))
+        self.assertEqual("sampled-search", op["operation-type"])
+        self.assertEqual({"query": "alternatenames:street", "size": 100}, op["sample"])
+        self.assertEqual([], skipped)

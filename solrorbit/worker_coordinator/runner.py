@@ -41,6 +41,7 @@ import pysolr
 import requests
 
 from solrorbit import exceptions, workload
+from solrorbit.utils.terms import terms_filter
 from solrorbit.client import RequestContextHolder, CollectionAlreadyExistsError, CollectionNotFoundError
 from solrorbit.telemetry import _parse_prometheus_text
 
@@ -62,6 +63,7 @@ def register_default_runners():
     register_runner("raw-request", RawRequest(), async_runner=True)
     register_runner("collection-metrics", SolrCollectionMetrics(), async_runner=True)
     register_runner("node-metrics", SolrNodeMetrics(), async_runner=True)
+    register_runner("sampled-search", SolrSampledSearch(), async_runner=True)
     _paginated_runner = SolrPaginatedSearch()
     register_runner("paginated-search", _paginated_runner, async_runner=True)
     register_runner("scroll-search", _paginated_runner, async_runner=True)
@@ -1387,6 +1389,54 @@ class SolrWaitForMerges(SolrRunner):
 
     def __str__(self):
         return "solr-wait-for-merges"
+
+
+# ---------------------------------------------------------------------------
+# Runner: sampled-search
+# ---------------------------------------------------------------------------
+
+class SolrSampledSearch(SolrRunner):
+    """
+    A search whose statistics are computed over a sample: take the ``size`` best-scoring documents of the query, then run the
+    facets over those documents only. Solr has no single request for that, so it is two.
+
+    Params:
+      - ``collection``, ``unique-key`` (default ``id``): the field that names a document
+      - ``sample``: ``query`` (and optionally ``filter``) that picks the sample, and ``size``, the number of documents
+      - ``body``: the JSON request that computes the statistics; its ``query`` and ``filter`` are replaced by
+        the sampled documents, and so is the foreground of a ``relatedness()`` facet (``params.fore``)
+
+    Documents with equal scores come in index order, so which of them make the sample depends on how the index is laid out.
+    ``size`` is the count for the collection, not per shard.
+    """
+
+    async def __call__(self, client, params):
+        collection = _get_collection(params)
+        sample, body = params["sample"], dict(params["body"])
+        headers = {"Content-Type": "application/json"}
+        start = time.perf_counter()
+
+        key = params.get("unique-key", "id")
+        pick = {"query": sample.get("query", "*:*"), "limit": sample["size"], "fields": key, "sort": "score desc"}
+        if sample.get("filter"):
+            pick["filter"] = sample["filter"]
+        resp = await _run_in_executor(client.raw_request, "POST", f"/solr/{collection}/query", pick, headers)
+        resp.raise_for_status()
+        ids = [doc[key] for doc in resp.json().get("response", {}).get("docs", [])]
+        # a query that matches nothing has an empty sample, and the statistics over it are asked for all the same: a task that
+        # returned after one request would time another operation
+        in_sample = terms_filter(key, ids) if ids else "-*:*"
+        body["query"] = in_sample
+        body.pop("filter", None)
+        if "fore" in body.get("params", {}):
+            body["params"] = dict(body["params"], fore=in_sample)
+        resp = await _run_in_executor(client.raw_request, "POST", f"/solr/{collection}/query", body, headers)
+        resp.raise_for_status()
+        num_hits = resp.json().get("response", {}).get("numFound", 0)
+        return {"weight": 1, "unit": "ops", "hits": num_hits, "hits-total": num_hits, "took": time.perf_counter() - start}
+
+    def __str__(self):
+        return "solr-sampled-search"
 
 
 # ---------------------------------------------------------------------------

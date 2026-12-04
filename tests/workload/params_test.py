@@ -1812,6 +1812,11 @@ class CommitParamSourceTests(TestCase):
         wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
         p = params.param_source_for_operation("collection-metrics", wl, {}, "collection-metrics").params()
         self.assertEqual("my-col", p["collection"])
+    def test_a_sampled_search_without_a_collection_targets_the_workload_collection(self):
+        wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
+        p = params.param_source_for_operation("sampled-search", wl, {"sample": {"query": "q", "size": 100}, "body": {"limit": 0}}, "s").params()
+        self.assertEqual("my-col", p["collection"])
+        self.assertEqual({"query": "q", "size": 100}, p["sample"])
 
     def test_a_stated_collection_is_kept(self):
         wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])

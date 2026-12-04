@@ -42,7 +42,7 @@ import shutil
 from datetime import datetime
 
 from .detector import is_opensearch_workload
-from .query import translate_to_solr_json_dsl
+from .query import _CARRIED_BODY_KEYS, translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
 
@@ -1090,6 +1090,29 @@ def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
     return _without_trailing_commas(text) if cut_any else text
 
 
+def _sampled_search(body):
+    """(sample, facet body) for a search whose only aggregation is a ``sampler`` around other aggregations, or None."""
+    aggs = body.get("aggs") or body.get("aggregations")
+    if not isinstance(aggs, dict) or len(aggs) != 1:
+        return None
+    (agg,) = aggs.values()
+    inner = (agg.get("aggs") or agg.get("aggregations")) if isinstance(agg, dict) else None
+    sampler = agg.get("sampler") if isinstance(agg, dict) else None
+    if not isinstance(inner, dict) or not isinstance(sampler, dict) or set(sampler) - {"shard_size"} or \
+            set(agg) - {"sampler", "aggs", "aggregations"}:
+        return None
+    if set(body) - _CARRIED_BODY_KEYS:
+        # the sample is built from the query alone, so a key that narrows the hits (post_filter, min_score) would be lost
+        raise ValueError("the request body key(s) %s are not translated" % sorted(set(body) - _CARRIED_BODY_KEYS))
+    pick = translate_to_solr_json_dsl({"query": body["query"]} if "query" in body else {}, strict=True)
+    sample = {"query": pick["query"], "size": sampler.get("shard_size", 100)}  # the sampler's default shard_size is 100
+    if pick.get("filter"):
+        sample["filter"] = pick["filter"]
+    # The statistics are computed over the sampled documents, which replace the query and the foreground at run time
+    facets = translate_to_solr_json_dsl({"size": body.get("size", 0), "query": {"match_all": {}}, "aggs": inner}, strict=True)
+    return sample, facets
+
+
 def _is_opensearch_body(body):
     """A search body written in OpenSearch DSL: a dict whose `query`, if it has one, is an object.
 
@@ -1379,6 +1402,10 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         body = op.get("body")
         if _is_opensearch_body(body):
             try:
+                sampled = _sampled_search(body)
+                if sampled:
+                    op["operation-type"], op["sample"], op["body"] = "sampled-search", sampled[0], sampled[1]
+                    return True
                 op["body"] = translate_to_solr_json_dsl(body, strict=True)
             except ValueError as exc:  # UntranslatableError, or a terms list that no separator fits
                 logger.warning("Skipping operation '%s': %s", op.get("name", "?"), exc)
