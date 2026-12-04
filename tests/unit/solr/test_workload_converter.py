@@ -29,6 +29,7 @@ from solrorbit.conversion.workload_converter import (
     _convert_merge_wait_text,
     _convert_operations_text,
     _convert_operation,
+    _generate_configset,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -1424,3 +1425,11 @@ class TestMetricsOperationNames(unittest.TestCase):
               "condition": {"path": "_all.total.merges.current", "expected-value": 0}}
         _convert_operation(op, [], [], "", "")
         self.assertEqual("wait-for-merges", op["operation-type"])
+
+
+class TestSchemaName(unittest.TestCase):
+    def test_a_generated_config_set_names_its_schema_after_the_collection(self):
+        with tempfile.TemporaryDirectory() as out:
+            path = _generate_configset("geonames", {"name": {"type": "keyword"}}, out)
+            with open(os.path.join(path, "schema.xml"), encoding="utf-8") as f:
+                self.assertIn('<schema name="geonames" version="1.6">', f.read())

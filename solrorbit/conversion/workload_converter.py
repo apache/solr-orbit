@@ -634,7 +634,7 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
     os.makedirs(configset_dir, exist_ok=True)
 
     field_defs, copy_fields = translate_opensearch_mapping(properties)
-    schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields, unique_key="id")
+    schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields, unique_key="id", name=collection_name)
 
     # Write schema.xml
     with open(os.path.join(configset_dir, "schema.xml"), "w", encoding="utf-8") as f:
