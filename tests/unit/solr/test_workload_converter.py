@@ -31,6 +31,9 @@ from solrorbit.conversion.workload_converter import (
     _convert_operation,
     _excluded_operations,
     _remove_excluded_tasks,
+    _declares_index_sort,
+    _setup_operation,
+    _sort_indexes,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -1948,3 +1951,186 @@ class TestTasksCutFromTheTextOfAProcedure(unittest.TestCase):
         self.assertNotIn("create-transform", converted)
         self.assertEqual(converted, _without_trailing_commas(converted))   # nothing is left to remove
         self.assertNotRegex(converted, r",\s*(\{%[^%]*%\}\s*)*\]")
+class TestIndexSort(unittest.TestCase):
+    SCHEMA = ('<schema name="w" version="1.6">\n'
+              '  <fieldType name="pdate" class="solr.DatePointField" docValues="true" />\n'
+              '  <fieldType name="text_general" class="solr.TextField" />\n'
+              '  <field name="country_code_raw" type="string" indexed="true" stored="true" docValues="true" />\n'
+              '  <field name="admin1_code_raw" type="string" indexed="true" stored="true" docValues="true" />\n'
+              '  <field name="pickup_datetime" type="pdate" indexed="true" stored="true" />\n'
+              '  <field name="name" type="text_general" indexed="true" stored="true" />\n</schema>\n')
+    SOLRCONFIG = "<config>\n  <indexConfig>\n    <lockType>native</lockType>\n  </indexConfig>\n</config>\n"
+    PROCEDURES = ('[{"name": "sorted", "schedule": [\n'
+                  '  {% with default_index_settings={\n    "index.sort.field": ["country_code.raw", "admin1_code.raw"],\n'
+                  '    "index.sort.order": ["asc", "desc"]\n  }, index_name="w" %}\n  {{ x }}\n  {% endwith %}\n]},\n'
+                  ' {"name": "dated", "schedule": [\n  {% with default_index_settings={"index.sort.field": "pickup_datetime", '
+                  '"index.sort.order": "desc", "index.refresh_interval": "30s"} %}\n  {{ y }}\n  {% endwith %}\n]}]\n')
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        wc._setup["collection"] = "w"
+        wc._excluded_procedures.clear()
+
+    def tearDown(self):
+        self.wc._setup["collection"] = None
+        self.wc._setup["sorted"] = False
+        self.wc._excluded_procedures.clear()
+
+    def _convert(self, procedures=None, schema=None):
+        out = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, out)
+        os.makedirs(os.path.join(out, "configsets", "w"))
+        os.makedirs(os.path.join(out, "test_procedures"))
+        with open(os.path.join(out, "configsets", "w", "schema.xml"), "w", encoding="utf-8") as f:
+            f.write(schema or self.SCHEMA)
+        with open(os.path.join(out, "configsets", "w", "solrconfig.xml"), "w", encoding="utf-8") as f:
+            f.write(self.SOLRCONFIG)
+        with open(os.path.join(out, "test_procedures", "default.json"), "w", encoding="utf-8") as f:
+            f.write(procedures or self.PROCEDURES)
+        issues = []
+        _sort_indexes(out, issues)
+        with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+            return out, f.read(), issues
+
+    def test_a_sorted_procedure_gets_a_config_set_with_the_sorting_merge_policy(self):
+        out, text, issues = self._convert()
+        with open(os.path.join(out, "configsets", "w_sorted", "solrconfig.xml"), encoding="utf-8") as f:
+            config = f.read()
+        self.assertIn('<str name="sort">country_code_raw asc,admin1_code_raw desc</str>', config)
+        self.assertIn("SortingMergePolicyFactory", config)
+        self.assertIn('{% endwith %}', text)
+        self.assertIn('}, index_name="w", configset_path="configsets/w_sorted", configset_name="w_sorted" %}', text)
+        self.assertEqual(2, len([i for i in issues if i.startswith("config set")]))
+
+    def test_a_delete_step_before_the_sorted_block_names_the_same_config_set(self):
+        procedure = ('{"name": "p", "schedule": [\n'
+                     '{{ benchmark.collect(parts="../common_operations/delete_index.json") }},\n'
+                     '{% with default_index_settings={"index.sort.field": "country_code.raw", "index.sort.order": "asc"}, index_name="w" %}\n'
+                     '{{ benchmark.collect(parts="../common_operations/create_index.json") }}\n{% endwith %}\n]}')
+        _, text, _ = self._convert(procedure)
+        self.assertIn('{% with configset_name="w_sorted" %}{{ benchmark.collect(parts="../common_operations/delete_index.json") }},'
+                      '{% endwith %}', text)
+        # a procedure that does not sort keeps its delete step as it was
+        plain = ('{"name": "p", "schedule": [\n{{ benchmark.collect(parts="../common_operations/delete_index.json") }},\n'
+                 '{% with default_index_settings={}, index_name="w" %}\n{% endwith %}\n]}')
+        self.assertEqual(plain, self._convert(plain)[1])
+
+    def test_each_distinct_sort_has_its_own_config_set_and_the_base_one_is_untouched(self):
+        out, text, _ = self._convert()
+        self.assertIn('configset_path="configsets/w_sorted_2", configset_name="w_sorted_2"', text)
+        with open(os.path.join(out, "configsets", "w_sorted_2", "solrconfig.xml"), encoding="utf-8") as f:
+            self.assertIn('<str name="sort">pickup_datetime desc</str>', f.read())
+        with open(os.path.join(out, "configsets", "w", "solrconfig.xml"), encoding="utf-8") as f:
+            self.assertNotIn("mergePolicyFactory", f.read())
+
+    def test_the_same_sort_in_two_procedures_shares_one_config_set(self):
+        twice = self.PROCEDURES.replace('"index.sort.field": "pickup_datetime", "index.sort.order": "desc"',
+                                        '"index.sort.field": ["country_code.raw", "admin1_code.raw"], "index.sort.order": ["asc", "desc"]')
+        out, text, _ = self._convert(twice)
+        self.assertEqual(["w", "w_sorted"], sorted(os.listdir(os.path.join(out, "configsets"))))
+        self.assertEqual(2, text.count('configset_path="configsets/w_sorted", configset_name="w_sorted"'))
+
+    def test_a_field_without_doc_values_is_not_sorted_and_the_report_says_so(self):
+        procedures = self.PROCEDURES.replace("country_code.raw", "name")
+        out, text, issues = self._convert(procedures)
+        self.assertNotIn("w_sorted\"", text.split("dated")[0])
+        self.assertTrue(any("was not applied" in i and "name" in i for i in issues))
+        self.assertIn("doc values", self.wc._excluded_procedures["sorted"])
+        self.assertNotIn("dated", self.wc._excluded_procedures)
+
+    def test_a_procedure_whose_sort_cannot_be_applied_is_left_out_of_the_output(self):
+        procedures = self.PROCEDURES.replace("country_code.raw", "name")
+        out, _text, issues = self._convert(procedures)
+        self.wc._remove_excluded_tasks(out, "w", issues)
+        with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+            written = f.read()
+        self.assertNotIn('"name": "sorted"', written)
+        self.assertIn('"name": "dated"', written)
+
+    def test_settings_that_are_not_plain_values_leave_the_procedure_out(self):
+        procedures = self.PROCEDURES.replace('"index.sort.order": ["asc", "desc"]', "\"index.sort.order\": \"{{ ord | default('desc') }}\"")
+        _out, text, issues = self._convert(procedures)
+        self.assertIn("sorted", self.wc._excluded_procedures)
+        self.assertIn("plain value", self.wc._excluded_procedures["sorted"])
+        self.assertNotIn("w_sorted\"", text.split("dated")[0])
+        self.wc._excluded_procedures.clear()
+        _out, text, issues = self._convert(self.PROCEDURES.replace('"index.sort.field": ["country_code.raw", "admin1_code.raw"]',
+                                                                   "\"index.sort.field\": \"{{ f | default('a') }}\""))
+        self.assertIn("plain value", self.wc._excluded_procedures["sorted"])
+
+    def test_missing_and_mode_have_no_counterpart_and_leave_the_procedure_out(self):
+        for setting in ('"index.sort.missing": ["_first", "_last"]', '"index.sort.mode": "max"'):
+            self.wc._excluded_procedures.clear()
+            procedures = self.PROCEDURES.replace('"index.sort.order": ["asc", "desc"]', '"index.sort.order": ["asc", "desc"], ' + setting)
+            self._convert(procedures)
+            self.assertIn("no counterpart", self.wc._excluded_procedures["sorted"], setting)
+
+    def test_with_more_than_one_collection_a_sorted_procedure_is_left_out(self):
+        self.wc._setup["collection"] = None
+        out = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, out)
+        os.makedirs(os.path.join(out, "test_procedures"))
+        with open(os.path.join(out, "test_procedures", "default.json"), "w", encoding="utf-8") as f:
+            f.write(self.PROCEDURES)
+        issues = []
+        _sort_indexes(out, issues)
+        self.assertEqual({"sorted", "dated"}, set(self.wc._excluded_procedures))
+        self.assertIn("more than one collection", self.wc._excluded_procedures["sorted"])
+
+    def test_a_sorted_procedure_written_in_workload_json_is_looked_at_too(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, out)
+        os.makedirs(os.path.join(out, "configsets", "w"))
+        for name, text in (("schema.xml", self.SCHEMA), ("solrconfig.xml", self.SOLRCONFIG)):
+            with open(os.path.join(out, "configsets", "w", name), "w", encoding="utf-8") as f:
+                f.write(text)
+        with open(os.path.join(out, "workload.json"), "w", encoding="utf-8") as f:
+            f.write('{"test_procedures": ' + self.PROCEDURES.replace("country_code.raw", "name") + "}")
+        _sort_indexes(out, [])
+        self.assertEqual({"sorted"}, set(self.wc._excluded_procedures))
+        with open(os.path.join(out, "workload.json"), encoding="utf-8") as f:
+            self.assertIn("w_sorted", f.read())  # the other procedure, whose sort can be carried, got its config set
+
+    def test_an_order_with_a_closing_brace_in_a_value_is_not_cut_short(self):
+        procedures = self.PROCEDURES.replace('"index.sort.order": ["asc", "desc"]', '"index.sort.order": ["asc", "desc"], "x": "}"')
+        out, text, _issues = self._convert(procedures)
+        self.assertIn("w_sorted", os.listdir(os.path.join(out, "configsets")))
+
+    def test_a_procedure_without_an_index_sort_is_left_alone(self):
+        plain = '[{"name": "p", "schedule": [{% with default_index_settings={"index.refresh_interval": "30s"} %}{{ x }}{% endwith %}]}]'
+        out, text, issues = self._convert(plain)
+        self.assertEqual(plain, text)
+        self.assertEqual(["w"], os.listdir(os.path.join(out, "configsets")))
+
+    def test_the_create_step_reads_the_config_set_from_the_procedure_only_when_the_workload_sorts(self):
+        self.wc._setup["sorted"] = True
+        self.assertEqual("{{ configset_path | default('configsets/w') }}", _setup_operation("create-index")["configset-path"])
+        # the delete step names the same config set, which Solr would otherwise serve from its cache under the old content;
+        # the key is written only where the procedure passes configset_name
+        for step in ("create-index", "delete-index"):
+            self.assertIn("__OPT__configset", _setup_operation(step))
+        self.assertEqual('{% if configset_name is defined %}"configset": "{{ configset_name }}",{% endif %}"x": 1',
+                         self.wc._unquote_raw('"__OPT__configset": "__RAW__{{ configset_name }}__RAW__", "x": 1'))
+        self.wc._setup["sorted"] = False
+        self.assertEqual("configsets/w", _setup_operation("create-index")["configset-path"])
+        for step in ("create-index", "delete-index"):
+            self.assertNotIn("__OPT__configset", _setup_operation(step))
+
+    def test_a_delete_step_kept_as_text_names_the_config_set_only_when_the_procedure_passes_one(self):
+        from solrorbit.conversion.workload_converter import _setup_text
+        self.wc._setup["sorted"] = True
+        text = _setup_text('{"operation": "delete-index"}')
+        self.assertIn('{% if configset_name is defined %}"configset": "{{ configset_name }}",{% endif %}"delete-configset": true', text)
+        self.assertNotIn("__RAW__", text)
+        self.assertNotIn("__OPT__", text)
+
+    def test_a_workload_declares_an_index_sort_when_a_file_says_so(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d)
+        with open(os.path.join(d, "default.json"), "w", encoding="utf-8") as f:
+            f.write('{"index.sort.field": "a"}')
+        self.assertTrue(_declares_index_sort(d))
+        with open(os.path.join(d, "default.json"), "w", encoding="utf-8") as f:
+            f.write('{"x": 1}')
+        self.assertFalse(_declares_index_sort(d))

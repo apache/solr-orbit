@@ -30,6 +30,7 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | The word OpenSearch in a workload's or procedure's `description` | Replaced with Solr; other fields are left as they are |
 | `workload.py` | Copied as it is. Each parameter source, value source and runner it registers is marked with a `# TODO(solr-orbit)` comment in the copy and listed in `CONVERTED.md` under "workload.py: to port", with what the port has to do; one whose operation was left out is marked for removal |
 | `index-stats` and `node-stats` | Renamed `collection-metrics` and `node-metrics`, together with their `<name>_*` parameters (`index_stats_iterations` becomes `collection_metrics_iterations`) |
+| `index.sort.field` and `index.sort.order` in a procedure's index settings | A config set named `<collection>_sorted` whose `SortingMergePolicyFactory` sorts the index the same way, passed to that procedure; a sort over a field without doc values is not applied and is reported |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
 | `cluster-health` | Kept, with `index` renamed to `collection`; Solr Orbit's runner waits for the collection's health in CLUSTERSTATUS |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |

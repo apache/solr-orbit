@@ -332,13 +332,15 @@ class CreateCollectionParamSource(ParamSource):
         p.update(self.collection_def)
         # Allow operation-level params (typically supplied via --workload-params
         # at template-render time) to override the Collection's topology fields.
-        # Path fields (configset, configset-path) are not overridable here:
-        # the loader has already resolved configset-path to an absolute path
-        # against the workload directory, and the operation template only
-        # carries the unresolved relative form.
+        # The operation's configset-path is overridable, with its configset name, once the loader has resolved it against
+        # the workload directory (a relative one is ignored). A procedure that needs another config set, such as a
+        # sorted index, names it there; the collection's own config set serves every other procedure.
         for key in ("num-shards", "replication-factor", "tlog-replicas", "pull-replicas"):
             if key in self._params:
                 p[key] = self._params[key]
+        if os.path.isabs(str(self._params.get("configset-path", ""))):
+            p["configset-path"] = self._params["configset-path"]
+            p["configset"] = self._params.get("configset", p.get("configset"))
         return p
 
 

@@ -42,6 +42,7 @@ import shutil
 from datetime import datetime
 
 from .detector import is_opensearch_workload
+from .field import normalize_field_name
 from .query import translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
@@ -264,6 +265,8 @@ _excluded_operations = {}
 
 # Solr field types of the converted schemas, by (collection, field name); filled when the config sets are generated
 _field_types = {}
+# Procedures left out because their index sort cannot be carried over, by name, with the reason; filled by _sort_indexes
+_excluded_procedures = {}
 
 # Test procedures that exist only for something Solr cannot do, by (the workload's collection, procedure name)
 _EXCLUDED_PROCEDURES = {
@@ -281,7 +284,7 @@ _EXCLUDED_PROCEDURES = {
 
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
 # and shard and replica counts a run can override (num_shards, replication_factor). Filled per workload.
-_setup = {"collection": None, "shards": 1, "replicas": 1}
+_setup = {"collection": None, "shards": 1, "replicas": 1, "sorted": False}
 _RAW = "__RAW__"
 
 
@@ -290,7 +293,13 @@ def _raw(expr: str) -> str:
     return f"{_RAW}{expr}{_RAW}"
 
 
+_OPTIONAL = "__OPT__"
+
+
 def _unquote_raw(text: str) -> str:
+    # a key written as "__OPT__name" with a raw value is kept only when the expression's variable is defined
+    text = re.sub(rf'"{_OPTIONAL}(\w+)":\s*"{_RAW}\{{\{{\s*(\w+)\s*\}}\}}{_RAW}",\s*',
+                  r'{% if \2 is defined %}"\1": "{{ \2 }}",{% endif %}', text)
     return re.sub(rf'"{_RAW}(.*?){_RAW}"', r"\1", text)
 
 
@@ -305,10 +314,16 @@ def _setup_operation(op_type: str):
     c = _setup["collection"]
     if not c:
         return None
+    # Solr keeps the config it loaded under a config set's name, so a config set that is deleted and uploaded again with other
+    # content under the same name is served from that cache; a sorted index therefore has a config set name of its own,
+    # written only in the procedure that passes `configset_name`, so the other procedures keep the collection's own.
+    name = {_OPTIONAL + "configset": _raw("{{ configset_name }}")} if _setup["sorted"] else {}
     if op_type == "delete-index":
-        return {"operation-type": "delete-collection", "collection": c, "delete-configset": True, "ignore-missing": True}
+        return {"operation-type": "delete-collection", "collection": c, **name, "delete-configset": True, "ignore-missing": True}
     if op_type == "create-index":
-        return {"operation-type": "create-collection", "collection": c, "configset-path": f"configsets/{c}",
+        # a procedure that sorts the index names its own config set in `configset_path`
+        path = "{{ configset_path | default('configsets/%s') }}" % c if _setup["sorted"] else f"configsets/{c}"
+        return {"operation-type": "create-collection", "collection": c, **name, "configset-path": path,
                 "num-shards": _raw("{{ num_shards | default(%d) }}" % _setup["shards"]),
                 "replication-factor": _raw("{{ replication_factor | default(%d) }}" % (_setup["replicas"] + 1))}
     if op_type == "refresh":
@@ -332,7 +347,7 @@ def _setup_text(text: str) -> str:
         setup = _setup_operation(name)
         if setup:
             text = re.sub(rf'"operation"(\s*):(\s*)"{name}"',
-                          lambda m, setup=setup: '"operation"' + m.group(1) + ":" + m.group(2) + json.dumps(setup), text)
+                          lambda m, setup=setup: '"operation"' + m.group(1) + ":" + m.group(2) + _unquote_raw(json.dumps(setup)), text)
     # the task named after a refresh, when the operation that follows its name is a refresh (or already a commit)
     text = re.sub(r'("name"\s*:\s*)"refresh-(after-[^"]*)"(\s*,\s*"operation"\s*:\s*(?:"(?:refresh|commit)"|\{[^{}]*?"operation-type"\s*:\s*"(?:refresh|commit)"))',
                   r'\1"commit-\2"\3', text)
@@ -449,7 +464,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _renamed_operations.update(_METRICS_OPERATIONS)
     _excluded_operations.clear()
     _field_types.clear()
-    _setup.update(collection=None, shards=1, replicas=1)
+    _excluded_procedures.clear()
+    _setup.update(collection=None, shards=1, replicas=1, sorted=_declares_index_sort(source_dir))
     issues = []
     skipped = []
 
@@ -508,6 +524,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _rename_operation_references(output_dir, _renamed_operations)
     _drop_inert_keys(output_dir)
     _name_solr_in_descriptions(output_dir)
+    _sort_indexes(output_dir, issues, source_dir)
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues)
     _drop_snapshot_branch(output_dir, issues)
     _remove_empty_operation_files(output_dir)
@@ -853,6 +870,191 @@ def _drop_inert_keys(output_dir: str):
                 if new_text != text:
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(new_text)
+def _declares_index_sort(source_dir: str) -> bool:
+    """Whether a file of the workload asks for a sorted index (``index.sort.field``)."""
+    for root, _dirs, files in os.walk(source_dir):
+        for entry in files:
+            if entry.endswith(".json"):
+                try:
+                    with open(os.path.join(root, entry), encoding="utf-8") as f:
+                        if "index.sort.field" in f.read():
+                            return True
+                except (OSError, UnicodeDecodeError):
+                    continue
+    return False
+
+
+_INDEX_SETTINGS_WITH = re.compile(r"\{%\s*with\s+default_index_settings\s*=\s*(?=\{)")
+# Index settings that change where documents go when the index is sorted; none of them has a counterpart in the merge policy
+_UNCARRIED_SORT_SETTINGS = ("index.sort.missing", "index.sort.mode")
+_DELETE_BEFORE_SORT = re.compile(
+    r'(?P<delete>\{\{\s*benchmark\.collect\(parts="[^"]*delete_index\.json"\)\s*\}\},?)(?P<gap>\s*)'
+    r'(?P<block>\{%\s*with\s+default_index_settings\s*=[^%]*configset_name="(?P<name>[^"]+)")')
+_MERGE_POLICY = ('    <mergePolicyFactory class="org.apache.solr.index.SortingMergePolicyFactory">\n'
+                 '      <str name="sort">%s</str>\n    </mergePolicyFactory>\n')
+
+
+def _schema_sorts(schema: str, field: str) -> bool:
+    """Whether the schema declares the field with doc values, which an index sort needs."""
+    found = re.search(rf'<field\s+name="{re.escape(field)}"[^>]*?(?:type="(?P<type>[^"]+)")[^>]*>', schema)
+    if not found:
+        return False
+    if re.search(r'docValues="true"', found.group(0)):
+        return True
+    kind = re.search(rf'<fieldType\s+name="{re.escape(found.group("type"))}"[^>]*docValues="true"', schema)
+    return bool(kind)
+
+
+def _closing_brace(text: str, start: int):
+    """Index just after the ``}`` that closes the ``{`` at *start*, skipping strings; None when it never closes. Used inside a
+    ``{% with %}`` tag, where _object_spans does not look."""
+    depth, i, n = 0, start, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _literal_setting(body: str, key: str):
+    """(found, value) of a setting written as a JSON string or list of strings; value is None when it holds a Jinja2 expression."""
+    found = re.search(r'"%s"\s*:\s*(\[[^\]]*\]|"[^"]*")' % re.escape(key), body)
+    if not found:
+        return False, None
+    raw = found.group(1)
+    if "{{" in raw or "{%" in raw:
+        return True, None
+    value = json.loads(raw)
+    return True, [value] if isinstance(value, str) else value
+
+
+def _enclosing_procedure(text: str, spans: dict, position: int):
+    """Name of the innermost object around *position* that holds a ``schedule``, i.e. the test procedure it is written in."""
+    best = None
+    for start, end in spans.items():
+        if start < position < end and '"schedule"' in text[start:end] and (best is None or start > best[0]):
+            best = (start, end)
+    if best is None:
+        return None
+    head = text[best[0]:best[1]]
+    head = head[:head.find("{", 1)] if "{" in head[1:] else head
+    found = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+    return found.group(1) if found else None
+
+
+def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
+    """
+    Give each procedure that asks OpenSearch for a sorted index (``index.sort.field`` and ``index.sort.order`` in its index
+    settings) a config set whose merge policy sorts the index the same way, and name it in the procedure's ``configset_path``.
+
+    OpenSearch sets the sort on the index writer; Solr's SortingMergePolicyFactory does the same through
+    IndexWriterConfig.setIndexSort. A procedure whose sort cannot be carried over (a sort field without doc values, settings
+    that are not plain values, ``index.sort.missing`` or ``index.sort.mode``, a config set with a merge policy of its own)
+    is left out and the reason is reported: run on an unsorted collection it would measure something else and still succeed.
+    """
+    collection = _setup["collection"]
+    base = os.path.join(output_dir, "configsets", collection) if collection else None
+    schema = None
+    if base and os.path.isdir(base):
+        with open(os.path.join(base, "schema.xml"), encoding="utf-8") as f:
+            schema = f.read()
+    made = {}
+    candidates = [(root, entry) for root, _dirs, files in os.walk(os.path.join(output_dir, "test_procedures")) for entry in files]
+    candidates.append((output_dir, "workload.json"))  # procedures written in the workload itself
+    for root, entry in candidates:
+        path = os.path.join(root, entry)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        spans = _object_spans(text)
+        edits = []
+
+        def refuse(position, why):
+            procedure = _enclosing_procedure(text, spans, position)
+            if procedure:
+                _excluded_procedures[procedure] = f"its index sort was not applied: {why}"
+                issues.append(f"procedure '{procedure}' is left out: its index sort was not applied: {why}")
+            else:
+                issues.append(f"{entry}: the index sort was not applied: {why}")
+
+        for opening in _INDEX_SETTINGS_WITH.finditer(text):
+            start = opening.end()
+            end = _closing_brace(text, start)
+            if end is None:
+                continue
+            body = text[start:end]
+            has_field, fields = _literal_setting(body, "index.sort.field")
+            if not has_field:
+                continue
+            if schema is None:
+                refuse(start, "the workload has more than one collection, and a sort is set up for a workload with one")
+                continue
+            if fields is None:
+                refuse(start, "the sort field is not a plain value")
+                continue
+            has_order, orders = _literal_setting(body, "index.sort.order")
+            if has_order and orders is None:
+                refuse(start, "the sort order is not a plain value")
+                continue
+            orders = (orders or [])
+            orders = (orders + ["asc"] * len(fields))[:len(fields)]
+            uncarried = [k for k in _UNCARRIED_SORT_SETTINGS if f'"{k}"' in body]
+            names = [normalize_field_name(name) for name in fields]
+            no_doc_values = [n for n in names if not _schema_sorts(schema, n)]
+            if uncarried:
+                refuse(start, f"{uncarried} have no counterpart in the merge policy")
+                continue
+            if no_doc_values or any(o not in ("asc", "desc") for o in orders):
+                refuse(start, f"{no_doc_values} are not fields with doc values" if no_doc_values else "the order is not asc or desc")
+                continue
+            sort = ",".join(f"{n} {o}" for n, o in zip(names, orders))
+            if sort not in made:
+                name = f"{collection}_sorted" + (f"_{len(made) + 1}" if made else "")
+                target = os.path.join(output_dir, "configsets", name)
+                shutil.copytree(base, target)
+                config = os.path.join(target, "solrconfig.xml")
+                with open(config, encoding="utf-8") as f:
+                    solrconfig = f.read()
+                if "<indexConfig>" not in solrconfig or "mergePolicyFactory" in solrconfig:
+                    shutil.rmtree(target)
+                    refuse(start, "the config set has a merge policy of its own")
+                    continue
+                with open(config, "w", encoding="utf-8") as f:
+                    f.write(solrconfig.replace("<indexConfig>", "<indexConfig>\n" + _MERGE_POLICY % sort, 1))
+                made[sort] = name
+                issues.append(f"config set {name}: the merge policy sorts the index by {sort}, as {entry} asks")
+            closing = text.index("%}", end)
+            edits.append((closing, f', configset_path="configsets/{made[sort]}", configset_name="{made[sort]}" '))
+        new_text = text
+        for position, insertion in sorted(edits, reverse=True):
+            before = new_text[:position].rstrip()
+            new_text = before + insertion.rstrip() + " " + new_text[position:]
+        # a delete step written just before the block deletes the config set the block's create step uploads
+        new_text = _DELETE_BEFORE_SORT.sub(lambda m: '{% with configset_name="' + m.group("name") + '" %}' + m.group("delete")
+                                           + "{% endwith %}" + m.group("gap") + m.group("block"), new_text)
+        if new_text != text:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new_text)
+    if source_dir:
+        for root, _dirs, files in os.walk(source_dir):
+            if os.path.basename(root) == "test_procedures":
+                continue
+            for entry in files:
+                if entry.endswith(".json") and entry != "workload.json":
+                    with open(os.path.join(root, entry), encoding="utf-8", errors="replace") as f:
+                        if "index.sort.field" in f.read():
+                            issues.append(f"{entry}: the index sort it declares was not applied: only a sort named in a "
+                                          "procedure's index settings is carried over, and every procedure here runs on an unsorted collection")
 
 
 def _has_auto_date_histogram(aggs: dict) -> bool:
@@ -1216,6 +1418,7 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
     names = sorted(_excluded_operations, key=len, reverse=True)
     task = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in names)) if names else None
     procedures = {name: why for (workload, name), why in _EXCLUDED_PROCEDURES.items() if workload == workload_name}
+    procedures.update(_excluded_procedures)
     if not task and not procedures:
         return
     for root, _dirs, files in os.walk(output_dir):
