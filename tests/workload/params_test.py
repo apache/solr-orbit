@@ -1209,7 +1209,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "test-idx",
+            "collection": "test-idx",
             "type": "test-type",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1220,7 +1220,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["6", "7", "8"],
             "bulk-size": 3,
             "unit": "docs",
-            "index": "test-idx",
+            "collection": "test-idx",
             "type": "test-type",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1267,7 +1267,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "logs-2018-01",
+            "collection": "logs-2018-01",
             "type": "docs",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1278,7 +1278,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "logs-2018-02",
+            "collection": "logs-2018-02",
             "type": "docs",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1289,7 +1289,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "logs-2017-01",
+            "collection": "logs-2017-01",
             "type": "docs",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1321,7 +1321,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3"],
             "bulk-size": 3,
             "unit": "docs",
-            "index": "test-idx",
+            "collection": "test-idx",
             "type": "test-type",
             "custom-param": "bar"
         }, all_bulks[0])
@@ -1523,11 +1523,30 @@ class SleepParamSourceTests(TestCase):
 
 
 class SearchParamSourceTests(TestCase):
+    def test_rejects_the_opensearch_name_for_the_target(self):
+        col1 = workload.Collection(name="coll1")
+
+        with self.assertRaisesRegex(exceptions.InvalidSyntax, r"'index' is not used by Solr Orbit, use 'collection'"):
+            params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
+                "index": "coll1",
+                "body": {"query": {"match_all": {}}}
+            }, operation_name="test_operation")
+
+    def test_an_empty_index_left_by_a_parameter_source_is_ignored(self):
+        col1 = workload.Collection(name="coll1")
+
+        source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
+            "index": None,
+            "body": {"query": {"match_all": {}}}
+        })
+
+        self.assertEqual("coll1", source.params()["collection"])
+
     def test_passes_cache(self):
         col1 = workload.Collection(name="index1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "index1",
+            "collection": "index1",
             "body": {
                 "query": {
                     "match_all": {}
@@ -1542,7 +1561,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("index1", p["index"])
+        self.assertEqual("index1", p["collection"])
         self.assertIsNone(p["type"])
         self.assertIsNone(p["request-timeout"])
         self.assertIsNone(p["opaque-id"])
@@ -1578,7 +1597,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("collection-1", p["index"])
+        self.assertEqual("collection-1", p["collection"])
         self.assertIsNone(p["type"])
         self.assertEqual(1.0, p["request-timeout"])
         self.assertDictEqual({
@@ -1607,13 +1626,13 @@ class SearchParamSourceTests(TestCase):
                 }
             }, operation_name="test_operation")
 
-        self.assertEqual("'index' or 'data-stream' is mandatory and is missing for operation 'test_operation'", ctx.exception.args[0])
+        self.assertEqual("'collection' or 'data-stream' is mandatory and is missing for operation 'test_operation'", ctx.exception.args[0])
 
     def test_passes_request_parameters(self):
         col1 = workload.Collection(name="index1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "index1",
+            "collection": "index1",
             "request-params": {
                 "_source_include": "some_field"
             },
@@ -1627,7 +1646,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("index1", p["index"])
+        self.assertEqual("index1", p["collection"])
         self.assertIsNone(p["type"])
         self.assertIsNone(p["request-timeout"])
         self.assertIsNone(p["headers"])
@@ -1648,7 +1667,7 @@ class SearchParamSourceTests(TestCase):
         col1 = workload.Collection(name="index1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "_all",
+            "collection": "_all",
             "type": "type1",
             "cache": False,
             "response-compression-enabled": False,
@@ -1664,7 +1683,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("_all", p["index"])
+        self.assertEqual("_all", p["collection"])
         self.assertEqual("type1", p["type"])
         self.assertDictEqual({}, p["request-params"])
         self.assertIsNone(p["request-timeout"])
@@ -1684,7 +1703,7 @@ class SearchParamSourceTests(TestCase):
         col1 = workload.Collection(name="collection-1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "collection-2",
+            "collection": "collection-2",
             "cache": False,
             "response-compression-enabled": False,
             "request-timeout": 1.0,
@@ -1698,7 +1717,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("collection-2", p["index"])
+        self.assertEqual("collection-2", p["collection"])
         self.assertIsNone(p["type"])
         self.assertEqual(1.0, p["request-timeout"])
         self.assertIsNone(p["headers"])
@@ -1719,7 +1738,7 @@ class SearchParamSourceTests(TestCase):
         with self.assertRaisesRegex(exceptions.InvalidSyntax,
                                     r"The property \[detailed-results\] must be \[true\] if assertions are defined"):
             params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-                "index": "_all",
+                "collection": "_all",
                 # unset!
                 #"detailed-results": True,
                 "assertions": [{
