@@ -161,7 +161,6 @@ class Runner:
         kw_dict = {
             "body": "body",
             "headers": "headers",
-            "index": "index",
             "opaque_id": "opaque-id",
             "params": "request-params",
             "request_timeout": "request-timeout",
@@ -862,7 +861,7 @@ def _solr_runner_decorator(fn):
 
 def _get_collection(params):
     """Extract and validate the collection name from params."""
-    collection = params.get("collection") or params.get("index") or None
+    collection = params.get("collection") or None
     if not collection:
         raise exceptions.DataError(
             "Operation parameter 'collection' is missing. "

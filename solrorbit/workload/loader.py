@@ -1173,10 +1173,10 @@ class QueryRandomizerWorkloadProcessor(WorkloadProcessor):
                               get_standard_value=params.get_standard_value,
                               get_standard_value_source=params.get_standard_value_source, # Made these configurable for simpler unit tests
                               **kwargs):
-        # The queries as listed in operations/default.json don't have the index param,
+        # The queries as listed in operations/default.json don't have the collection param,
         # unlike the custom ones you would specify in workload.py, so we have to add them ourselves
-        if "index" not in input_params:
-            input_params["index"] = params.get_target(input_workload, input_params)
+        if "collection" not in input_params:
+            input_params["collection"] = params.get_target(input_workload, input_params)
 
         fields_and_paths = self.extract_fields_and_paths(input_params, query_randomization_info)
 
