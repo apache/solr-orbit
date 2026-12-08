@@ -306,12 +306,13 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
   <!-- Binary -->
   <fieldType name="binary" class="solr.BinaryField" />
 
-  <!-- Point-based numeric types (for range queries, sorting) -->
-  <fieldType name="pint" class="solr.IntPointField" docValues="true" />
-  <fieldType name="plong" class="solr.LongPointField" docValues="true" />
-  <fieldType name="pfloat" class="solr.FloatPointField" docValues="true" />
-  <fieldType name="pdouble" class="solr.DoublePointField" docValues="true" />
-  <fieldType name="pdate" class="solr.DatePointField" docValues="true" />
+  <!-- Point-based numeric types (for range queries, sorting). A document without a value sorts last in both directions, as OpenSearch
+       sorts it by default (missing: _last); without sortMissingLast Solr treats it as 0 and puts it first in an ascending sort -->
+  <fieldType name="pint" class="solr.IntPointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="plong" class="solr.LongPointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pfloat" class="solr.FloatPointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pdouble" class="solr.DoublePointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pdate" class="solr.DatePointField" sortMissingLast="true" docValues="true" />
 
   <!-- Text: analyzed for full-text search -->
   <fieldType name="text_general" class="solr.TextField" positionIncrementGap="100" multiValued="true">

@@ -283,3 +283,20 @@ class TestGenerateSchemaXML(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDocumentsWithoutAValueSortLast(unittest.TestCase):
+    """OpenSearch sorts a document that has no value last in both directions; Solr does the same for a type that says sortMissingLast
+    (measured on Solr 10.1.0 with a point type: a document without a value comes last, ascending and descending)."""
+
+    def test_every_type_that_can_be_sorted_says_sort_missing_last(self):
+        import re
+        xml = generate_schema_xml({"n": {"type": "pint", "indexed": True, "stored": True}})
+        for name in ("string", "boolean", "pint", "plong", "pfloat", "pdouble", "pdate"):
+            line = re.search(r'<fieldType name="%s"[^>]*>' % name, xml).group(0)
+            self.assertIn('sortMissingLast="true"', line, name)
+
+    def test_a_text_type_does_not(self):
+        import re
+        xml = generate_schema_xml({"t": {"type": "text_general", "indexed": True, "stored": True}})
+        self.assertNotIn("sortMissingLast", re.search(r'<fieldType name="text_general"[^>]*>', xml).group(0))

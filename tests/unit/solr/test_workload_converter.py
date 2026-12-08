@@ -371,6 +371,25 @@ class TestWorkloadPyTodos(unittest.TestCase):
         self.assertIn("remove this line", hints["delete-snapshot"])
         self.assertNotIn("remove this line", hints["range"])
 
+    def test_a_workload_py_whose_every_source_belongs_to_a_left_out_operation_is_not_copied(self):
+        from solrorbit.conversion.workload_converter import _workload_py_todos
+        text = ("def put_settings(es, params):\n    es.cluster.put_settings(body=params[\"body\"])\n\n\n"
+                "def register(registry):\n    registry.register_runner(\"put-settings\", put_settings)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "workload.py"), "w") as f:
+                f.write(text)
+            issues = []
+            todos = _workload_py_todos(tmp, ["put-settings (type: put-settings)"], issues)
+            self.assertEqual([], todos)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "workload.py")))
+            self.assertEqual(1, len(issues))
+            self.assertIn("register_runner('put-settings', put_settings)", issues[0])
+
+    def test_a_workload_py_with_one_source_that_is_still_needed_is_kept(self):
+        todos, written = self._todos(self.WORKLOAD_PY, skipped=["delete-snapshot"])
+        self.assertEqual(4, len(todos))
+        self.assertIsNotNone(written)
+
     def test_without_a_workload_py_there_is_nothing_to_port(self):
         self.assertEqual(([], None), self._todos(None))
 

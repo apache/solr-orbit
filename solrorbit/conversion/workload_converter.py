@@ -577,7 +577,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _rename_test_procedures(output_dir, _SOLR_TEST_PROCEDURES)
 
     # --- Write CONVERTED.md marker ---
-    todos = _workload_py_todos(output_dir, skipped)
+    todos = _workload_py_todos(output_dir, skipped, issues)
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
     _write_converted_marker(output_dir, source_dir, skipped, issues, todos)
@@ -2285,7 +2285,7 @@ _WORKLOAD_PY_SOURCES = {
 _LEFT_OUT_HINT = "its operation is left out of this workload; remove this line"
 
 
-def _workload_py_todos(output_dir: str, skipped: list):
+def _workload_py_todos(output_dir: str, skipped: list, issues: list = None):
     """Mark in the copied workload.py each source it registers and return them for CONVERTED.md.
 
     Each is a (line, call, hint) triple. A comment ``# TODO(solr-orbit): ...`` is put above the call, once.
@@ -2314,6 +2314,14 @@ def _workload_py_todos(output_dir: str, skipped: list):
         hint = _LEFT_OUT_HINT if first in left_out else _WORKLOAD_PY_SOURCES[node.func.attr]
         todos.append((node.lineno, f"{node.func.attr}({', '.join(arguments)})", hint))
     todos.sort()
+    if todos and all(hint == _LEFT_OUT_HINT for _, _, hint in todos):
+        # everything the file registers belongs to an operation that is left out: nothing runs it, and a runner that is not asynchronous,
+        # as upstream registers it, makes the whole workload refuse to load
+        os.remove(path)
+        if issues is not None:
+            issues.append("workload.py is not copied: every source it registers (%s) belongs to an operation that is left out"
+                          % ", ".join(call for _, call, _ in todos))
+        return []
     lines = text.split("\n")
     inserted = 0
     marked = []

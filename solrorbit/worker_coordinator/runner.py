@@ -33,6 +33,7 @@ import sys
 import time
 import types
 import urllib.parse
+import uuid
 from io import BytesIO
 from typing import List
 
@@ -834,6 +835,13 @@ def _translate_ndjson_batch(lines):
     return docs
 
 
+def _generated_id():
+    """The id of a document that carries none. Solr compares only the unique key, so an id made from the document's
+    content would make a second indexing of the same document replace the first; a new id adds it, as indexing a
+    document without an id does elsewhere."""
+    return str(uuid.uuid4())
+
+
 def _translate_ndjson_stream(lines):
     """
     Stream-translate NDJSON to Solr documents (generator version).
@@ -869,7 +877,7 @@ def _translate_ndjson_stream(lines):
     else:
         if isinstance(first_obj, dict):
             if "id" not in first_obj:
-                first_obj["id"] = str(hash(json.dumps(first_obj, sort_keys=True)))
+                first_obj["id"] = _generated_id()
             yield first_obj
         for line in it:
             line = line.strip()
@@ -879,7 +887,7 @@ def _translate_ndjson_stream(lines):
                 obj = json.loads(line)
                 if isinstance(obj, dict):
                     if "id" not in obj:
-                        obj["id"] = str(hash(json.dumps(obj, sort_keys=True)))
+                        obj["id"] = _generated_id()
                     for key, value in list(obj.items()):
                         if isinstance(value, list) and len(value) == 2:
                             if all(isinstance(v, (int, float)) for v in value):
@@ -930,7 +938,7 @@ def _stream_bulk_pairs(first_action_line, lines_iter):
                 break
 
         if not id_found:
-            doc["id"] = str(abs(hash(json.dumps(doc, sort_keys=True))))
+            doc["id"] = _generated_id()
 
         target = doc if fields is None else fields
         for key, value in list(target.items()):

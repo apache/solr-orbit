@@ -27,6 +27,7 @@ from solrorbit import exceptions
 from solrorbit.worker_coordinator.runner import (
     RawRequest,
     _translate_ndjson_batch,
+    _translate_ndjson_stream,
     SolrBulkIndex,
     SolrCollectionMetrics,
     SolrNodeMetrics,
@@ -104,6 +105,27 @@ class TestFieldNameNormalization(unittest.TestCase):
         query = {"exists": {"field": "country_code.raw"}}
         result = _translate_query_node(query)
         self.assertEqual("country_code_raw:[* TO *]", result)
+
+
+class TestTranslateNdjsonStreamGeneratedIds(unittest.TestCase):
+    """A document without an id gets a new one each time it is read, so indexing it again adds a document
+    and does not replace the first one (the unique key is the only thing Solr compares)."""
+
+    def test_identical_documents_without_id_get_different_ids(self):
+        lines = ['{"title": "same"}', '{"title": "same"}', '{"title": "same"}']
+        docs = list(_translate_ndjson_stream(lines))
+        self.assertEqual(3, len(docs))
+        self.assertEqual(3, len({d["id"] for d in docs}))
+
+    def test_identical_documents_after_an_action_without_id_get_different_ids(self):
+        lines = ['{"index": {"_index": "c"}}', '{"title": "same"}', '{"index": {"_index": "c"}}', '{"title": "same"}']
+        docs = list(_translate_ndjson_stream(lines))
+        self.assertEqual(2, len(docs))
+        self.assertEqual(2, len({d["id"] for d in docs}))
+
+    def test_an_id_given_by_the_action_is_kept(self):
+        lines = ['{"index": {"_id": "a"}}', '{"title": "same"}', '{"index": {"_id": "a"}}', '{"title": "same"}']
+        self.assertEqual(["a", "a"], [d["id"] for d in _translate_ndjson_stream(lines)])
 
 
 class TestTranslateNdjsonBatch(unittest.TestCase):
