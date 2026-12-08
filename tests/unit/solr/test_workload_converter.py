@@ -31,6 +31,7 @@ from solrorbit.conversion.workload_converter import (
     _convert_operation,
     _excluded_operations,
     _remove_excluded_tasks,
+    _generate_configset,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -2236,3 +2237,13 @@ class TestTasksCutFromTheTextOfAProcedure(unittest.TestCase):
         self.assertNotIn("create-transform", converted)
         self.assertEqual(converted, _without_trailing_commas(converted))   # nothing is left to remove
         self.assertNotRegex(converted, r",\s*(\{%[^%]*%\}\s*)*\]")
+
+
+
+
+class TestSchemaName(unittest.TestCase):
+    def test_a_generated_config_set_names_its_schema_after_the_collection(self):
+        with tempfile.TemporaryDirectory() as out:
+            path = _generate_configset("geonames", {"name": {"type": "keyword"}}, out)
+            with open(os.path.join(path, "schema.xml"), encoding="utf-8") as f:
+                self.assertIn('<schema name="geonames" version="1.6">', f.read())
