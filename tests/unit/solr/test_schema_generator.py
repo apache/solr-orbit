@@ -300,3 +300,43 @@ class TestDocumentsWithoutAValueSortLast(unittest.TestCase):
         import re
         xml = generate_schema_xml({"t": {"type": "text_general", "indexed": True, "stored": True}})
         self.assertNotIn("sortMissingLast", re.search(r'<fieldType name="text_general"[^>]*>', xml).group(0))
+
+
+class TestNestedField(unittest.TestCase):
+    """A nested field's objects are child documents, which Solr names by the leaf: `answers.date` is the child's `date`."""
+
+    MAPPING = {"user": {"type": "keyword"}, "tag": {"type": "keyword"},
+               "answers": {"type": "nested", "properties": {"user": {"type": "keyword"}, "date": {"type": "date"}}}}
+
+    def test_the_leaves_are_fields_under_their_own_names_and_the_path_is_marked(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual("pdate", fields["date"]["type"])
+        self.assertEqual("string", fields["user"]["type"])
+        self.assertEqual("_nest_path_", fields["_nest_path_"]["type"])
+        self.assertNotIn("answers_date", fields)
+
+    def test_the_name_of_the_nested_field_holds_nothing(self):
+        # a question with no answer has `"answers": []`, which Solr reads as a field of that name
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual({"type": "ignored", "indexed": False, "stored": False, "multiValued": True}, fields["answers"])
+
+    def test_the_schema_declares_the_types_that_the_fields_name(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        xml = generate_schema_xml(fields)
+        self.assertIn('<fieldType name="_nest_path_" class="solr.NestPathField" />', xml)
+        self.assertIn('<fieldType name="ignored"', xml)
+
+    def test_a_schema_without_a_nested_field_declares_neither(self):
+        fields, _ = translate_opensearch_mapping({"user": {"type": "keyword"}})
+        xml = generate_schema_xml(fields)
+        self.assertNotIn("_nest_path_", xml)
+        self.assertNotIn('name="ignored"', xml)
+
+    def test_a_leaf_that_the_parent_declares_differently_is_refused(self):
+        mapping = {"date": {"type": "keyword"}, "answers": {"type": "nested", "properties": {"date": {"type": "date"}}}}
+        with self.assertRaises(ValueError):
+            translate_opensearch_mapping(mapping)
+
+    def test_a_leaf_that_the_parent_declares_the_same_way_is_one_field(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual(1, [name for name in fields].count("user"))

@@ -29,6 +29,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import re
 import sys
 import time
 import types
@@ -842,6 +843,24 @@ def _generated_id():
     return str(uuid.uuid4())
 
 
+_ZONELESS_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?")
+
+
+def _write_zone_into_dates(value, fields):
+    """Write the zone, UTC, into the dates of the named fields that have none, at any depth of a document: a Solr date field
+    refuses ``2009-06-16T09:55:57.320``. A value that carries a zone, or is not a date, is left."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in fields and isinstance(item, str) and _ZONELESS_INSTANT.fullmatch(item):
+                value[key] = item + "Z"
+            else:
+                _write_zone_into_dates(item, fields)
+    elif isinstance(value, list):
+        for item in value:
+            _write_zone_into_dates(item, fields)
+    return value
+
+
 def _translate_ndjson_stream(lines):
     """
     Stream-translate NDJSON to Solr documents (generator version).
@@ -1034,6 +1053,7 @@ class SolrBulkIndex(SolrRunner):
       - ``collection``, ``bulk-size`` (default 500), ``commit`` (default False)
       - ``update-handler``: the handler the batches are posted to (default ``update``); ``update/json/docs`` flattens a
         document that holds objects into one document
+      - ``zoneless-date-fields``: names of fields whose dates carry no zone; the zone (UTC) is written into them at any depth
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
     """
 
@@ -1053,6 +1073,7 @@ class SolrBulkIndex(SolrRunner):
         add_options = {"handler": params["update-handler"]} if params.get("update-handler") else {}
 
         doc_stream = _translate_ndjson_stream(corpus_lines)
+        zoneless_fields = frozenset(params.get("zoneless-date-fields") or ())
         total_docs = 0
         errors = 0
 
@@ -1060,6 +1081,8 @@ class SolrBulkIndex(SolrRunner):
 
         batch = []
         for doc in doc_stream:
+            if zoneless_fields:
+                _write_zone_into_dates(doc, zoneless_fields)
             batch.append(doc)
             if len(batch) >= batch_size:
                 total_docs += len(batch)

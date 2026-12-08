@@ -42,6 +42,8 @@ from solrorbit.conversion.workload_converter import (
 )
 from solrorbit.conversion.query import (
     UntranslatableError,
+    set_nested_fields_present,
+    set_nested_leaf_types,
     take_translation_notes,
     translate_to_solr_json_dsl,
     _convert_aggregations_to_facets,
@@ -3213,3 +3215,137 @@ class TestIndexSort(unittest.TestCase):
         with open(os.path.join(d, "default.json"), "w", encoding="utf-8") as f:
             f.write('{"x": 1}')
         self.assertFalse(_declares_index_sort(d))
+
+
+class TestNestedQueries(unittest.TestCase):
+    """A nested field's objects are child documents of one block; a request is about the parents."""
+
+    def tearDown(self):
+        set_nested_fields_present(False)
+        set_nested_leaf_types({})
+
+    NESTED = {"nested": {"path": "answers", "query": {"range": {"answers.date": {"lte": "2012-04-08T21:15:33.873Z"}}}}}
+
+    def _body(self, nested=None, **extra):
+        return dict({"query": {"bool": {"must": [{"match": {"tag": "java"}}, nested or self.NESTED]}}}, **extra)
+
+    def test_a_nested_clause_is_a_block_join_with_the_child_query_passed_by_reference(self):
+        out = translate_to_solr_json_dsl(self._body(), strict=True)
+        self.assertEqual("+(tag:java) +({!parent which=$pw v=$nq0})", out["query"])
+        self.assertEqual("*:* -_nest_path_:*", out["params"]["pw"])
+        self.assertEqual('_nest_path_:"/answers" AND (date:[* TO 2012-04-08T21:15:33.873Z])', out["params"]["nq0"])
+
+    def test_a_second_nested_clause_gets_its_own_parameter(self):
+        second = {"nested": {"path": "answers", "query": {"term": {"answers.user": "u"}}}}
+        out = translate_to_solr_json_dsl({"query": {"bool": {"must": [self.NESTED, second]}}}, strict=True)
+        self.assertEqual({"nq0", "nq1", "pw"}, set(out["params"]))
+        self.assertIn("user:u", out["params"]["nq1"])
+
+    def test_inner_hits_return_the_matching_children_beside_the_parent(self):
+        clause = {"nested": dict(self.NESTED["nested"], inner_hits={"size": 3})}
+        out = translate_to_solr_json_dsl(self._body(clause, size=10), strict=True)
+        self.assertEqual("*,[child childFilter=$nq0 limit=3]", out["fields"])
+        self.assertEqual(10, out["limit"])
+
+    def test_inner_hits_without_a_size_return_three_as_the_original_does(self):
+        clause = {"nested": dict(self.NESTED["nested"], inner_hits={})}
+        self.assertEqual("*,[child childFilter=$nq0 limit=3]", translate_to_solr_json_dsl(self._body(clause), strict=True)["fields"])
+
+    def test_a_setting_of_the_nested_clause_that_is_not_translated_is_refused_in_strict_mode(self):
+        clause = {"nested": dict(self.NESTED["nested"], some_option=1)}
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl(self._body(clause), strict=True)
+
+    def test_a_workload_with_a_nested_field_limits_every_request_to_the_parents(self):
+        set_nested_fields_present(True)
+        self.assertEqual(["-_nest_path_:*"], translate_to_solr_json_dsl({"query": {"match_all": {}}})["filter"])
+
+    def test_a_workload_without_one_adds_no_filter(self):
+        self.assertNotIn("filter", translate_to_solr_json_dsl({"query": {"match_all": {}}}))
+
+    def test_the_sort_by_the_latest_child_value_descending_is_childfield(self):
+        sort = [{"answers.date": {"mode": "max", "order": "desc", "nested": {"path": "answers"}}}]
+        out = translate_to_solr_json_dsl({"query": {"match": {"tag": "java"}}, "sort": sort}, strict=True)
+        self.assertEqual("childfield(date,$bjq) desc", out["sort"])
+        self.assertEqual("{!parent which=$pw score=max v='_nest_path_:\"/answers\"'}", out["params"]["bjq"])
+
+    def test_the_default_mode_of_each_order_is_the_one_childfield_has(self):
+        for order, mode_free in (("desc", "desc"), ("asc", "asc")):
+            sort = [{"answers.date": {"order": order, "nested": {"path": "answers"}}}]
+            out = translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": sort}, strict=True)
+            self.assertEqual(("exists(query($hc)) desc, " if order == "asc" else "") + "childfield(date,$bjq) " + mode_free, out["sort"])
+
+    def test_a_mode_that_childfield_cannot_do_is_refused_in_strict_mode_and_dropped_otherwise(self):
+        for mode, order in (("avg", "desc"), ("max", "asc"), ("min", "desc")):
+            sort = [{"answers.date": {"mode": mode, "order": order, "nested": {"path": "answers"}}}]
+            with self.assertRaises(UntranslatableError):
+                translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": sort}, strict=True)
+            self.assertNotIn("sort", translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": sort}))
+
+    def _scored_sort(self, mode, order, leaf_types=None):
+        set_nested_leaf_types({"date": "pdate"} if leaf_types is None else leaf_types)
+        sort = [{"answers.date": {"mode": mode, "order": order, "nested": {"path": "answers"}}}]
+        return translate_to_solr_json_dsl({"query": {"match": {"tag": "java"}}, "sort": sort}, strict=True)
+
+    def test_the_other_modes_of_a_date_leaf_are_a_sort_by_the_block_join_score(self):
+        # (mode, order) -> (block join score mode, the extreme of the children is the opposite one for a descending sort)
+        for mode, order, score, direction in (("max", "asc", "max", "asc"), ("avg", "asc", "avg", "asc"), ("sum", "asc", "total", "asc"),
+                                              ("sum", "desc", "total", "desc"), ("min", "desc", "max", "asc"), ("avg", "desc", "avg", "asc")):
+            out = self._scored_sort(mode, order)
+            self.assertEqual(("exists(query($hc)) desc, " if direction == "asc" else "") + "query($bjq) " + direction, out["sort"], (mode, order))
+            self.assertEqual("{!parent which=$pw score=%s v=$cq}" % score, out["params"]["bjq"], (mode, order))
+
+    def test_a_descending_sort_scores_the_distance_back_from_the_end_and_an_ascending_one_from_the_start(self):
+        self.assertIn("ms({{ nested_sort_end | default('2100-01-01T00:00:00Z') }},date)", self._scored_sort("avg", "desc")["params"]["cq"])
+        self.assertIn("ms(date,{{ nested_sort_start | default('1970-01-01T00:00:00Z') }})", self._scored_sort("max", "asc")["params"]["cq"])
+        self.assertIn("must='{!func}ms(date)'", self._scored_sort("sum", "asc")["params"]["cq"])
+
+    def test_a_score_sort_skips_the_result_cache_and_does_not_shrink_the_hit_count(self):
+        out = self._scored_sort("max", "asc")
+        self.assertEqual('{!cache=false}tag:java', out["query"])
+        self.assertNotIn("{!parent", str(out.get("filter")))
+
+    def test_an_ascending_sort_puts_parents_without_a_child_last_by_a_leading_key(self):
+        self.assertEqual("{!parent which=$pw v='_nest_path_:\"/answers\"'}", self._scored_sort("max", "asc")["params"]["hc"])
+        set_nested_leaf_types({"date": "pdate"})
+        sort = [{"answers.date": {"order": "asc", "nested": {"path": "answers"}}}]
+        out = translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": sort}, strict=True)
+        self.assertEqual("exists(query($hc)) desc, childfield(date,$bjq) asc", out["sort"])
+        sort = [{"answers.date": {"order": "desc", "nested": {"path": "answers"}}}]
+        out = translate_to_solr_json_dsl({"query": {"match_all": {}}, "sort": sort}, strict=True)
+        self.assertEqual("childfield(date,$bjq) desc", out["sort"])
+
+    def test_a_mode_with_no_form_stays_refused(self):
+        for mode, order, types in (("median", "asc", None), ("avg", "asc", {"views": "plong"}), ("avg", "asc", {})):
+            with self.assertRaises(UntranslatableError, msg=(mode, order, types)):
+                self._scored_sort(mode, order, types)
+
+    def test_a_nested_aggregation_counts_the_children_of_the_matched_parents(self):
+        body = {"size": 0, "aggs": {"answers": {"nested": {"path": "answers"}, "aggs": {
+            "by_user": {"terms": {"field": "answers.user", "size": 5}}}}}}
+        out = translate_to_solr_json_dsl(body, strict=True)
+        facet = out["facet"]["answers"]
+        self.assertEqual({"type": "query", "q": '_nest_path_:"/answers"', "domain": {"blockChildren": "*:* -_nest_path_:*"}},
+                         {k: facet[k] for k in ("type", "q", "domain")})
+        self.assertEqual("user", facet["facet"]["by_user"]["field"])
+
+    def test_a_nested_aggregation_without_sub_aggregations_is_refused(self):
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl({"aggs": {"answers": {"nested": {"path": "answers"}}}}, strict=True)
+
+    def test_converting_a_workload_whose_mapping_is_nested_limits_its_requests_to_the_parents(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": "q", "body": "index.json"}], "corpora": [], "operations": [
+                    {"name": "all", "operation-type": "search", "body": {"query": {"match_all": {}}}}]}, f)
+            with open(os.path.join(src, "index.json"), "w") as f:
+                json.dump({"mappings": {"properties": {"tag": {"type": "keyword"},
+                           "answers": {"type": "nested", "properties": {"date": {"type": "date"}}}}}}, f)
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "workload.json")) as f:
+                body = json.load(f)["operations"][0]["body"]
+            self.assertEqual(["-_nest_path_:*"], body["filter"])
+            with open(os.path.join(dst, "configsets", "q", "schema.xml")) as f:
+                self.assertIn('name="_nest_path_"', f.read())
+            with open(os.path.join(dst, "configsets", "q", "solrconfig.xml")) as f:
+                self.assertNotIn("dots-to-underscores", f.read())  # a nested field is not an object to flatten

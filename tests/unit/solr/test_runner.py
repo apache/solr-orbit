@@ -28,6 +28,7 @@ from solrorbit.worker_coordinator.runner import (
     RawRequest,
     _translate_ndjson_batch,
     _translate_ndjson_stream,
+    _write_zone_into_dates,
     SolrBulkIndex,
     SolrCollectionMetrics,
     SolrNodeMetrics,
@@ -126,6 +127,31 @@ class TestTranslateNdjsonStreamGeneratedIds(unittest.TestCase):
     def test_an_id_given_by_the_action_is_kept(self):
         lines = ['{"index": {"_id": "a"}}', '{"title": "same"}', '{"index": {"_id": "a"}}', '{"title": "same"}']
         self.assertEqual(["a", "a"], [d["id"] for d in _translate_ndjson_stream(lines)])
+
+
+class TestWriteZoneIntoDates(unittest.TestCase):
+    """OpenSearch reads `2009-06-16T09:55:57.320` as UTC; a Solr date field refuses a date with no zone."""
+
+    def test_a_named_field_at_any_depth_gets_the_zone(self):
+        doc = {"created": "2009-06-16T07:28:42.770", "answers": [{"date": "2009-06-16T09:55:57.320"}, {"date": "2009-06-17T12:34:22"}]}
+        _write_zone_into_dates(doc, frozenset({"created", "date"}))
+        self.assertEqual("2009-06-16T07:28:42.770Z", doc["created"])
+        self.assertEqual(["2009-06-16T09:55:57.320Z", "2009-06-17T12:34:22Z"], [a["date"] for a in doc["answers"]])
+
+    def test_a_date_that_has_a_zone_is_left(self):
+        doc = {"date": "2009-06-16T09:55:57.320Z", "other": "2009-06-16T09:55:57+02:00"}
+        _write_zone_into_dates(doc, frozenset({"date", "other"}))
+        self.assertEqual({"date": "2009-06-16T09:55:57.320Z", "other": "2009-06-16T09:55:57+02:00"}, doc)
+
+    def test_a_field_that_is_not_named_is_left_even_when_it_looks_like_a_date(self):
+        doc = {"title": "2009-06-16T09:55:57.320", "date": "2009-06-16T09:55:57.320"}
+        _write_zone_into_dates(doc, frozenset({"date"}))
+        self.assertEqual("2009-06-16T09:55:57.320", doc["title"])
+
+    def test_a_value_that_is_not_a_date_is_left(self):
+        doc = {"date": "yesterday", "n": 3}
+        _write_zone_into_dates(doc, frozenset({"date", "n"}))
+        self.assertEqual({"date": "yesterday", "n": 3}, doc)
 
 
 class TestTranslateNdjsonBatch(unittest.TestCase):

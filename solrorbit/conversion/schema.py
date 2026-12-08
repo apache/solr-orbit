@@ -95,6 +95,12 @@ OPENSEARCH_TO_SOLR_TYPES = {
 }
 
 
+# The field Solr fills with the path of a child document (`/answers#0`), and the type that does it.
+NEST_PATH_FIELD = "_nest_path_"
+# The type of a field that holds nothing: the name of a nested field, whose objects are children.
+IGNORED_TYPE = "ignored"
+
+
 def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str = "",
                                  multi_valued=()) -> tuple[Dict[str, Dict[str, Any]], list[tuple[str, str]]]:
     """
@@ -131,6 +137,24 @@ def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str =
             leaf_fields, leaf_copies = translate_opensearch_mapping(field_config["properties"], f"{field_name}_", multi_valued)
             solr_fields.update(leaf_fields)
             copy_fields.extend(leaf_copies)
+            continue
+
+        if os_type == "nested" and isinstance(field_config.get("properties"), dict):
+            # A nested field's objects are child documents, and Solr names a child's field by its leaf (`date`, not
+            # `answers.date`) in the one namespace of the collection, so the leaves are declared under their own
+            # names and `_nest_path_` marks which documents are children. Two fields of that name with different
+            # definitions cannot share a Solr field, and the schema would be wrong for one of them.
+            leaf_fields, leaf_copies = translate_opensearch_mapping(field_config["properties"], "", multi_valued)
+            for leaf, leaf_def in leaf_fields.items():
+                if leaf in solr_fields and solr_fields[leaf] != leaf_def:
+                    raise ValueError(f"Nested field '{field_name}' has a leaf '{leaf}' that the document declares "
+                                     f"differently: both would be one Solr field")
+            solr_fields.update(leaf_fields)
+            copy_fields.extend(leaf_copies)
+            solr_fields[NEST_PATH_FIELD] = {"type": NEST_PATH_FIELD, "indexed": True, "stored": True}
+            # A question with no answers carries `"answers": []`, which Solr reads as a field of that name with no value and refuses
+            # when the schema has none. Its objects are children, so the field itself holds nothing.
+            solr_fields[field_name] = {"type": IGNORED_TYPE, "indexed": False, "stored": False, "multiValued": True}
             continue
 
         if os_type == "object":
@@ -283,6 +307,17 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         for source, dest in copy_fields:
             copy_fields_xml.append(f'  <copyField source="{source}" dest="{dest}" />')
 
+    # The type of the field Solr writes a child document's path into, only when a mapping has a nested field
+    nest_path_type_xml = ""
+    if NEST_PATH_FIELD in field_defs:
+        nest_path_type_xml = (f'  <!-- Path of a child document: marks a nested field\'s objects, which Solr indexes as documents -->\n'
+                              f'  <fieldType name="{NEST_PATH_FIELD}" class="solr.NestPathField" />\n\n')
+
+    if any(config.get("type") == IGNORED_TYPE for config in field_defs.values()):
+        nest_path_type_xml += (f'  <!-- A field that keeps nothing: the name of a nested field, whose objects are children -->\n'
+                               f'  <fieldType name="{IGNORED_TYPE}" class="solr.StrField" indexed="false" stored="false" '
+                               f'docValues="false" multiValued="true" />\n\n')
+
     # Complete schema XML
     schema_xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
 <!--
@@ -303,7 +338,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
   <!-- Boolean -->
   <fieldType name="boolean" class="solr.BoolField" sortMissingLast="true" />
 
-  <!-- Binary -->
+{nest_path_type_xml}  <!-- Binary -->
   <fieldType name="binary" class="solr.BinaryField" />
 
   <!-- Point-based numeric types (for range queries, sorting). A document without a value sorts last in both directions, as OpenSearch

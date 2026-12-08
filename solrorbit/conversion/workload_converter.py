@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import take_translation_notes, translate_to_solr_json_dsl
+from .query import set_nested_fields_present, set_nested_leaf_types, take_translation_notes, translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
 
@@ -510,6 +510,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _excluded_procedures.clear()
     _setup.update(collection=None, shards=1, replicas=1, sorted=_declares_index_sort(source_dir))
     _collections_with_objects.clear()
+    set_nested_fields_present(False)
+    set_nested_leaf_types({})
     issues = []
     skipped = []
 
@@ -601,7 +603,12 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 # Fields whose documents carry arrays, by collection. The mapping cannot say so (every OpenSearch field may hold several values)
 # and Solr refuses a second value in a field that is not multiValued. big5's `tags` is an array in every document, one element
 # in the sample, and no operation sorts on it (Solr cannot sort on a multiValued field).
-_MULTI_VALUED_FIELDS = {"big5": ("tags",)}
+_MULTI_VALUED_FIELDS = {"big5": ("tags",), "sonested": ("tag",)}
+
+# Fields whose documents carry a date with no zone (`2009-06-16T09:55:57.320`), by collection. OpenSearch reads one as UTC; Solr's
+# date field refuses it, and an update processor chain does not reach the child documents of a nested field, so the bulk-index
+# operation that loads the collection names the fields and the runner writes the zone (UTC) into them.
+_ZONELESS_DATE_FIELDS = {"sonested": ("creationDate", "date")}
 
 # The collections whose mapping has objects: their documents are nested JSON, and Solr's /update reads an object as an atomic
 # update, while /update/json/docs flattens it into one document, with the leaves named by their path joined with a dot.
@@ -622,8 +629,16 @@ _FLATTEN_CHAIN = """  <updateRequestProcessorChain name="dots-to-underscores" de
 
 
 def _has_objects(properties: dict) -> bool:
-    """Whether a mapping has an object: an entry with its own properties, or of type object."""
-    return any(isinstance(config, dict) and (config.get("type") == "object" or isinstance(config.get("properties"), dict))
+    """Whether a mapping has an object: an entry with its own properties, or of type object. A nested field is not one: its
+    objects are child documents, which Solr's /update indexes as they stand, and flattening them would lose the blocks."""
+    return any(isinstance(config, dict) and config.get("type") != "nested"
+               and (config.get("type") == "object" or isinstance(config.get("properties"), dict))
+               for config in properties.values())
+
+
+def _has_nested(properties: dict) -> bool:
+    """Whether a mapping has a nested field, at any depth."""
+    return any(isinstance(config, dict) and (config.get("type") == "nested" or _has_nested(config.get("properties") or {}))
                for config in properties.values())
 
 
@@ -799,6 +814,11 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
     # Write schema.xml
     with open(os.path.join(configset_dir, "schema.xml"), "w", encoding="utf-8") as f:
         f.write(schema_xml)
+
+    # Every request of a workload with a nested field must leave the children out of what it counts
+    if _has_nested(properties):
+        set_nested_fields_present(True)
+        set_nested_leaf_types({name: definition.get("type") for name, definition in field_defs.items()})
 
     # Write minimal solrconfig.xml
     has_objects = _has_objects(properties)
@@ -1966,6 +1986,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     # documents with objects go through the handler that flattens them
     if op.get("operation-type") == "bulk-index" and _setup["collection"] in _collections_with_objects:
         op.setdefault("update-handler", _JSON_DOCS_HANDLER)
+
+    if op.get("operation-type") == "bulk-index" and _ZONELESS_DATE_FIELDS.get(_setup["collection"]):
+        op.setdefault("zoneless-date-fields", list(_ZONELESS_DATE_FIELDS[_setup["collection"]]))
 
     # Rename index → collection
     if "index" in op:

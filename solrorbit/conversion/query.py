@@ -129,6 +129,11 @@ def extract_sort_parameter(body: dict) -> str:
             for field, order_info in clause.items():
                 if field == "_score":
                     continue
+                if isinstance(order_info, dict) and isinstance(order_info.get("nested"), dict):
+                    nested_sort = _nested_sort(field, order_info)
+                    if nested_sort:
+                        solr_sorts.append(nested_sort)
+                    continue
                 # Normalize field name
                 field = normalize_field_name(field)
                 if isinstance(order_info, dict):
@@ -144,6 +149,73 @@ def extract_sort_parameter(body: dict) -> str:
 # ---------------------------------------------------------------------------
 # Internal helper functions
 # ---------------------------------------------------------------------------
+
+# The score modes of a block join for each OpenSearch sort mode (``sum`` is the block join's ``total``).
+_BLOCK_JOIN_SCORE = {"min": "min", "max": "max", "avg": "avg", "sum": "total"}
+# What the date a child is scored by may be before and after: a reference far outside any data, so that a request with no stated range
+# still sorts, to the precision of a 32-bit float over that distance. A workload states its own range with these parameters.
+_SORT_RANGE_START = "{{ nested_sort_start | default('1970-01-01T00:00:00Z') }}"
+_SORT_RANGE_END = "{{ nested_sort_end | default('2100-01-01T00:00:00Z') }}"
+
+
+def _nested_sort(field: str, order_info: dict):
+    """A sort over a leaf of a nested field in Solr, or None when it cannot be written.
+
+    OpenSearch sorts a parent by the minimum of its children's values in an ascending sort and by the maximum in a descending
+    one unless ``mode`` says otherwise. Solr's ``childfield`` does exactly those two. The other modes (``avg``, ``sum``, ``min``
+    descending, ``max`` ascending) are written as a sort by the block join's own score of a child query that scores each child by
+    its date; ``median`` is refused by OpenSearch itself."""
+    path = order_info["nested"].get("path")
+    order = order_info.get("order", "asc")
+    mode = order_info.get("mode") or ("max" if order == "desc" else "min")
+    leaf = field[len(path) + 1:] if isinstance(path, str) and field.startswith(path + ".") else None
+    request = _nested_request.get()
+    exact = (mode, order) in (("min", "asc"), ("max", "desc"))
+    scored = mode in _BLOCK_JOIN_SCORE and not exact and _nested_leaf_types.get(normalize_field_name(leaf or "")) == "pdate"
+    if (leaf is None or request is None or set(order_info["nested"]) - {"path"} or order not in ("asc", "desc")
+            or not (exact or scored)):
+        message = ("sort over nested path %r on %r with mode %r and order %r is not translated: Solr's childfield sorts a parent "
+                   "by its smallest child value ascending and its largest descending, and the other modes of a date leaf are "
+                   "written as a block join score (OpenSearch does not sort by median over a nested path)" % (path, field, mode, order))
+        if _strict.get():
+            raise UntranslatableError(message)
+        logger.warning(message)
+        return None
+    child_path = path.replace(".", "/")
+    request["params"]["pw"] = _NESTED_PARENTS
+    # A parent with no child has no value: Solr scores it 0, which sorts it FIRST in an ascending sort, while OpenSearch puts a parent
+    # with no value last. An ascending sort therefore leads with "has a child", which keeps every parent in the hit count.
+    leading = ""
+    if order == "asc" or (not exact and mode != "sum" and order == "desc"):
+        request["params"]["hc"] = "{!parent which=$pw v='_nest_path_:\"/%s\"'}" % child_path
+        leading = "exists(query($hc)) desc, "
+    if exact:
+        request["params"]["bjq"] = '{!parent which=$pw score=max v=\'_nest_path_:"/%s"\'}' % child_path
+        return "%schildfield(%s,$bjq) %s" % (leading, normalize_field_name(leaf), order)
+    date = normalize_field_name(leaf)
+    # A child's score is a float and a function query scores a negative value as 0, so the scored value is a distance that is never
+    # negative: from the start of the range for an ascending sort, to the end of it for a descending one (the opposite extreme
+    # of the children is taken and the order is reversed); a sum of dates is scored as the dates are.
+    if mode == "sum":
+        function, score_mode, direction = "ms(%s)" % date, "total", order
+    elif order == "asc":
+        function, score_mode, direction = "ms(%s,%s)" % (date, _SORT_RANGE_START), _BLOCK_JOIN_SCORE[mode], "asc"
+    else:
+        function = "ms(%s,%s)" % (_SORT_RANGE_END, date)
+        score_mode, direction = _BLOCK_JOIN_SCORE[{"min": "max", "max": "min", "avg": "avg"}[mode]], "asc"
+    request["params"]["cq"] = "{!bool filter='_nest_path_:\"/%s\"' must='{!func}%s'}" % (child_path, function)
+    request["params"]["bjq"] = "{!parent which=$pw score=%s v=$cq}" % score_mode
+    # Solr keeps the result of a sort by a function under a key that does not name the score mode, so two requests that differ only
+    # in it would share one result
+    request["no_result_cache"] = True
+    _TRANSLATION_NOTES.add(
+        "A sort over a nested field by `%s` %s is a sort by a block join score, and a score is a 32-bit float: dates that differ by "
+        "less than the float's step at the score can tie (about 2 minutes at 2016 counted from 1970-01-01 when sorting ascending, "
+        "about 4 minutes counted back from 2100-01-01 when descending, about 16 seconds when the reference date is set 8 years from "
+        "the data). The workload parameters `nested_sort_start` and `nested_sort_end` set the reference dates; set them to the "
+        "data's own range for the best order." % (mode, order))
+    return "%squery($bjq) %s" % (leading, direction)
+
 
 def _translate_query_node(node: dict, fq_list: list = None) -> str:
     """Recursively translate a single OpenSearch query node to Solr syntax.
@@ -233,6 +305,9 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
             escaped = " ".join(_escape_solr_value(v) for v in values)
             return f"id:({escaped})"
         return "*:*"
+
+    if "nested" in node:
+        return _nested_clause(node["nested"])
 
     if "bool" in node:
         bool_q = node["bool"]
@@ -448,6 +523,74 @@ class UntranslatableError(ValueError):
 # and every other caller keeps the lenient behaviour.
 _strict = contextvars.ContextVar("solr_orbit_translate_strict", default=False)
 
+# A nested field's objects are child documents of one block, and a block join needs a query for each side. The side that selects
+# parents is one filter (`which`); the child query cannot be written into the parent's query string, so it is passed by reference as a
+# request parameter. The request being translated collects those parameters here, and the request's own `fields` for `inner_hits`.
+_NESTED_PARENTS = "*:* -_nest_path_:*"
+_nested_request = contextvars.ContextVar("solr_orbit_nested_request", default=None)
+
+# Whether the mapping of the workload being converted declares a nested field. Then the children are documents of the collection,
+# and a request that does not exclude them counts them too (`match_all`: 2,977 for 1,000 questions): OpenSearch hides them.
+_workload_has_nested = False
+
+
+# The Solr field type of each leaf of the nested fields of the workload being converted (``{"date": "pdate"}``); a sort mode that
+# Solr's ``childfield`` does not have is written only for date leaves.
+_nested_leaf_types: dict = {}
+
+
+def set_nested_leaf_types(types: dict) -> None:
+    """Say which Solr field type each leaf of the workload's nested fields has."""
+    global _nested_leaf_types
+    _nested_leaf_types = dict(types)
+
+
+def set_nested_fields_present(present: bool) -> None:
+    """Say whether the workload being converted declares a nested field; every request is then limited to the parents."""
+    global _workload_has_nested
+    _workload_has_nested = bool(present)
+
+
+def _strip_nested_path(node, prefix: str):
+    """A copy of a query in which every key naming a field of the nested path, ``answers.date``, names the child's own field ``date``."""
+    if isinstance(node, dict):
+        return {(k[len(prefix):] if isinstance(k, str) and k.startswith(prefix) else k): _strip_nested_path(v, prefix)
+                for k, v in node.items()}
+    if isinstance(node, list):
+        return [_strip_nested_path(v, prefix) for v in node]
+    if isinstance(node, str) and node.startswith(prefix) and "." not in node[len(prefix):]:
+        return node[len(prefix):]
+    return node
+
+
+def _nested_child_query(path: str, inner) -> str:
+    """The query selecting the child documents of ``path`` that match ``inner`` (a query in the child's own field names)."""
+    return '_nest_path_:"/%s" AND (%s)' % (path.replace(".", "/"), _translate_query_node(inner))
+
+
+def _nested_clause(conf) -> str:
+    """A ``nested`` query as a block join: the parents that have a child of the path matching the inner query."""
+    request = _nested_request.get()
+    if request is None or not isinstance(conf, dict) or not isinstance(conf.get("path"), str) or not isinstance(conf.get("query"), dict):
+        raise UntranslatableError("a nested query without a path or an inner query, or outside a request, is not translated")
+    unknown = set(conf) - {"path", "query", "inner_hits", "score_mode", "ignore_unmapped"}
+    if _strict.get() and unknown:
+        raise UntranslatableError("nested query option(s) %s are not translated" % sorted(unknown))
+    path = conf["path"]
+    params = request["params"]
+    name = "nq%d" % sum(1 for key in params if key.startswith("nq"))
+    params[name] = _nested_child_query(path, _strip_nested_path(conf["query"], path + "."))
+    params["pw"] = _NESTED_PARENTS
+    inner_hits = conf.get("inner_hits")
+    if inner_hits is not None:
+        if not isinstance(inner_hits, dict) or set(inner_hits) - {"size"}:
+            if _strict.get():
+                raise UntranslatableError("inner_hits option(s) %s are not translated" % sorted(set(inner_hits or {}) - {"size"}))
+        # OpenSearch's inner_hits size is 3 unless stated; the children come back under the path's name beside the parent's fields
+        size = inner_hits.get("size", 3) if isinstance(inner_hits, dict) else 3
+        request["fields"] = "*,[child childFilter=$%s limit=%d]" % (name, size)
+    return "{!parent which=$pw v=$%s}" % name
+
 
 def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
     """
@@ -472,9 +615,24 @@ def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
           - ``facet``: Solr JSON Facet API dict (omitted if no aggregations)
     """
     token = _strict.set(strict)
+    nested_token = _nested_request.set({"params": {}, "fields": None, "no_result_cache": False})
     try:
-        return _translate_to_solr_json_dsl(body)
+        result = _translate_to_solr_json_dsl(body)
+        request = _nested_request.get()
+        if request["params"]:
+            result["params"] = dict(result.get("params", {}), **request["params"])
+        if request["fields"]:
+            result["fields"] = request["fields"]
+        if request["no_result_cache"]:
+            query = result["query"]
+            if query.startswith("{!"):
+                raise UntranslatableError("a sort by a block join score cannot be combined with a query that starts with local parameters")
+            result["query"] = "{!cache=false}" + query
+        if _workload_has_nested:
+            result["filter"] = list(result.get("filter", [])) + ["-_nest_path_:*"]
+        return result
     finally:
+        _nested_request.reset(nested_token)
         _strict.reset(token)
 
 
@@ -1324,6 +1482,19 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
         return _multi_terms_facet(agg_name, agg_def, query)
     if "significant_terms" in agg_def:
         return _significant_text_facet(agg_name, agg_def, "significant_terms")
+
+    if "nested" in agg_def:
+        conf = agg_def["nested"]
+        path = conf.get("path") if isinstance(conf, dict) else None
+        subs = agg_def.get("aggs") or agg_def.get("aggregations")
+        if not isinstance(path, str) or set(conf) - {"path"} or not subs:
+            raise UntranslatableError("nested aggregation '%s' has no path, a setting, or no sub-aggregation" % agg_name)
+        # the children of the parents the request matched are the documents the sub-aggregations count
+        sub = _convert_aggregations_to_facets(_strip_nested_path(subs, path + "."), query)
+        if not sub:
+            return None
+        return {"type": "query", "q": '_nest_path_:"/%s"' % path.replace(".", "/"),
+                "domain": {"blockChildren": _NESTED_PARENTS}, "facet": sub}
 
     if "filter" in agg_def:
         node = agg_def["filter"]
