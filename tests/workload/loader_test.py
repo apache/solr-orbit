@@ -2391,6 +2391,16 @@ class WorkloadRandomizationTests(TestCase):
 
 # pylint: disable=too-many-public-methods
 class WorkloadSpecificationReaderTests(TestCase):
+    def test_a_create_collection_operation_names_its_configset_relative_to_the_workload_directory(self):
+        reader = loader.WorkloadSpecificationReader()
+        reader(
+            "unittest", {"description": "d", "test_procedures": []}, "/abs/workload")
+        op = reader.parse_operation({"operation-type": "create-collection", "collection": "c",
+                                     "configset-path": "configsets/c_sorted"})
+        self.assertEqual("/abs/workload/configsets/c_sorted", op.params["configset-path"])
+        other = reader.parse_operation({"operation-type": "force-merge", "configset-path": "x"})
+        self.assertEqual("x", other.params["configset-path"])
+
     def test_description_is_optional(self):
         workload_specification = {
             # no description here

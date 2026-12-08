@@ -1501,6 +1501,7 @@ class WorkloadSpecificationReader:
 
     def __call__(self, workload_name, workload_specification, mapping_dir):
         self.name = workload_name
+        self.mapping_dir = mapping_dir
         description = self._r(workload_specification, "description", mandatory=False, default_value="")
 
         meta_data = self._r(workload_specification, "meta", mandatory=False)
@@ -1912,6 +1913,11 @@ class WorkloadSpecificationReader:
             param_source = self._r(op_spec, "param-source", error_ctx=error_ctx, mandatory=False)
             # just pass-through all parameters by default
             params = op_spec
+            # a create-collection that names its own config set (a procedure that sorts the index does) is relative to the workload directory
+            configset_path = params.get("configset-path") if op_type_name == "create-collection" else None
+            mapping_dir = getattr(self, "mapping_dir", None)
+            if configset_path and mapping_dir and not os.path.isabs(configset_path):
+                params["configset-path"] = os.path.join(mapping_dir, configset_path)
 
         try:
             op = workload.OperationType.from_hyphenated_string(op_type_name)

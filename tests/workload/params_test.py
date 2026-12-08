@@ -1788,6 +1788,21 @@ class CreateCollectionParamSourceTests(TestCase):
         p = ps.params()
         self.assertEqual("/abs/workload/configsets/my-col", p["configset-path"])
 
+    def test_an_absolute_configset_path_on_the_operation_wins(self):
+        # a procedure that sorts the index names its own config set; the loader has made the path absolute
+        col = workload.Collection(name="my-col", configset="my-col",
+                                  configset_path="/abs/workload/configsets/my-col")
+        wl = workload.Workload(name="unit-test", collections=[col])
+        ps = params.CreateCollectionParamSource(
+            workload=wl,
+            params={"collection": "my-col", "configset-path": "/abs/workload/configsets/my-col_sorted"})
+        self.assertEqual("/abs/workload/configsets/my-col_sorted", ps.params()["configset-path"])
+        self.assertEqual("my-col", ps.params()["configset"])
+        ps = params.CreateCollectionParamSource(
+            workload=wl,
+            params={"collection": "my-col", "configset": "my-col_sorted", "configset-path": "/abs/workload/configsets/my-col_sorted"})
+        self.assertEqual("my-col_sorted", ps.params()["configset"])
+
     def test_registered_by_op_type_string(self):
         col = workload.Collection(name="my-col")
         wl = workload.Workload(name="unit-test", collections=[col])

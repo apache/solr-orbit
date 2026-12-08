@@ -198,6 +198,8 @@ Executes a cursor-paginated Solr search using Solr's `cursorMark` deep paginatio
 | `pull-replicas` | `0` | Number of pull replicas per shard |
 | `delete-configset-on-error` | `true` | Delete uploaded configset if collection creation fails |
 
+A `create-collection` task in a test procedure may name its own `configset` and `configset-path`; they replace the collection's, for that procedure only. A procedure that sorts the index uses this to upload a configset whose merge policy sorts it.
+
 ### delete-collection
 
 ```json
