@@ -1024,6 +1024,8 @@ class SolrBulkIndex(SolrRunner):
 
     Params:
       - ``collection``, ``bulk-size`` (default 500), ``commit`` (default False)
+      - ``update-handler``: the handler the batches are posted to (default ``update``); ``update/json/docs`` flattens a
+        document that holds objects into one document
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
     """
 
@@ -1040,6 +1042,7 @@ class SolrBulkIndex(SolrRunner):
         do_commit = params.get("commit", False)
         collection = _get_collection(params)
         sc = client
+        add_options = {"handler": params["update-handler"]} if params.get("update-handler") else {}
 
         doc_stream = _translate_ndjson_stream(corpus_lines)
         total_docs = 0
@@ -1053,7 +1056,7 @@ class SolrBulkIndex(SolrRunner):
             if len(batch) >= batch_size:
                 total_docs += len(batch)
                 try:
-                    await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000)
+                    await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000, **add_options)
                 except pysolr.SolrError as exc:
                     logging.getLogger(__name__).error("Bulk index error on batch: %s", exc)
                     errors += len(batch)
@@ -1062,7 +1065,7 @@ class SolrBulkIndex(SolrRunner):
         if batch:
             total_docs += len(batch)
             try:
-                await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000)
+                await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000, **add_options)
             except pysolr.SolrError as exc:
                 logging.getLogger(__name__).error("Bulk index error on final batch: %s", exc)
                 errors += len(batch)

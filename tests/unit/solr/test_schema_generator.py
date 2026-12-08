@@ -139,6 +139,71 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         self.assertIn(("title", "title_sort"), copy_fields)
 
 
+class TestObjectMappings(unittest.TestCase):
+    """An object is not a field; its leaves are (big5 declares agent, aws, cloud and the rest this way)."""
+
+    MAPPING = {
+        "@timestamp": {"type": "date"},
+        "aws": {"properties": {"cloudwatch": {"properties": {"log_stream": {"type": "keyword", "ignore_above": 1024}}}}},
+        "agent": {"type": "object", "properties": {"id": {"type": "keyword"}}},
+        "log.file.path": {"type": "keyword"},
+        "host": {"type": "object"},
+        "message": {"type": "match_only_text"},
+    }
+
+    def test_the_leaves_of_an_object_are_fields_named_by_their_path(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual("string", fields["aws_cloudwatch_log_stream"]["type"])
+        self.assertTrue(fields["aws_cloudwatch_log_stream"]["docValues"])
+        self.assertEqual("string", fields["agent_id"]["type"])
+        self.assertEqual("string", fields["log_file_path"]["type"])
+
+    def test_the_object_itself_is_not_a_field(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        for name in ("aws", "aws_cloudwatch", "agent"):
+            self.assertNotIn(name, fields)
+
+    def test_an_object_without_properties_is_one_dynamic_field(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertTrue(fields["host_*"]["dynamic"])
+        self.assertNotIn("host", fields)
+        schema = generate_schema_xml(fields)
+        self.assertIn('<dynamicField name="host_*" type="string"', schema)
+        self.assertNotIn('<field name="host_*"', schema)
+
+    def test_match_only_text_is_analysed_text(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual("text_general", fields["message"]["type"])
+
+    def test_a_multi_field_inside_an_object_keeps_its_path(self):
+        fields, copies = translate_opensearch_mapping(
+            {"geo": {"properties": {"name": {"type": "text", "fields": {"raw": {"type": "keyword"}}}}}})
+        self.assertIn("geo_name_raw", fields)
+        self.assertIn(("geo_name", "geo_name_raw"), copies)
+
+
+class TestMultiValuedFields(unittest.TestCase):
+    """A mapping never says that a field holds arrays; the fields that do are named by the caller."""
+
+    MAPPING = {"tags": {"type": "keyword"}, "process": {"properties": {"name": {"type": "keyword"}}}}
+
+    def test_only_the_named_field_is_multivalued(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING, multi_valued=("tags",))
+        self.assertTrue(fields["tags"]["multiValued"])
+        self.assertNotIn("multiValued", fields["process_name"])
+
+    def test_the_name_is_the_flattened_name_of_a_leaf(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING, multi_valued=("process_name",))
+        self.assertTrue(fields["process_name"]["multiValued"])
+        self.assertNotIn("multiValued", fields["tags"])
+
+    def test_the_schema_says_so(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING, multi_valued=("tags",))
+        schema = generate_schema_xml(fields)
+        self.assertRegex(schema, r'<field name="tags" [^>]*multiValued="true"')
+        self.assertNotRegex(schema, r'<field name="process_name" [^>]*multiValued')
+
+
 class TestGenerateSchemaXML(unittest.TestCase):
     """Test schema.xml generation."""
 

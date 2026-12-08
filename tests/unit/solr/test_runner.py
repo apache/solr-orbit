@@ -265,6 +265,32 @@ class TestSolrBulkIndex(unittest.TestCase):
         self.assertEqual(3, len(added_docs))
 
 
+class TestSolrBulkIndexHandler(unittest.TestCase):
+    """The handler a batch is posted to is the operation's parameter."""
+
+    def _call(self, **extra):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": ['{"index": {"_id": "1"}}', '{"title": "doc"}'], "bulk-size": 500}
+        params.update(extra)
+        result = _run(SolrBulkIndex()(mock_sc, params))
+        self.assertTrue(result["success"])
+        return mock_sc.add.call_args.kwargs
+
+    def test_the_default_is_the_default_handler_of_the_client(self):
+        self.assertNotIn("handler", self._call())
+
+    def test_the_handler_is_passed_on_to_every_batch(self):
+        self.assertEqual("update/json/docs", self._call(**{"update-handler": "update/json/docs"})["handler"])
+
+    def test_the_final_short_batch_goes_to_the_same_handler(self):
+        mock_sc = MagicMock()
+        lines = [x for i in range(3) for x in ('{"index": {"_id": "%d"}}' % i, '{"title": "doc"}')]
+        _run(SolrBulkIndex()(mock_sc, {"collection": "test", "corpus": lines, "bulk-size": 2, "update-handler": "update/json/docs"}))
+        self.assertEqual(2, mock_sc.add.call_count)
+        self.assertEqual(["update/json/docs"] * 2, [c.kwargs["handler"] for c in mock_sc.add.call_args_list])
+
+
 class TestSolrBulkIndexUpdateActions(unittest.TestCase):
     """An `update` action sends its `{"doc": ...}` fields as an atomic update of the existing document."""
 

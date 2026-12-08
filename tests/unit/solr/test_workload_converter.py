@@ -20,6 +20,7 @@
 import json
 import math
 import os
+import re
 import tempfile
 import unittest
 
@@ -40,6 +41,7 @@ from solrorbit.conversion.workload_converter import (
     is_already_converted,
 )
 from solrorbit.conversion.query import (
+    take_translation_notes,
     translate_to_solr_json_dsl,
     _convert_aggregations_to_facets,
     _calendar_interval_to_solr_gap,
@@ -470,6 +472,21 @@ class TestTermsFacetLimit(unittest.TestCase):
                                             "facet": {"relatedness": "relatedness($fore,$back)"}}},
                           "params": {"fore": "alternatenames:street", "back": "*:*"}}, body)
 
+    def test_significant_terms_under_a_terms_aggregation_is_a_nested_relatedness_facet(self):
+        body = translate_to_solr_json_dsl({"size": 0, "query": {"match": {"message": "x"}}, "aggs": {
+            "streams": {"terms": {"field": "aws.cloudwatch.log_stream", "size": 10},
+                        "aggs": {"sig": {"significant_terms": {"field": "process.name"}}}}}})
+        self.assertEqual({"type": "terms", "field": "aws_cloudwatch_log_stream", "limit": 10,
+                          "facet": {"sig": {"type": "terms", "field": "process_name", "sort": "relatedness desc",
+                                            "facet": {"relatedness": "relatedness($fore,$back)"}}}}, body["facet"]["streams"])
+        self.assertEqual({"fore": "message:x", "back": "*:*"}, body["params"])
+
+    def test_significant_terms_settings_that_change_the_answer_are_refused(self):
+        for agg in ({"significant_terms": {"field": "f", "background_filter": {"term": {"a": "b"}}}},
+                    {"significant_terms": {"field": "f", "jlh": {}}}):
+            with self.assertRaises(ValueError, msg=agg):
+                translate_to_solr_json_dsl({"query": {"match_all": {}}, "aggs": {"sig": agg}})
+
     def test_significant_text_size_and_min_doc_count_are_carried(self):
         body = translate_to_solr_json_dsl({"query": {"match": {"timezone": "America"}}, "aggs": {
             "sig": {"significant_text": {"field": "alternatenames", "size": 25, "min_doc_count": 5}}}})
@@ -478,8 +495,7 @@ class TestTermsFacetLimit(unittest.TestCase):
 
     def test_significant_text_settings_that_change_the_answer_are_refused(self):
         for agg in ({"significant_text": {"field": "alternatenames", "background_filter": {"term": {"country_code": "US"}}}},
-                    {"significant_text": {"field": "alternatenames", "filter_duplicate_text": True}},
-                    {"significant_text": {"field": "alternatenames"}, "aggs": {"c": {"terms": {"field": "country_code"}}}}):
+                    {"significant_text": {"field": "alternatenames", "filter_duplicate_text": True}}):
             with self.assertRaises(ValueError, msg=agg):
                 translate_to_solr_json_dsl({"query": {"match_all": {}}, "aggs": {"sig": agg}})
         with self.assertRaises(ValueError):
@@ -552,6 +568,15 @@ class TestTranslateToSolrJsonDsl(unittest.TestCase):
         self.assertEqual(
             "dropoff_datetime:[2015-01-01T00:00:00Z TO 2016-01-01T00:00:00Z}",
             self._date_range({"gte": "2015-01-01 00:00:00", "lt": "2016-01-01 00:00:00"}))
+
+    def test_an_instant_without_a_zone_is_utc(self):
+        self.assertEqual(
+            "dropoff_datetime:[2023-01-01T00:00:00Z TO 2023-01-03T00:00:00Z}",
+            self._date_range({"gte": "2023-01-01T00:00:00", "lt": "2023-01-03T00:00:00"}))
+        self.assertEqual("dropoff_datetime:[2023-01-01T10:30:00Z TO *]", self._date_range({"gte": "2023-01-01T10:30"}))
+
+    def test_an_instant_with_a_zone_is_left_alone(self):
+        self.assertEqual("dropoff_datetime:[2023-01-01T00:00:00Z TO *]", self._date_range({"gte": "2023-01-01T00:00:00Z"}))
 
     def test_a_whole_day_lte_covers_that_day(self):
         self.assertEqual(
@@ -701,10 +726,579 @@ class TestConvertAggregationsToFacets(unittest.TestCase):
         self.assertEqual({}, result)
         self.assertTrue(any("geohash_grid" in msg for msg in log.output))
 
+    def test_a_range_aggregation_keeps_its_bounds_and_its_sub_aggregations(self):
+        aggs = {"tmax": {"range": {"field": "metrics.size", "ranges": [{"to": -10}, {"from": -10, "to": 10}, {"from": 2000}]},
+                         "aggs": {"tsum": {"sum": {"field": "metrics.size"}}, "tstats": {"stats": {"field": "metrics.size"}}}}}
+        facet = _convert_aggregations_to_facets(aggs)["tmax"]
+        self.assertEqual({"type": "range", "field": "metrics_size",
+                          "ranges": [{"to": -10}, {"from": -10, "to": 10}, {"from": 2000}],
+                          "facet": {"tsum": "sum(metrics_size)", "tstats_min": "min(metrics_size)", "tstats_max": "max(metrics_size)",
+                                    "tstats_sum": "sum(metrics_size)", "tstats_avg": "avg(metrics_size)"}}, facet)
+
+    def test_a_range_aggregation_with_keys_or_date_bounds_is_not_translated(self):
+        for conf in ({"field": "f", "ranges": [{"from": 1, "to": 2, "key": "a"}]},
+                     {"field": "f", "ranges": [{"from": 1}], "keyed": True},
+                     {"field": "d", "ranges": [{"from": "2020-01-01"}]},
+                     {"field": "f", "ranges": []}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual({}, _convert_aggregations_to_facets({"a": {"range": conf}}))
+
     def test_value_count_metric(self):
         aggs = {"doc_count": {"value_count": {"field": "vendor_id"}}}
         result = _convert_aggregations_to_facets(aggs)
         self.assertEqual("countvals(vendor_id)", result["doc_count"])
+
+    def test_cardinality_is_an_hll_facet_and_the_dropped_parameters_are_noted(self):
+        take_translation_notes()
+        aggs = {"agent": {"cardinality": {"field": "agent.name", "precision_threshold": 100, "execution_hint": "ordinals"}}}
+        self.assertEqual("hll(agent_name)", _convert_aggregations_to_facets(aggs)["agent"])
+        notes = take_translation_notes()
+        self.assertEqual(1, len(notes))
+        self.assertIn("execution_hint and precision_threshold are dropped", notes[0])
+        self.assertEqual([], take_translation_notes())
+
+    def test_cardinality_with_a_script_or_missing_value_is_not_translated(self):
+        take_translation_notes()
+        with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+            result = _convert_aggregations_to_facets({"a": {"cardinality": {"field": "f", "missing": "x"}}})
+        self.assertEqual({}, result)
+        self.assertEqual([], take_translation_notes())
+
+    def test_converted_md_states_the_cardinality_limit(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "operations": [{"name": "agents", "operation-type": "search",
+                           "body": {"size": 0, "aggs": {"a": {"cardinality": {"field": "agent.name"}}}}}],
+                           "test_procedures": []}, f)
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "CONVERTED.md")) as f:
+                text = f.read()
+            with open(os.path.join(dst, "workload.json")) as f:
+                body = json.load(f)["operations"][0]["body"]
+        self.assertEqual("hll(agent_name)", body["facet"]["a"])
+        self.assertIn("cardinality is written as hll(<field>)", text)
+
+
+class TestQueryString(unittest.TestCase):
+    def test_a_query_string_keeps_its_text_and_searches_every_field_for_a_bare_term(self):
+        body = translate_to_solr_json_dsl({"query": {"query_string": {"query": "message: monkey jackal bear"}}})
+        self.assertEqual("(message: monkey jackal bear)", body["query"])
+        self.assertEqual("_text_", body["params"]["df"])
+
+    def test_a_query_string_inside_a_bool_is_one_required_clause(self):
+        body = translate_to_solr_json_dsl({"query": {"bool": {"must": [
+            {"term": {"process.name": "kernel"}},
+            {"query_string": {"query": "message: monkey jackal bear"}}]}}})
+        self.assertEqual("+(process_name:kernel) +((message: monkey jackal bear))", body["query"])
+        self.assertEqual("_text_", body["params"]["df"])
+
+    def test_a_request_without_a_query_string_gets_no_default_field(self):
+        self.assertNotIn("params", translate_to_solr_json_dsl({"query": {"match": {"message": "monkey"}}}))
+
+    def test_a_setting_that_changes_the_answer_is_not_translated(self):
+        for conf in ({"query": "a b", "default_operator": "AND"}, {"query": "a", "fields": ["message"]},
+                     {"query": "agent.name:x"}, {"query": "a", "default_field": "message"}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual("*:*", translate_to_solr_json_dsl({"query": {"query_string": conf}})["query"])
+
+
+class TestCollapse(unittest.TestCase):
+    def test_collapse_becomes_grouping_on_the_field(self):
+        body = translate_to_solr_json_dsl({"query": {"match_all": {}}, "collapse": {"field": "host.name"}, "size": 10})
+        self.assertEqual({"group": "true", "group.field": "host_name"}, body["params"])
+        self.assertEqual(10, body["limit"])
+
+    def test_a_request_without_collapse_is_not_grouped(self):
+        self.assertNotIn("params", translate_to_solr_json_dsl({"query": {"match_all": {}}}))
+
+    def test_a_collapse_with_inner_hits_is_not_translated_and_says_so(self):
+        with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+            body = translate_to_solr_json_dsl({"query": {"match_all": {}}, "collapse": {"field": "f", "inner_hits": {"name": "x"}}})
+        self.assertNotIn("params", body)
+
+    def test_in_strict_mode_a_collapse_with_inner_hits_leaves_the_operation_out(self):
+        from solrorbit.conversion.query import UntranslatableError
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl({"query": {"match_all": {}}, "collapse": {"field": "f", "inner_hits": {"name": "x"}}}, strict=True)
+
+
+class TestCompositeAggregation(unittest.TestCase):
+    def _agg(self, sources, **extra):
+        return {"logs": dict({"composite": dict({"sources": sources}, **extra)})}
+
+    def test_terms_sources_become_nested_terms_facets_in_their_order(self):
+        aggs = self._agg([{"process_name": {"terms": {"field": "process.name", "order": "desc"}}},
+                          {"cloud_region": {"terms": {"field": "cloud.region"}}}])
+        self.assertEqual({"type": "terms", "field": "process_name", "sort": "index desc", "limit": 10,
+                          "facet": {"cloud_region": {"type": "terms", "field": "cloud_region", "sort": "index asc", "limit": 10}}},
+                         _convert_aggregations_to_facets(aggs)["logs"])
+
+    def test_three_sources_nest_three_deep_and_size_is_the_limit_of_every_level(self):
+        aggs = self._agg([{"a": {"terms": {"field": "x"}}}, {"b": {"terms": {"field": "y"}}}, {"c": {"terms": {"field": "z"}}}], size=5)
+        facet = _convert_aggregations_to_facets(aggs)["logs"]
+        self.assertEqual(["x", "y", "z"], [facet["field"], facet["facet"]["b"]["field"], facet["facet"]["b"]["facet"]["c"]["field"]])
+        self.assertEqual({5}, {facet["limit"], facet["facet"]["b"]["limit"], facet["facet"]["b"]["facet"]["c"]["limit"]})
+
+    def test_sub_aggregations_go_on_the_innermost_level(self):
+        aggs = self._agg([{"a": {"terms": {"field": "x"}}}, {"b": {"terms": {"field": "y"}}}])
+        aggs["logs"]["aggs"] = {"total": {"sum": {"field": "n"}}}
+        self.assertEqual({"total": "sum(n)"}, _convert_aggregations_to_facets(aggs)["logs"]["facet"]["b"]["facet"])
+
+    def test_a_single_date_histogram_source_is_the_date_histogram_facet(self):
+        dh = {"field": "dropoff_datetime", "calendar_interval": "day"}
+        query = {"range": {"dropoff_datetime": {"gte": "2015-01-01T00:00:00", "lt": "2015-01-05T00:00:00"}}}
+        composite = _convert_aggregations_to_facets(self._agg([{"date": {"date_histogram": dh}}]), query)["logs"]
+        self.assertEqual(_convert_aggregations_to_facets({"logs": {"date_histogram": dh}}, query)["logs"], composite)
+        self.assertEqual("range", composite["type"])
+
+    def test_settings_that_change_the_tuples_are_not_translated(self):
+        for aggs in (self._agg([{"a": {"terms": {"field": "x", "missing_bucket": True}}}]),
+                     self._agg([{"a": {"terms": {"field": "x"}}}], after={"a": "q"}),
+                     self._agg([{"a": {"histogram": {"field": "x", "interval": 5}}}]),
+                     self._agg([{"a": {"terms": {"field": "x", "order": "sideways"}}}]),
+                     self._agg([{"a": {"terms": {"field": "x"}}}, {"a": {"terms": {"field": "y"}}}])):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual({}, _convert_aggregations_to_facets(aggs))
+
+
+class TestMultiTermsAggregation(unittest.TestCase):
+    def _facet(self, conf, **extra):
+        return _convert_aggregations_to_facets({"m": dict({"multi_terms": conf}, **extra)})
+
+    def test_outer_levels_are_unlimited_and_the_last_is_limited_to_size(self):
+        facet = self._facet({"terms": [{"field": "process.name"}, {"field": "cloud.region"}, {"field": "host.name"}], "size": 5})["m"]
+        self.assertEqual({"type": "terms", "field": "process_name", "sort": "count desc", "limit": -1,
+                          "facet": {"t1": {"type": "terms", "field": "cloud_region", "sort": "count desc", "limit": -1,
+                                           "facet": {"t2": {"type": "terms", "field": "host_name", "sort": "count desc", "limit": 5}}}}},
+                         facet)
+
+    def test_size_defaults_to_ten_as_in_opensearch(self):
+        facet = self._facet({"terms": [{"field": "a"}, {"field": "b"}]})["m"]
+        self.assertEqual(10, facet["facet"]["t1"]["limit"])
+
+    def test_sub_aggregations_go_on_the_last_level(self):
+        facet = self._facet({"terms": [{"field": "a"}, {"field": "b"}]}, aggs={"s": {"sum": {"field": "n"}}})["m"]
+        self.assertEqual({"s": "sum(n)"}, facet["facet"]["t1"]["facet"])
+
+    def test_settings_that_change_the_tuples_are_not_translated(self):
+        for conf in ({"terms": [{"field": "a"}, {"field": "b"}], "order": {"_key": "asc"}},
+                     {"terms": [{"field": "a"}, {"field": "b", "missing": "x"}]},
+                     {"terms": [{"field": "a"}, {"field": "b"}], "min_doc_count": 5},
+                     {"terms": [{"field": "a"}]}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual({}, self._facet(conf))
+
+
+class TestIndexNameParameter(unittest.TestCase):
+    def _convert(self, files):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "operations": [], "test_procedures": []}, f)
+            for name, text in files.items():
+                with open(os.path.join(src, name), "w") as f:
+                    f.write(text)
+            result = convert_opensearch_workload(src, dst)
+            out = {}
+            for name in files:
+                with open(os.path.join(dst, name)) as f:
+                    out[name] = f.read()
+            with open(os.path.join(dst, "CONVERTED.md")) as f:
+                out["CONVERTED.md"] = f.read()
+            return out, result
+
+    def test_the_parameter_is_renamed_in_json_and_markdown(self):
+        out, _ = self._convert({"setup.json": '{% with index_name="big5" %}{"collection": "{{ index_name | default(\'big5\') }}"}{% endwith %}',
+                                "README.md": "* `index_name` (default: big5)"})
+        self.assertEqual('{% with collection_name="big5" %}{"collection": "{{ collection_name | default(\'big5\') }}"}{% endwith %}', out["setup.json"])
+        self.assertEqual("* `collection_name` (default: big5)", out["README.md"])
+        self.assertIn("renamed collection_name", out["CONVERTED.md"])
+
+    def test_a_longer_name_that_contains_it_is_left_alone(self):
+        out, _ = self._convert({"setup.json": '{"a": "{{ my_index_name }}", "b": "{{ index_name_prefix }}", "c": "{{ index_name }}"}'})
+        self.assertEqual('{"a": "{{ my_index_name }}", "b": "{{ index_name_prefix }}", "c": "{{ collection_name }}"}', out["setup.json"])
+
+    def test_a_python_file_that_mentions_it_is_reported_and_not_rewritten(self):
+        out, _ = self._convert({"workload.py": "def f(params):\n    return params['index_name']\n"})
+        self.assertEqual("def f(params):\n    return params['index_name']\n", out["workload.py"])
+        self.assertIn("workload.py mentions index_name", out["CONVERTED.md"])
+
+
+class TestPercentilesAndExtendedStats(unittest.TestCase):
+    def setUp(self):
+        take_translation_notes()
+
+    def test_percentiles_default_to_opensearchs_seven_and_keep_their_order(self):
+        facets = _convert_aggregations_to_facets({"p": {"percentiles": {"field": "metrics.size"}}})
+        self.assertEqual("percentile(metrics_size,1,5,25,50,75,95,99)", facets["p"])
+        facets = _convert_aggregations_to_facets({"p": {"percentiles": {"field": "f", "percents": [99.9, 50]}}})
+        self.assertEqual("percentile(f,99.9,50)", facets["p"])
+        self.assertTrue(any("t-digest" in n for n in take_translation_notes()))
+
+    def test_percentiles_with_other_settings_are_not_translated(self):
+        for conf in ({"field": "f", "keyed": False}, {"field": "f", "tdigest": {"compression": 200}}, {"field": "f", "percents": []},
+                     {"field": "f", "percents": [101]}, {"percents": [50]}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual({}, _convert_aggregations_to_facets({"p": {"percentiles": conf}}), conf)
+
+    def test_extended_stats_is_eight_function_facets_and_the_note_names_the_variance(self):
+        facets = _convert_aggregations_to_facets({"e": {"extended_stats": {"field": "metrics.size"}}})
+        self.assertEqual({"e_count": "countvals(metrics_size)", "e_min": "min(metrics_size)", "e_max": "max(metrics_size)",
+                          "e_avg": "avg(metrics_size)", "e_sum": "sum(metrics_size)", "e_sumsq": "sumsq(metrics_size)",
+                          "e_variance": "variance(metrics_size)", "e_stddev": "stddev(metrics_size)"}, facets)
+        self.assertTrue(any("variance_sampling" in n for n in take_translation_notes()))
+
+    def test_extended_stats_with_sigma_is_not_translated_and_a_clash_of_names_is_an_error(self):
+        with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+            self.assertEqual({}, _convert_aggregations_to_facets({"e": {"extended_stats": {"field": "f", "sigma": 3}}}))
+        with self.assertRaises(ValueError):
+            _convert_aggregations_to_facets({"e": {"extended_stats": {"field": "f"}}, "e_min": {"min": {"field": "f"}}})
+
+
+class TestFilterGlobalAndPostFilter(unittest.TestCase):
+    def test_a_filter_aggregation_is_a_query_facet_with_its_sub_aggregations(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"a": {"filter": {"term": {"cloud.region": "us-east-1"}},
+                                                                    "aggs": {"m": {"avg": {"field": "metrics.size"}}}}}})
+        self.assertEqual({"type": "query", "q": "cloud_region:us\\-east\\-1", "facet": {"m": "avg(metrics_size)"}}, body["facet"]["a"])
+
+    def test_filters_become_one_query_facet_per_name(self):
+        body = translate_to_solr_json_dsl({"size": 0, "aggs": {"a": {"filters": {"filters": {
+            "east": {"term": {"cloud.region": "us-east-1"}}, "west": {"term": {"cloud.region": "us-west-2"}}}}}}})
+        self.assertEqual({"a_east": {"type": "query", "q": "cloud_region:us\\-east\\-1"},
+                          "a_west": {"type": "query", "q": "cloud_region:us\\-west\\-2"}}, body["facet"])
+
+    def test_anonymous_filters_and_other_bucket_are_not_translated(self):
+        for conf in ({"filters": [{"term": {"a": "b"}}]}, {"filters": {"x": {"term": {"a": "b"}}}, "other_bucket": True}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertNotIn("facet", translate_to_solr_json_dsl({"aggs": {"a": {"filters": conf}}}))
+
+    def test_a_global_aggregation_leaves_the_query_and_its_filters_through_a_tag(self):
+        body = translate_to_solr_json_dsl({"query": {"bool": {"must": {"match": {"message": "monkey"}}, "filter": {"term": {"process.name": "kernel"}}}},
+                                           "aggs": {"all": {"global": {}, "aggs": {"t": {"avg": {"field": "metrics.size"}}}}}})
+        self.assertTrue(body["query"].startswith("{!tag=q}"))
+        self.assertEqual(["{!tag=q}process_name:kernel"], body["filter"])
+        self.assertEqual({"type": "query", "q": "*:*", "domain": {"excludeTags": ["q", "pf"]}, "facet": {"t": "avg(metrics_size)"}}, body["facet"]["all"])
+
+    def test_a_request_without_global_is_not_tagged(self):
+        body = translate_to_solr_json_dsl({"query": {"match": {"message": "monkey"}}, "aggs": {"t": {"avg": {"field": "metrics.size"}}}})
+        self.assertEqual("message:monkey", body["query"])
+
+    def test_a_post_filter_narrows_the_hits_and_not_the_aggregations(self):
+        body = translate_to_solr_json_dsl({"query": {"match": {"message": "monkey"}}, "post_filter": {"term": {"cloud.region": "sa-east-1"}},
+                                           "aggs": {"by": {"terms": {"field": "cloud.region"}}, "m": {"avg": {"field": "metrics.size"}}}})
+        self.assertEqual(["{!tag=pf}cloud_region:sa\\-east\\-1"], body["filter"])
+        self.assertEqual({"excludeTags": ["pf"]}, body["facet"]["by"]["domain"])
+        self.assertEqual({"type": "query", "q": "*:*", "domain": {"excludeTags": ["pf"]}, "facet": {"value": "avg(metrics_size)"}}, body["facet"]["m"])
+
+    def test_a_post_filter_without_aggregations_is_just_a_tagged_filter(self):
+        body = translate_to_solr_json_dsl({"query": {"match_all": {}}, "post_filter": {"term": {"a": "b"}}})
+        self.assertEqual(["{!tag=pf}a:b"], body["filter"])
+        self.assertNotIn("facet", body)
+
+
+class TestSpanIntervalsMinScoreAdjacency(unittest.TestCase):
+    NEAR = {"span_near": {"clauses": [{"span_term": {"message": "monkey"}}, {"span_term": {"message": "jackal"}}], "slop": 10, "in_order": False}}
+
+    def test_span_near_is_an_xmlparser_clause_in_a_nested_query(self):
+        body = translate_to_solr_json_dsl({"query": self.NEAR})
+        self.assertEqual("_query_:\"{!xmlparser}<SpanNear slop='10' inOrder='false'><SpanTerm fieldName='message'>monkey</SpanTerm>"
+                         "<SpanTerm fieldName='message'>jackal</SpanTerm></SpanNear>\"", body["query"])
+
+    def test_in_order_defaults_to_true_and_nested_span_near_is_carried(self):
+        inner = {"span_near": {"clauses": [{"span_term": {"a": "x"}}, {"span_term": {"a": "y"}}], "slop": 0}}
+        body = translate_to_solr_json_dsl({"query": {"span_near": {"clauses": [inner, {"span_term": {"a": "z"}}], "slop": 2}}})
+        self.assertIn("<SpanNear slop='2' inOrder='true'><SpanNear slop='0' inOrder='true'>", body["query"])
+
+    def test_a_span_clause_that_is_not_carried_is_not_translated(self):
+        for node in ({"span_near": {"clauses": [{"span_term": {"a": "x"}}, {"span_first": {}}], "slop": 1}},
+                     {"span_near": {"clauses": [{"span_term": {"a": "x"}}, {"span_term": {"a": "y"}}], "slop": -1}},
+                     {"span_near": {"clauses": [{"span_term": {"a": "x"}}], "slop": 1}},
+                     {"span_near": {"clauses": [{"span_term": {"a": "x"}}, {"span_term": {"a": "y"}}], "slop": 1, "boost": 2}}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual("*:*", translate_to_solr_json_dsl({"query": node})["query"], node)
+
+    def test_intervals_keeps_its_json_in_a_nested_query_with_the_field_as_df(self):
+        spec = {"all_of": {"ordered": True, "intervals": [{"match": {"query": "monkey"}}, {"match": {"query": "rabbit"}}]}}
+        body = translate_to_solr_json_dsl({"query": {"intervals": {"message": spec}}})
+        self.assertTrue(body["query"].startswith('_query_:"{!intervals df=message}{\\"all_of\\":{\\"ordered\\":true,'), body["query"])
+
+    def test_an_intervals_rule_that_was_not_compared_is_not_translated(self):
+        for spec in ({"prefix": {"prefix": "mon"}}, {"any_of": {"intervals": [{"match": {"query": "a"}}]}},
+                     {"match": {"query": "a", "analyzer": "keyword"}}, {"all_of": {"intervals": [{"match": {"query": "a"}}], "filter": {}}}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual("*:*", translate_to_solr_json_dsl({"query": {"intervals": {"message": spec}}})["query"], spec)
+
+    def test_min_score_is_a_filter_on_the_score_of_the_query(self):
+        body = translate_to_solr_json_dsl({"min_score": 0.5, "query": {"match": {"message": "monkey"}}})
+        self.assertEqual(["{!frange l=0.5}query($q)"], body["filter"])
+
+    def test_a_request_without_min_score_gets_no_score_filter(self):
+        self.assertNotIn("filter", translate_to_solr_json_dsl({"query": {"match": {"message": "monkey"}}}))
+
+    def test_adjacency_matrix_is_one_facet_per_filter_and_one_per_sorted_pair(self):
+        filters = {"west": {"term": {"cloud.region": "us-west-2"}}, "east": {"term": {"cloud.region": "us-east-1"}},
+                   "kernel": {"term": {"process.name": "kernel"}}}
+        facets = translate_to_solr_json_dsl({"size": 0, "aggs": {"a": {"adjacency_matrix": {"filters": filters}}}})["facet"]
+        self.assertEqual(["a_east", "a_east&kernel", "a_east&west", "a_kernel", "a_kernel&west", "a_west"], sorted(facets))
+        self.assertEqual("(cloud_region:us\\-east\\-1) AND (process_name:kernel)", facets["a_east&kernel"]["q"])
+
+    def test_adjacency_matrix_with_a_separator_or_one_filter_is_not_translated(self):
+        for conf in ({"filters": {"a": {"term": {"x": "y"}}, "b": {"term": {"x": "z"}}}, "separator": "|"}, {"filters": {"a": {"term": {"x": "y"}}}}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertNotIn("facet", translate_to_solr_json_dsl({"aggs": {"a": {"adjacency_matrix": conf}}}))
+
+
+class TestSignificantSubAggregations(unittest.TestCase):
+    def test_a_sub_aggregation_sits_beside_relatedness_under_each_term(self):
+        body = translate_to_solr_json_dsl({"size": 0, "query": {"match": {"cloud.region": "x"}}, "aggs": {
+            "s": {"significant_terms": {"field": "host.name", "size": 10}, "aggs": {"avg_size": {"avg": {"field": "metrics.size"}}}}}})
+        self.assertEqual({"relatedness": "relatedness($fore,$back)", "avg_size": "avg(metrics_size)"}, body["facet"]["s"]["facet"])
+        self.assertEqual("relatedness desc", body["facet"]["s"]["sort"])
+
+
+class TestPercentileRanksAndMatrixStats(unittest.TestCase):
+    def setUp(self):
+        take_translation_notes()
+
+    def test_percentile_ranks_are_exact_counts_and_the_note_says_who_divides(self):
+        facets = _convert_aggregations_to_facets({"r": {"percentile_ranks": {"field": "metrics.size", "values": [100, 500, 1000]}}})
+        self.assertEqual({"r_count": "countvals(metrics_size)",
+                          "r_le_100": {"type": "query", "q": "metrics_size:[* TO 100]"},
+                          "r_le_500": {"type": "query", "q": "metrics_size:[* TO 500]"},
+                          "r_le_1000": {"type": "query", "q": "metrics_size:[* TO 1000]"}}, facets)
+        self.assertTrue(any("100 * le / count" in n for n in take_translation_notes()))
+
+    def test_percentile_ranks_with_other_settings_are_not_translated(self):
+        for conf in ({"field": "f", "values": [1], "keyed": False}, {"field": "f", "values": []}, {"field": "f", "values": ["a"]},
+                     {"values": [1]}, {"field": "f", "values": [1], "tdigest": {"compression": 200}}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual({}, _convert_aggregations_to_facets({"r": {"percentile_ranks": conf}}), conf)
+
+    def test_matrix_stats_is_the_raw_sums_of_every_field_and_pair(self):
+        facets = _convert_aggregations_to_facets({"m": {"matrix_stats": {"fields": ["metrics.size", "metrics.tmin"]}}})
+        self.assertEqual("countvals(metrics_size)", facets["m_count"])
+        self.assertEqual("sum(metrics_size)", facets["m_sum_metrics_size"])
+        self.assertEqual("sum(mul(metrics_size,metrics_size))", facets["m_sum2_metrics_size"])
+        self.assertEqual("sum(mul(metrics_size,mul(metrics_size,metrics_size)))", facets["m_sum3_metrics_size"])
+        self.assertEqual("sum(mul(mul(metrics_tmin,metrics_tmin),mul(metrics_tmin,metrics_tmin)))", facets["m_sum4_metrics_tmin"])
+        self.assertEqual("sum(mul(metrics_size,metrics_tmin))", facets["m_sumprod_metrics_size_metrics_tmin"])
+        self.assertEqual(1 + 2 * 4 + 1, len(facets))
+        self.assertTrue(any("every document is assumed" in n for n in take_translation_notes()))
+
+    def test_matrix_stats_with_a_mode_or_no_fields_is_not_translated(self):
+        for conf in ({"fields": ["a", "b"], "mode": "max"}, {"fields": []}, {"fields": ["a", "a"]}, {}):
+            with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+                self.assertEqual({}, _convert_aggregations_to_facets({"m": {"matrix_stats": conf}}), conf)
+
+
+class TestPluginAndGrpcOperationsAreLeftOut(unittest.TestCase):
+    def _convert(self, op):
+        from solrorbit.conversion import workload_converter as wc
+        wc._excluded_operations.clear()
+        skipped = []
+        kept = _convert_operation(op, [], skipped, "", "")
+        return kept, skipped, wc._excluded_operations
+
+    def test_a_ppl_request_is_left_out_with_the_reason(self):
+        kept, skipped, excluded = self._convert({"name": "ppl-term", "operation-type": "raw-request", "path": "/_plugins/_ppl",
+                                                 "method": "POST", "body": {"query": "source = x | head 10"}})
+        self.assertFalse(kept)
+        self.assertEqual(1, len(skipped))
+        self.assertIn("PPL", excluded["ppl-term"])
+
+    def test_another_raw_request_is_kept(self):
+        kept, skipped, _ = self._convert({"name": "ping", "operation-type": "raw-request", "path": "/", "method": "GET"})
+        self.assertTrue(kept)
+        self.assertEqual([], skipped)
+
+    def test_a_grpc_operation_is_left_out_with_the_reason(self):
+        for op_type in ("proto-bulk", "proto-search"):
+            kept, _, excluded = self._convert({"name": "grpc-" + op_type, "operation-type": op_type})
+            self.assertFalse(kept, op_type)
+            self.assertIn("gRPC", excluded["grpc-" + op_type])
+
+
+class TestAProcedureWhoseTasksAreAllLeftOutGoesToo(unittest.TestCase):
+    def test_the_procedure_and_the_file_it_collected_disappear_and_the_workload_still_parses(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            os.makedirs(os.path.join(src, "test_procedures", "grpc"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                f.write('{"version": 2, "indices": [], "operations": [{"name": "match-all", "operation-type": "search", "body": {"query": {"match_all": {}}}},'
+                        '{"name": "grpc-match-all", "operation-type": "proto-search", "body": {}}],'
+                        ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}')
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{"name": "main", "default": true, "schedule": [{"operation": "match-all"}]},\n'
+                        '{"name": "grpc-main", "schedule": [{{ benchmark.collect(parts="grpc/grpc-schedule.json") }}]}')
+            with open(os.path.join(src, "test_procedures", "grpc", "grpc-schedule.json"), "w") as f:
+                f.write('{"operation": "grpc-match-all"}')
+            result = convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                text = f.read()
+            self.assertIn('"name": "main"', text)
+            self.assertNotIn("grpc-main", text)
+            self.assertFalse(os.path.exists(os.path.join(dst, "test_procedures", "grpc", "grpc-schedule.json")))
+            self.assertTrue(any("grpc-main" in i and "left out" in i for i in result["issues"]), result["issues"])
+            self.assertEqual("main", json.loads("[" + re.sub(r"\{\{.*?\}\}", "", text) + "]")[0]["name"])
+
+
+class TestFilesOfLeftOutOperationsAreNotCopied(unittest.TestCase):
+    """What only an operation that is left out uses (its definition, its query files, the procedure and the fragments that run it) is not written."""
+
+    def _convert(self):
+        base, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        src = os.path.join(base, "wl")
+        for sub in ("operations", "test_procedures/ppl", "test_procedures/grpc", "queries/ppl", "../common_operations"):
+            os.makedirs(os.path.join(src, *sub.split("/")))
+        files = {
+            "workload.json": '{"version": 2, "indices": [], "operations": [{{ benchmark.collect(parts="operations/*.json") }}],'
+                             ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
+            # the {% if %} inside a string keeps the file from being parsed as JSON, so it is converted as text
+            "operations/ppl.json": '{"name": "ppl-a", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST",'
+                                   ' "body": {"query": "source = c {% if x %}| head 1{% endif %}"}}',
+            "operations/default.json": '{"name": "match-all", "operation-type": "search", "body": {"query": {"match_all": {}}}},'
+                                       ' {"name": "grpc-a", "operation-type": "proto-search", "body": {}}',
+            "test_procedures/default.json": '{"name": "main", "default": true, "schedule": [{{ benchmark.collect(parts="../../common_operations/setup.json") }},'
+                                            ' {"operation": "match-all"}]},\n'
+                                            '{"name": "ppl-main", "schedule": [{{ benchmark.collect(parts="../../common_operations/setup.json") }},'
+                                            ' {{ benchmark.collect(parts="ppl/ppl-schedule.json") }}]},\n'
+                                            '{"name": "grpc-main", "schedule": [{{ benchmark.collect(parts="../../common_operations/grpc-setup.json") }},'
+                                            ' {{ benchmark.collect(parts="grpc/grpc-schedule.json") }}]}',
+            "test_procedures/grpc/grpc-schedule.json": '{"operation": "grpc-a"}',
+            "test_procedures/ppl/ppl-schedule.json": '{"operation": "ppl-a"}',
+            "queries/ppl/a.ppl": "source = c | head 1",
+            "queries/b.json": '{"rows": [1]}',
+        }
+        for rel, text in files.items():
+            with open(os.path.join(src, rel), "w") as f:
+                f.write(text)
+        with open(os.path.join(base, "common_operations", "setup.json"), "w") as f:
+            f.write('{"operation": "match-all"}')
+        with open(os.path.join(base, "common_operations", "grpc-setup.json"), "w") as f:
+            f.write('{"operation": "match-all"}')   # a step that is not gRPC, so the file is not emptied: only the dropped procedure collects it
+        result = convert_opensearch_workload(src, dst)
+        return dst, result
+
+    def test_a_ppl_definition_kept_as_text_goes_with_its_file_and_its_query_files(self):
+        dst, result = self._convert()
+        self.assertFalse(os.path.exists(os.path.join(dst, "operations", "ppl.json")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "queries", "ppl")))
+        self.assertTrue(os.path.exists(os.path.join(dst, "queries", "b.json")))
+        self.assertTrue(any("ppl-a" in i and "removed" in i for i in result["issues"]), result["issues"])
+
+    def test_the_folder_of_a_schedule_that_was_left_out_does_not_stay_empty(self):
+        dst, _ = self._convert()
+        self.assertFalse(os.path.exists(os.path.join(dst, "test_procedures", "ppl")))
+
+    def test_a_shared_fragment_only_a_dropped_procedure_collected_goes_and_one_that_is_still_collected_stays(self):
+        dst, result = self._convert()
+        self.assertFalse(os.path.exists(os.path.join(dst, "common_operations", "grpc-setup.json")))
+        self.assertTrue(os.path.exists(os.path.join(dst, "common_operations", "setup.json")))
+        self.assertTrue(any("grpc-setup.json" in i and "only a procedure that was left out" in i for i in result["issues"]), result["issues"])
+        with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+            text = f.read()
+        self.assertIn('"name": "main"', text)
+        self.assertNotIn("ppl-main", text)
+        self.assertNotIn("grpc-main", text)
+
+
+class TestOrphanRemovalStaysInsideTheOutput(unittest.TestCase):
+    def test_a_collect_path_that_leaves_the_output_is_not_removed(self):
+        from solrorbit.conversion import workload_converter as wc
+        base = tempfile.mkdtemp()
+        out = os.path.join(base, "out")
+        os.makedirs(os.path.join(out, "test_procedures"))
+        outside = os.path.join(base, "keep.json")
+        with open(outside, "w") as f:
+            f.write("{}")
+        issues = []
+        # a procedure that was dropped collected "../../keep.json", which from out/test_procedures is a file outside the output
+        wc._remove_orphaned_fragments(out, [(os.path.join(out, "test_procedures"), "../../keep.json")], issues)
+        self.assertTrue(os.path.exists(outside))
+        self.assertEqual([], issues)
+
+    def test_a_fragment_that_a_fragment_inside_the_output_points_outside_with_is_not_removed(self):
+        from solrorbit.conversion import workload_converter as wc
+        base = tempfile.mkdtemp()
+        out = os.path.join(base, "out")
+        os.makedirs(os.path.join(out, "common_operations"))
+        outside = os.path.join(base, "keep.json")
+        with open(outside, "w") as f:
+            f.write("{}")
+        inner = os.path.join(out, "common_operations", "setup.json")
+        with open(inner, "w") as f:
+            f.write('{{ benchmark.collect(parts="../../keep.json") }}')
+        issues = []
+        wc._remove_orphaned_fragments(out, [(os.path.join(out, "test_procedures"), "../common_operations/setup.json")], issues)
+        self.assertTrue(os.path.exists(outside))
+        self.assertFalse(os.path.exists(inner))     # the fragment inside the output is still removed
+
+    def test_a_link_in_the_output_is_not_followed(self):
+        from solrorbit.conversion import workload_converter as wc
+        out, other = tempfile.mkdtemp(), tempfile.mkdtemp()
+        target = os.path.join(other, "t.json")
+        with open(target, "w") as f:
+            f.write("{}")
+        link = os.path.join(out, "l.json")
+        os.symlink(target, link)
+        real = os.path.join(out, "r.json")
+        with open(real, "w") as f:
+            f.write("{}")
+        self.assertFalse(wc._fragment_inside(out, link))
+        self.assertFalse(wc._fragment_inside(out, target))
+        self.assertTrue(wc._fragment_inside(out, real))
+
+
+class TestSearchBodiesNothingNamesAreNotCopied(unittest.TestCase):
+    def _convert(self, extra):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "queries"))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write('{"version": 2, "indices": [], "operations": [{"name": "match-all", "operation-type": "search",'
+                    ' "body": {"query": {"match_all": {}}}}], "test_procedures": [{"name": "p", "schedule": [{"operation": "match-all"}]}]}')
+        for rel, text in {"queries/unused.json": '{"query": {"term": {"a": "b"}}}', "queries/used.json": '{"query": {"term": {"a": "c"}}}',
+                          "queries/data.json": '{"rows": [1, 2]}', **extra}.items():
+            with open(os.path.join(src, rel), "w") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        return dst
+
+    def test_a_search_body_that_nothing_names_is_left_behind(self):
+        dst = self._convert({"params.py": "# no mention of a query file here\n"})
+        self.assertFalse(os.path.exists(os.path.join(dst, "queries", "unused.json")))
+
+    def test_one_a_param_source_names_is_copied(self):
+        dst = self._convert({"params.py": "path = 'queries/used.json'\n"})
+        self.assertTrue(os.path.exists(os.path.join(dst, "queries", "used.json")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "queries", "unused.json")))
+
+    def test_a_json_file_that_is_not_a_search_body_is_copied(self):
+        dst = self._convert({})
+        self.assertTrue(os.path.exists(os.path.join(dst, "queries", "data.json")))
+
+
+class TestTheIndexBodyThatIsATemplate(unittest.TestCase):
+    """An index whose body file is named by a template still gets the path of its config set: without it nothing uploads the config set."""
+
+    def _convert(self, body):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "index.json"), "w") as f:
+            json.dump({"mappings": {"properties": {"a": {"type": "keyword"}}}}, f)
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write('{"name": "p", "default": true, "schedule": []}')
+        with open(os.path.join(src, "workload.json"), "w") as f:      # benchmark.collect, as in big5, makes the conversion work on the text
+            f.write('{"version": 2, "indices": [{"name": "c", "body": "%s"}], "operations": [],'
+                    ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}' % body)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return f.read()
+
+    def test_a_plain_file_name_becomes_the_config_set_path(self):
+        self.assertIn('"configset-path": "configsets/c"', self._convert("index.json"))
+
+    def test_a_template_that_names_the_file_becomes_the_config_set_path_too(self):
+        text = self._convert("{{ index_body | default('index.json') }}")
+        self.assertIn('"configset-path": "configsets/c"', text)
+        self.assertNotIn("index_body", text)
 
 
 class TestCalendarIntervalToSolrGap(unittest.TestCase):
@@ -813,19 +1407,19 @@ class TestDateHistogramFacetBounds(unittest.TestCase):
     def test_range_on_another_field_is_not_used(self):
         clause = {"range": {"fare_amount": {"gte": 1, "lt": 5}}}
         facet = self._facet({"field": "dropoff_datetime", "calendar_interval": "month"}, clause)
-        self.assertEqual("REPLACE_WITH_START", facet["start"])
+        self.assertIn("date_range_start", facet["start"])
 
-    def test_no_range_leaves_a_placeholder_and_says_so(self):
+    def test_no_range_names_workload_parameters_and_says_so(self):
         with self.assertLogs("solrorbit.conversion.query", level="WARNING") as log:
             facet = self._facet({"field": "dropoff_datetime", "calendar_interval": "month"}, {"match_all": {}})
-        self.assertEqual("REPLACE_WITH_START", facet["start"])
-        self.assertEqual("REPLACE_WITH_END", facet["end"])
+        self.assertEqual("{{ date_range_start | default('REPLACE_WITH_START') }}", facet["start"])
+        self.assertEqual("{{ date_range_end | default('REPLACE_WITH_END') }}", facet["end"])
         self.assertTrue(any("dropoffs_over_time" in msg for msg in log.output))
 
     def test_date_math_bounds_are_not_taken_as_dates(self):
         facet = self._facet({"field": "dropoff_datetime", "calendar_interval": "month"},
                             self._range(gte="now-30d", lt="now"))
-        self.assertEqual("REPLACE_WITH_START", facet["start"])
+        self.assertIn("date_range_start", facet["start"])
 
 
 class TestDateHistogramTimeZoneAndStats(unittest.TestCase):
@@ -1005,6 +1599,60 @@ class TestHistogramBounds(unittest.TestCase):
         self.assertEqual(("2015-01-01T00:00:00Z", "2016-01-01T00:00:00Z"), (facet["start"], facet["end"]))
 
 
+class TestDocumentsWithObjects(unittest.TestCase):
+    """A mapping with objects means nested documents: the config set renames the dots that /update/json/docs puts in the names
+    of the leaves it flattens, and the bulk-index operation names that handler."""
+
+    def _convert(self, properties):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "index.json"), "w") as f:
+                json.dump({"mappings": {"properties": properties}}, f)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": "w", "body": "index.json"}],
+                           "operations": [{"name": "index-append", "operation-type": "bulk", "bulk-size": 500},
+                                          {"name": "match-all", "operation-type": "search", "body": {"query": {"match_all": {}}}}],
+                           "test_procedures": []}, f)
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "workload.json")) as f:
+                operations = {op["name"]: op for op in json.load(f)["operations"]}
+            with open(os.path.join(dst, "configsets", "w", "solrconfig.xml")) as f:
+                return operations, f.read()
+
+    def test_a_mapping_with_objects_gets_the_chain_and_the_handler(self):
+        operations, solrconfig = self._convert({"aws": {"properties": {"region": {"type": "keyword"}}}})
+        self.assertEqual("update/json/docs", operations["index-append"]["update-handler"])
+        self.assertIn("FieldNameMutatingUpdateProcessorFactory", solrconfig)
+        self.assertNotIn("update-handler", operations["match-all"])
+
+    def test_a_flat_mapping_is_left_alone(self):
+        operations, solrconfig = self._convert({"name": {"type": "keyword"}})
+        self.assertNotIn("update-handler", operations["index-append"])
+        self.assertNotIn("FieldNameMutatingUpdateProcessorFactory", solrconfig)
+
+    def test_an_object_without_properties_counts_too(self):
+        operations, _ = self._convert({"host": {"type": "object"}})
+        self.assertEqual("update/json/docs", operations["index-append"]["update-handler"])
+
+
+class TestMultiValuedFieldsOfAWorkload(unittest.TestCase):
+    """big5's `tags` is an array in every document: its schema field must take one."""
+
+    def _schema(self, collection):
+        from solrorbit.conversion.workload_converter import _generate_configset
+        with tempfile.TemporaryDirectory() as out:
+            _generate_configset(collection, {"tags": {"type": "keyword"}, "other": {"type": "keyword"}}, out)
+            with open(os.path.join(out, "configsets", collection, "schema.xml")) as f:
+                return f.read()
+
+    def test_tags_of_big5_is_multivalued(self):
+        schema = self._schema("big5")
+        self.assertRegex(schema, r'<field name="tags" [^>]*multiValued="true"')
+        self.assertNotRegex(schema, r'<field name="other" [^>]*multiValued')
+
+    def test_another_collection_is_left_alone(self):
+        self.assertNotIn("multiValued", self._schema("geonames").split("<uniqueKey>")[0].split("Workload fields")[1])
+
+
 class TestMergeWaitConversion(unittest.TestCase):
     """Tests for OpenSearch's index-stats merge wait becoming Solr's wait-for-merges."""
 
@@ -1098,6 +1746,46 @@ class TestMergeWaitConversion(unittest.TestCase):
     }
 }"""
         self.assertEqual(raw, _convert_merge_wait_text(raw))
+
+    def test_a_condition_on_the_distribution_version_takes_the_branch_of_the_newest_opensearch(self):
+        """big5 writes date_histogram as `interval` or `calendar_interval` by version; with the block in, the fragment is not JSON."""
+        from solrorbit.conversion.workload_converter import _resolve_version_conditions
+        version = "distribution_version.split('.') | map('int') | list"
+        text = ('{"field": "@timestamp",\n'
+                '{% if ' + version + ' < "6.0.0".split(\'.\') | map(\'int\') | list or ' + version
+                + ' >= "7.0.0".split(\'.\') | map(\'int\') | list %}\n"calendar_interval": "hour"\n'
+                '{% else %}\n"interval": "hour"\n{% endif %}}')
+        resolved = _resolve_version_conditions(text)
+        self.assertEqual({"field": "@timestamp", "calendar_interval": "hour"}, json.loads(resolved))
+
+    def test_a_block_that_is_not_about_the_version_or_holds_another_block_is_left_alone(self):
+        from solrorbit.conversion.workload_converter import _resolve_version_conditions
+        for text in ("{% if use_zstd %}a{% else %}b{% endif %}",
+                     "{% if distribution_version == '1' %}{% if x %}a{% endif %}{% endif %}"):
+            self.assertEqual(text, _resolve_version_conditions(text))
+
+    def test_a_fragment_in_a_folder_of_test_procedures_is_converted_and_written(self):
+        """A schedule that benchmark.collect names from test_procedures/common/ was dropped, so the procedure that
+        collects it kept a comma and the workload did not load."""
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            os.makedirs(os.path.join(src, "test_procedures", "common"))
+            os.makedirs(os.path.join(src, "operations", "more"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                f.write('{"indices": [], "operations": [{{ benchmark.collect(parts="operations/*.json") }}],\n'
+                        ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}')
+            with open(os.path.join(src, "operations", "default.json"), "w") as f:
+                f.write('{"name": "a", "operation-type": "search", "body": {"query": {"match_all": {}}}}')
+            with open(os.path.join(src, "operations", "more", "extra.json"), "w") as f:
+                f.write('{"name": "b", "operation-type": "refresh"}')
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{"name": "p", "schedule": [{{ benchmark.collect(parts="common/schedule.json") }}]}')
+            with open(os.path.join(src, "test_procedures", "common", "schedule.json"), "w") as f:
+                f.write('{"operation": "a", "clients": 1},\n{"operation": "refresh"}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "common", "schedule.json")) as f:
+                schedule = f.read()
+            self.assertIn('"operation": "a"', schedule)
+            self.assertTrue(os.path.isfile(os.path.join(dst, "operations", "more", "extra.json")))
 
     def test_conversion_of_an_external_fragment_end_to_end(self):
         """The merge wait reaches the output even from a fragment Jinja2 keeps unparseable."""
@@ -1438,7 +2126,7 @@ class TestSearchAfter(unittest.TestCase):
         wc._field_types.clear()
         wc._excluded_operations.clear()
         wc._setup.update(collection="c")
-        for field, kind in (("geonameid", "plong"), ("population", "plong"), ("name", "string"), ("n", "pint")):
+        for field, kind in (("geonameid", "plong"), ("population", "plong"), ("name", "string"), ("n", "pint"), ("ts", "pdate")):
             wc._field_types[("c", field)] = kind
 
     def _op(self, body):
@@ -1499,6 +2187,31 @@ class TestSearchAfter(unittest.TestCase):
         skipped = []
         self.assertFalse(_convert_operation(op, [], skipped, "", ""))
         self.assertIn("search_after", self.wc._excluded_operations["paged-after"])
+
+    def test_a_date_sort_carries_the_instant_in_milliseconds(self):
+        op, _ = self._op({"query": {"match_all": {}}, "sort": [{"ts": "asc"}], "search_after": ["2023-01-01T23:59:58.000Z"]})
+        self.assertEqual("ts asc,id asc", op["body"]["sort"])
+        self.assertEqual(self.wc._cursor_mark([1672617598000, "~"]), op["body"]["params"]["cursorMark"])
+        op, _ = self._op({"query": {"match_all": {}}, "sort": [{"ts": "desc"}], "search_after": [1672617598000]})
+        self.assertEqual(self.wc._cursor_mark([1672617598000, ""]), op["body"]["params"]["cursorMark"])
+
+    def test_an_operation_whose_collection_is_a_template_uses_the_workloads_collection(self):
+        op = {"name": "after", "operation-type": "search", "index": "__J_3__",
+              "body": {"query": {"match_all": {}}, "sort": [{"ts": "desc"}], "search_after": ["2023-01-01T23:59:58.000Z"]}}
+        self.assertTrue(_convert_operation(op, [], [], "", ""))
+        self.assertIn("cursorMark", op["body"]["params"])
+
+    def test_milliseconds_and_the_fraction_of_a_second_of_an_instant(self):
+        self.assertEqual(1672531200123, self.wc._cursor_value("pdate", "2023-01-01T00:00:00.123Z"))
+        self.assertEqual(1672531200100, self.wc._cursor_value("pdate", "2023-01-01T00:00:00.1Z"))
+        self.assertEqual(1672531200000, self.wc._cursor_value("pdate", "2023-01-01T00:00:00Z"))
+
+    def test_a_date_that_cannot_be_built_leaves_the_operation_out(self):
+        for value in ("2023-01-01T00:00:00", "2023-02-30T00:00:00Z", "1969-12-31T23:59:59Z", "yesterday"):
+            self.wc._excluded_operations.clear()
+            op = {"name": "after", "operation-type": "search", "body": {"query": {"match_all": {}}, "sort": [{"ts": "asc"}], "search_after": [value]}}
+            self.assertFalse(_convert_operation(op, [], [], "", ""), value)
+            self.assertIn("search_after", self.wc._excluded_operations["after"], value)
 
 
 class TestScrollConversion(unittest.TestCase):
@@ -2113,7 +2826,7 @@ class TestWhatStrictModeRefuses(unittest.TestCase):
 
     def test_a_body_key_that_is_not_carried_is_refused(self):
         from solrorbit.conversion.query import UntranslatableError
-        for key in ("post_filter", "collapse", "min_score", "from", "_source", "highlight", "terminate_after", "search_after"):
+        for key in ("collapse", "from", "_source", "highlight", "terminate_after", "search_after"):
             with self.assertRaises(UntranslatableError, msg=key):
                 self._strict({"query": {"match_all": {}}, "size": 10, key: {}})
 

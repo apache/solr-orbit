@@ -46,6 +46,7 @@ Operations can be defined inline in a schedule or in a top-level `"operations"` 
 | `collection` | (first collection in workload) | Target collection |
 | `corpora` | (all corpora) | Corpus name to index from |
 | `commit` | `false` | If `true`, issue a hard commit to Solr after each batch |
+| `update-handler` | `update` | The Solr update handler the batches are posted to. `update/json/docs` flattens a document that holds objects into one document (`aws.cloudwatch.log_stream`); the collection's update chain must rename the dots to the underscores of its schema, as the converter writes it |
 
 ### search
 

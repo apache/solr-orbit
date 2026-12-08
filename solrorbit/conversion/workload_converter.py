@@ -35,16 +35,17 @@ The converter:
 
 import ast
 import base64
+import fnmatch
 import json
 import logging
 import os
 import re
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import translate_to_solr_json_dsl
+from .query import take_translation_notes, translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,33 @@ def _parse_jinja_fragment(text: str, wrap_array: bool = False):
         raise ValueError(f"Cannot parse as JSON after Jinja2 substitution: {exc}") from exc
 
 
+# Solr Orbit has no OpenSearch distribution_version, and the branch an `{% if distribution_version ... %}` picks only chooses between
+# spellings of one OpenSearch parameter ("interval" before 7.0, "calendar_interval" from 7.0). The conversion keeps the branch of the
+# newest OpenSearch Benchmark is run against.
+_OPENSEARCH_VERSION = "3.10.0"
+_VERSION_IF = re.compile(
+    r"\{%-?\s*if\s+(?P<cond>(?:(?!%\}).)*?\bdistribution_version\b(?:(?!%\}).)*?)-?%\}(?P<then>.*?)"
+    r"(?:\{%-?\s*else\s*-?%\}(?P<other>.*?))?\{%-?\s*endif\s*-?%\}", re.S)
+
+
+def _resolve_version_conditions(text: str) -> str:
+    """*text* with every ``{% if distribution_version ... %}`` block replaced by the branch the newest OpenSearch takes.
+
+    A block that holds another Jinja2 block, or whose condition cannot be evaluated, is left as it is."""
+    import jinja2
+    environment = jinja2.Environment()
+
+    def pick(match):
+        if "{%" in match.group("then") or "{%" in (match.group("other") or ""):
+            return match.group(0)
+        try:
+            taken = environment.compile_expression(match.group("cond").strip())(distribution_version=_OPENSEARCH_VERSION)
+        except Exception:  # an expression that uses more than the version stays for the loader to render
+            return match.group(0)
+        return match.group("then") if taken else (match.group("other") or "")
+    return _VERSION_IF.sub(pick, text)
+
+
 def _serialise_jinja_fragment(data, tokens: list, wrap_array: bool = False) -> str:
     """
     Serialise *data* back to JSON and restore the Jinja2 tokens.
@@ -192,7 +220,7 @@ _OP_MAP = {
 }
 
 # Operation types solr-orbit has no runner for and no Solr counterpart to write one against
-_NO_RUNNER_OPS = {"produce-stream-message"}
+_NO_RUNNER_OPS = {"produce-stream-message", "proto-bulk", "proto-search"}
 
 # The snapshot operations: Solr backs a collection up to a backup repository that is declared in the node's own configuration
 # (solr.xml, with the paths it may use), so a benchmark cannot create one, and searchable snapshots have no counterpart at all
@@ -201,12 +229,22 @@ _SNAPSHOT_OPS = {"wait-for-snapshot-create", "restore-snapshot", "create-snapsho
 _SNAPSHOT_REASON = ("snapshots need a repository that Solr declares in the node's configuration (a backup repository), "
                     "which a benchmark cannot set up; searchable snapshots have no Solr counterpart")
 
+# A PPL operation is a search written in the piped query language of OpenSearch's SQL plugin and sent to /_plugins/_ppl: it would answer 404
+# on Solr. The nearest Solr thing is its SQL handler (/sql, a module that has to be enabled), another language that can say the simple
+# selections and groupings but not a bucket by date or by a CASE expression, so each query needs its own translation
+_PPL_REASON = ("it is a search in PPL, the piped query language of OpenSearch's SQL plugin (/_plugins/_ppl), which Solr does not have; "
+               "the nearest Solr form is its SQL handler (/sql, another language, a module to enable) and needs a translation per query")
+
 _AUTO_DATE_HISTOGRAM_REASON = ("auto_date_histogram picks its bucket interval from the matched data while the aggregation runs; Solr has no such "
                                "aggregation and a range facet takes the interval in the request, so a port would time a fixed-gap range "
                                "facet, not the operation")
 
 # put-settings: the workloads use it for search.default_search_timeout, a cluster-wide default timeout for every search
 _OP_REASONS = {
+    "proto-bulk": ("it indexes over OpenSearch's gRPC transport (protobuf); Solr has no gRPC front end for requests and solr-orbit has no "
+                   "runner for this operation type"),
+    "proto-search": ("it searches over OpenSearch's gRPC transport (protobuf); Solr has no gRPC front end for requests and solr-orbit has "
+                     "no runner for this operation type"),
     "put-settings": ("it sets a cluster setting, in the workloads search.default_search_timeout (-1, none, unless the user gives one); "
                      "Solr has no cluster-wide default, only a timeAllowed default per collection through the request handler's "
                      "defaults, which can be set only once the collection exists"),
@@ -471,6 +509,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _field_types.clear()
     _excluded_procedures.clear()
     _setup.update(collection=None, shards=1, replicas=1, sorted=_declares_index_sort(source_dir))
+    _collections_with_objects.clear()
     issues = []
     skipped = []
 
@@ -539,6 +578,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 
     # --- Write CONVERTED.md marker ---
     todos = _workload_py_todos(output_dir, skipped)
+    issues.extend(take_translation_notes())
+    issues.extend(_rename_index_name_parameter(output_dir))
     _write_converted_marker(output_dir, source_dir, skipped, issues, todos)
 
     logger.info(
@@ -556,6 +597,35 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+# Fields whose documents carry arrays, by collection. The mapping cannot say so (every OpenSearch field may hold several values)
+# and Solr refuses a second value in a field that is not multiValued. big5's `tags` is an array in every document, one element
+# in the sample, and no operation sorts on it (Solr cannot sort on a multiValued field).
+_MULTI_VALUED_FIELDS = {"big5": ("tags",)}
+
+# The collections whose mapping has objects: their documents are nested JSON, and Solr's /update reads an object as an atomic
+# update, while /update/json/docs flattens it into one document, with the leaves named by their path joined with a dot.
+# The config set of such a collection renames the dots to underscores, as the schema names its fields, and the bulk-index
+# operations that load it name the handler.
+_collections_with_objects = set()
+_JSON_DOCS_HANDLER = "update/json/docs"
+_FLATTEN_CHAIN = """  <updateRequestProcessorChain name="dots-to-underscores" default="true">
+    <processor class="solr.FieldNameMutatingUpdateProcessorFactory">
+      <str name="pattern">\\.</str>
+      <str name="replacement">_</str>
+    </processor>
+    <processor class="solr.LogUpdateProcessorFactory"/>
+    <processor class="solr.DistributedUpdateProcessorFactory"/>
+    <processor class="solr.RunUpdateProcessorFactory"/>
+  </updateRequestProcessorChain>
+"""
+
+
+def _has_objects(properties: dict) -> bool:
+    """Whether a mapping has an object: an entry with its own properties, or of type object."""
+    return any(isinstance(config, dict) and (config.get("type") == "object" or isinstance(config.get("properties"), dict))
+               for config in properties.values())
+
 
 def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, output_dir: str, issues: list):
     """Generate Solr configsets from the rendered workload's indices section."""
@@ -601,8 +671,9 @@ def _write_converted_workload_json(
         body_file = index.get("body")
         if name and body_file:
             configset_path = f"configsets/{name}"
+            # the file name is often a template, "{{ index_body | default('index.json') }}": it is the same index entry
             converted_text = re.sub(
-                rf'"body"\s*:\s*"{re.escape(body_file)}"',
+                rf'"body"\s*:\s*"(?:{re.escape(body_file)}|\{{\{{[^"]*?{re.escape(body_file)}[^"]*?\}}\}})"',
                 f'"configset-path": "{configset_path}"',
                 converted_text,
             )
@@ -666,14 +737,17 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
         dst_subdir = os.path.join(output_dir, subdir)
         os.makedirs(dst_subdir, exist_ok=True)
 
-        for filename in os.listdir(src_subdir):
-            if not filename.endswith(".json"):
-                continue
+        # a fragment can sit in a folder of its own (test_procedures/common/schedule.json) and be named by
+        # benchmark.collect(parts="common/schedule.json"), so every .json below the folder is converted
+        fragments = sorted(os.path.relpath(os.path.join(root, entry), src_subdir)
+                           for root, _dirs, entries in os.walk(src_subdir) for entry in entries if entry.endswith(".json"))
+        for filename in fragments:
             src_path = os.path.join(src_subdir, filename)
             dst_path = os.path.join(dst_subdir, filename)
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
 
             with open(src_path, encoding="utf-8") as f:
-                raw = f.read()
+                raw = _resolve_version_conditions(f.read())
 
             try:
                 ops_list, tokens = _parse_jinja_fragment(raw, wrap_array=True)
@@ -718,7 +792,7 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
     configset_dir = os.path.join(output_dir, "configsets", collection_name)
     os.makedirs(configset_dir, exist_ok=True)
 
-    field_defs, copy_fields = translate_opensearch_mapping(properties)
+    field_defs, copy_fields = translate_opensearch_mapping(properties, multi_valued=_MULTI_VALUED_FIELDS.get(collection_name, ()))
     _field_types.update({(collection_name, name): definition.get("type") for name, definition in field_defs.items()})
     schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields, unique_key="id", name=collection_name)
 
@@ -727,7 +801,10 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
         f.write(schema_xml)
 
     # Write minimal solrconfig.xml
-    solrconfig_xml = _minimal_solrconfig()
+    has_objects = _has_objects(properties)
+    if has_objects:
+        _collections_with_objects.add(collection_name)
+    solrconfig_xml = _minimal_solrconfig(flatten_documents=has_objects)
     with open(os.path.join(configset_dir, "solrconfig.xml"), "w", encoding="utf-8") as f:
         f.write(solrconfig_xml)
 
@@ -862,6 +939,39 @@ def _rename_operation_references(output_dir: str, renames: dict):
                 if new_text != text:
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(new_text)
+
+
+_INDEX_NAME = re.compile(r"(?<![A-Za-z0-9_])index_name(?![A-Za-z0-9_])")
+
+
+def _rename_index_name_parameter(output_dir: str) -> list:
+    """
+    Rename the workload parameter ``index_name`` to ``collection_name``, the name solr-orbit-workloads uses for it.
+
+    Textual, in the JSON and Markdown files (the Jinja2 variable, the ``{% with %}`` blocks that set it and the README that
+    documents it). A ``.py`` file that mentions it is not rewritten: a variable of that name in code may not be the
+    parameter, so the file is reported for the author to check.
+    """
+    unrenamed, renamed = [], False
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            path = os.path.join(root, entry)
+            if entry.endswith((".json", ".md")):
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _INDEX_NAME.sub("collection_name", text)
+                if new_text != text:
+                    renamed = True
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+            elif entry.endswith(".py"):
+                with open(path, encoding="utf-8") as f:
+                    if _INDEX_NAME.search(f.read()):
+                        unrenamed.append(os.path.relpath(path, output_dir))
+    notes = ["the workload parameter index_name is renamed collection_name in the JSON and Markdown files"] if renamed else []
+    return notes + [f"{path} mentions index_name and was not rewritten: check whether it reads the workload parameter"
+                    for path in unrenamed]
 
 
 def _find_operation(workload, op_name):
@@ -1302,6 +1412,34 @@ def _cursor_mark(values: list) -> str:
     return base64.b64encode(bytes([2]) + body).decode()
 
 
+_ISO_INSTANT = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z")
+
+
+def _cursor_value(kind: str, value):
+    """
+    The value Solr keeps in a cursorMark for a sort value of OpenSearch's search_after, or None when it cannot be built.
+
+    A plong sort carries its non-negative number. A pdate sort carries the instant in milliseconds since the epoch (a
+    point field's comparator value, measured on Solr 10.1.0): OpenSearch takes an ISO instant in UTC or the same number.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value < 2 ** 56 else None
+    if kind == "pdate" and isinstance(value, str):
+        m = _ISO_INSTANT.fullmatch(value)
+        if m:
+            year, month, day, hour, minute, second = (int(g) for g in m.groups()[:6])
+            millis = int((m.group(7) or "0").ljust(3, "0"))
+            try:
+                moment = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+            except ValueError:
+                return None
+            ms = int(moment.timestamp()) * 1000 + millis
+            return ms if ms >= 0 else None
+    return None
+
+
 def _search_after_body(body: dict, collection: str):
     """
     The Solr body for an OpenSearch search_after, a cursorMark built from the values. Raises ``ValueError`` when it cannot be built.
@@ -1313,6 +1451,10 @@ def _search_after_body(body: dict, collection: str):
     drops the values would fetch the first page again and report success.
     """
     after, sort = body.get("search_after"), body.get("sort")
+    if collection not in {name for name, _ in _field_types}:
+        # an operation names its collection with a template ({{ index_name | default('big5') }}), which is a placeholder while
+        # it is converted; the field types are kept under the workload's collection
+        collection = _setup["collection"]
     clauses = sort if isinstance(sort, list) else [sort] if sort else []
     fields = []
     for clause in clauses:
@@ -1330,9 +1472,11 @@ def _search_after_body(body: dict, collection: str):
             break
     if (not isinstance(after, list) or not fields or len(after) != len(fields)
             or any(order not in ("asc", "desc") for _, order in fields)
-            or any(_field_types.get((collection, normalize_field_name(f))) != "plong" for f, _ in fields)
-            or any(not isinstance(v, int) or isinstance(v, bool) or not 0 <= v < 2 ** 56 for v in after)):
-        raise ValueError("search_after is carried for plong sort fields with non-negative values only")
+            or any(_field_types.get((collection, normalize_field_name(f))) not in ("plong", "pdate") for f, _ in fields)):
+        raise ValueError("search_after is carried for plong and pdate sort fields with non-negative values only")
+    after = [_cursor_value(_field_types[(collection, normalize_field_name(f))], v) for (f, _), v in zip(fields, after)]
+    if any(v is None for v in after):
+        raise ValueError("search_after is carried for plong and pdate sort fields with non-negative values only")
     translated = translate_to_solr_json_dsl({k: v for k, v in body.items() if k not in ("search_after", "sort")}, strict=True)
     direction = fields[-1][1]
     translated["sort"] = ",".join(f"{normalize_field_name(f)} {order}" for f, order in fields) + f",id {direction}"
@@ -1616,6 +1760,24 @@ def _without_empty_schedules(text: str):
         taken.append(f"{what} with no task left")
 
 
+def _cut_spans(text: str, cuts: dict):
+    """*text* without the objects at the given (start, end) spans, their commas and the schedules they leave empty; and what was dropped."""
+    outer = [c for c in cuts if not any(o != c and o[0] <= c[0] and c[1] <= o[1] for o in cuts)]
+    dropped = [cuts[c] for c in sorted(outer)]
+    for start, end in sorted(outer, reverse=True):
+        after = re.match(r"\s*,", text[end:])
+        if after:
+            end += after.end()
+        else:
+            before = re.search(r",\s*$", text[:start])
+            start = before.start() if before else start
+        text = text[:start] + text[end:]
+    text = _without_trailing_commas(text)
+    text, emptied = _without_empty_schedules(text)
+    dropped.extend(emptied)
+    return text, dropped
+
+
 def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
     """Take the schedule tasks that run a skipped operation, and the procedures that exist only for one, out of the
     test procedures. Textual, like the renaming: a procedure Jinja2 cannot parse is copied as text."""
@@ -1625,9 +1787,12 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
     procedures.update(_excluded_procedures)
     if not task and not procedures:
         return
+    removed_files = set()
+    dropped_refs = []      # (folder, path) of the fragments that a procedure which was dropped collected
     for root, _dirs, files in os.walk(output_dir):
-        # the procedures live in test_procedures/, or inline in the workload's own folder
-        if os.path.basename(root) not in ("test_procedures", os.path.basename(output_dir)):
+        # the procedures live in test_procedures/ (or a folder of it that benchmark.collect names), or inline in the workload's own folder;
+        # the tasks of a shared fragment sit in common_operations/, and the definitions of the operations in operations/
+        if os.path.relpath(root, output_dir).split(os.sep)[0] not in ("test_procedures", ".", "operations", "common_operations"):
             continue
         for entry in files:
             if not entry.endswith(".json"):
@@ -1642,29 +1807,115 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                 found = re.search(r'"name"\s*:\s*"([^"]+)"', head)
                 if found and found.group(1) in procedures and '"schedule"' in text[start:end]:
                     cuts[(start, end)] = f"procedure '{found.group(1)}': {procedures[found.group(1)]}"
+                    dropped_refs.extend((root, ref) for ref in _collected_parts(text[start:end]))
                 elif task and (hit := task.search(head)):
                     cuts[(start, end)] = f"task of '{hit.group(1)}' in {entry}"
+                elif found and found.group(1) in _excluded_operations and '"operation-type"' in text[start:end] \
+                        and '"schedule"' not in text[start:end]:
+                    # a definition kept as text, because Jinja2 inside a string kept the file from being parsed
+                    cuts[(start, end)] = f"operation '{found.group(1)}' in {entry}"
             if not cuts:
                 continue
-            outer = [c for c in cuts if not any(o != c and o[0] <= c[0] and c[1] <= o[1] for o in cuts)]
-            dropped = [cuts[c] for c in sorted(outer)]
-            for start, end in sorted(outer, reverse=True):
-                after = re.match(r"\s*,", text[end:])
-                if after:
-                    end += after.end()
-                else:
-                    before = re.search(r",\s*$", text[:start])
-                    start = before.start() if before else start
-                text = text[:start] + text[end:]
-            text = _without_trailing_commas(text)
-            text, emptied = _without_empty_schedules(text)
-            dropped.extend(emptied)
+            text, dropped = _cut_spans(text, cuts)
             if not text.strip() or not re.sub(r"[\s,\[\]]", "", text):
                 os.remove(path)
+                removed_files.add(os.path.relpath(path, output_dir).replace(os.sep, "/"))
             else:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)
             issues.extend(f"removed {d}" for d in dropped)
+
+    for folder in ("test_procedures", "operations", "common_operations"):
+        for root, dirs, files in os.walk(os.path.join(output_dir, folder), topdown=False):
+            if not dirs and not files and root != output_dir:
+                try:
+                    os.rmdir(root)
+                except OSError:
+                    pass
+
+    # a procedure that collects a schedule file whose every task was left out has nothing left to run: it goes too
+    for root, _dirs, files in os.walk(output_dir):
+        if not task or os.path.relpath(root, output_dir).split(os.sep)[0] not in ("test_procedures", "."):
+            continue
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            cuts = {}
+            for start, end in _object_spans(text).items():
+                segment = text[start:end]
+                found = re.search(r'"name"\s*:\s*"([^"]+)"', segment)
+                refs = re.findall(r'benchmark\.collect\s*\(\s*parts\s*=\s*"([^"]+)"', segment)
+                gone = [ref for ref in refs if any(r.endswith(ref.replace("../", "").lstrip("./")) for r in removed_files)
+                        or not os.path.isdir(os.path.dirname(os.path.join(root, ref)))]
+                if found and '"schedule"' in segment and gone:
+                    cuts[(start, end)] = f"procedure '{found.group(1)}': every task of {gone[0]} was left out"
+                    dropped_refs.extend((root, ref) for ref in refs)
+            if cuts:
+                text, dropped = _cut_spans(text, cuts)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                issues.extend(f"removed {d}" for d in dropped)
+    _remove_orphaned_fragments(output_dir, dropped_refs, issues)
+
+
+def _collected_parts(text: str):
+    """The ``parts`` paths that ``benchmark.collect`` names in *text*."""
+    return re.findall(r'benchmark\.collect\s*\(\s*parts\s*=\s*"([^"]+)"', text)
+
+
+def _fragment_inside(output_dir: str, path: str) -> bool:
+    """True for a .json file that is not a link and lies under *output_dir*: a ``benchmark.collect`` path comes from the workload that is
+    being converted, and nothing outside the output may be read or removed on its say."""
+    root = os.path.realpath(output_dir)
+    real = os.path.realpath(path)
+    return (path.endswith(".json") and os.path.isfile(path) and not os.path.islink(path)
+            and os.path.commonpath([root, real]) == root)
+
+
+def _remove_orphaned_fragments(output_dir: str, dropped_refs: list, issues: list):
+    """Delete a fragment file that only a procedure that was dropped collected: nothing runs it, and it would be shipped as dead weight.
+    A fragment that a remaining file collects, by its path or by a pattern, stays."""
+    candidates = set()
+    for root, ref in dropped_refs:
+        path = os.path.normpath(os.path.join(root, ref))
+        if not os.path.isabs(ref) and not any(c in ref for c in "*?[") and _fragment_inside(output_dir, path):
+            candidates.add(path)
+    if not candidates:
+        return
+    pending = list(candidates)
+    while pending:     # a fragment can collect another one: when it goes, that one is a candidate too
+        path = pending.pop()
+        with open(path, encoding="utf-8") as f:
+            for ref in _collected_parts(f.read()):
+                inner = os.path.normpath(os.path.join(os.path.dirname(path), ref))
+                if (not os.path.isabs(ref) and not any(c in ref for c in "*?[") and inner not in candidates
+                        and _fragment_inside(output_dir, inner)):
+                    candidates.add(inner)
+                    pending.append(inner)
+    # what a remaining file collects, and what that collects in turn, stays; the rest was only collected by what was dropped
+    stack = [os.path.join(root, entry) for root, _dirs, files in os.walk(output_dir) for entry in files
+             if entry.endswith(".json") and os.path.join(root, entry) not in candidates]
+    kept = set()
+    while stack:
+        path = stack.pop()
+        with open(path, encoding="utf-8") as f:
+            refs = _collected_parts(f.read())
+        for ref in refs:
+            target = os.path.normpath(os.path.join(os.path.dirname(path), ref))
+            for c in candidates:
+                if c not in kept and fnmatch.fnmatch(c, target):
+                    kept.add(c)
+                    stack.append(c)
+    for path in sorted(candidates - kept):
+        os.remove(path)
+        issues.append(f"removed {os.path.relpath(path, output_dir)}: only a procedure that was left out collected it")
+    for folder in ("test_procedures", "operations", "common_operations"):
+        for root, dirs, files in os.walk(os.path.join(output_dir, folder), topdown=False):
+            if not dirs and not files:
+                os.rmdir(root)
 
 
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
@@ -1685,6 +1936,10 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     if op_type == "index-stats" and _is_merge_wait(op):
         _convert_merge_wait(op)
         return True
+
+    if op_type == "raw-request" and str(op.get("path", "")).startswith("/_plugins/_ppl"):
+        logger.warning("Skipping operation '%s': %s", op_name, _PPL_REASON)
+        return _exclude(op, _PPL_REASON, skipped)
 
     if op_type in _UNSUPPORTED_OPS or op_type in _NO_RUNNER_OPS:
         logger.warning("Skipping unsupported operation '%s' (type: %s)", op_name, op_type)
@@ -1707,6 +1962,10 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         op["operation-type"] = new_type
         if "type" in op and op.get("type") == op_type:
             op["type"] = new_type
+
+    # documents with objects go through the handler that flattens them
+    if op.get("operation-type") == "bulk-index" and _setup["collection"] in _collections_with_objects:
+        op.setdefault("update-handler", _JSON_DOCS_HANDLER)
 
     # Rename index → collection
     if "index" in op:
@@ -1809,6 +2068,7 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
     # These subdirectories are handled by _process_collected_files and _generate_configsets
     skip_dirs = {"__pycache__", ".git", "configsets", "operations", "test_procedures"}
 
+    sources = None
     for root, dirs, files in os.walk(source_dir):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
 
@@ -1816,9 +2076,16 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
         out_root = os.path.join(output_dir, rel_root) if rel_root != "." else output_dir
 
         for filename in files:
-            if filename in _skip_files:
+            if filename in _skip_files or filename.endswith(".ppl"):   # a .ppl file is a query of a PPL operation, which is left out
                 continue
             src_path = os.path.join(root, filename)
+            if filename.endswith(".json") and _is_search_body(src_path):
+                if sources is None:
+                    sources = _source_texts(source_dir)
+                if not any(src_path != other and filename in text for other, text in sources):
+                    # an OpenSearch search body that nothing names: the converted operations carry their own translated bodies
+                    logger.info("Not copying '%s': an OpenSearch search body that nothing in the workload refers to", src_path)
+                    continue
             dst_path = os.path.join(out_root, filename)
             if not os.path.exists(dst_path):
                 os.makedirs(out_root, exist_ok=True)
@@ -1826,6 +2093,33 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
                     shutil.copy2(src_path, dst_path)
                 except OSError as exc:
                     logger.warning("Could not copy '%s': %s", src_path, exc)
+
+
+def _is_search_body(path: str) -> bool:
+    """True for a JSON file that holds an OpenSearch search body: an object with a top-level ``query``, ``aggs`` or ``aggregations``."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and any(key in data for key in ("query", "aggs", "aggregations"))
+
+
+def _source_texts(source_dir: str):
+    """(path, text) of the JSON and Python files of the source workload, which can name a file by its name."""
+    out = []
+    for root, dirs, files in os.walk(source_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", ".git"}]
+        for entry in files:
+            if entry.endswith((".json", ".py")):
+                path = os.path.join(root, entry)
+                try:
+                    if os.path.getsize(path) < 5_000_000:
+                        with open(path, encoding="utf-8", errors="replace") as f:
+                            out.append((path, f.read()))
+                except OSError:
+                    continue
+    return out
 
 
 def _process_external_collected_files(source_dir: str, output_dir: str, issues: list, skipped: list):
@@ -2082,9 +2376,15 @@ Re-running `convert-workload` with `--force` will overwrite this directory.
         f.write(content)
 
 
-def _minimal_solrconfig() -> str:
-    """Return a minimal solrconfig.xml suitable for benchmark workloads."""
-    return """<?xml version="1.0" encoding="UTF-8" ?>
+def _minimal_solrconfig(flatten_documents: bool = False) -> str:
+    """Return a minimal solrconfig.xml suitable for benchmark workloads.
+
+    With *flatten_documents* the update chain renames the dots that /update/json/docs puts in the names of flattened leaves."""
+    config = _MINIMAL_SOLRCONFIG
+    return config.replace("</config>", _FLATTEN_CHAIN + "</config>") if flatten_documents else config
+
+
+_MINIMAL_SOLRCONFIG = """<?xml version="1.0" encoding="UTF-8" ?>
 <config>
   <luceneMatchVersion>9.0</luceneMatchVersion>
   <dataDir>${solr.data.dir:}</dataDir>
