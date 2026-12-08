@@ -41,6 +41,7 @@ from solrorbit.conversion.workload_converter import (
     is_already_converted,
 )
 from solrorbit.conversion.query import (
+    UntranslatableError,
     take_translation_notes,
     translate_to_solr_json_dsl,
     _convert_aggregations_to_facets,
@@ -1299,6 +1300,51 @@ class TestTheIndexBodyThatIsATemplate(unittest.TestCase):
         text = self._convert("{{ index_body | default('index.json') }}")
         self.assertIn('"configset-path": "configsets/c"', text)
         self.assertNotIn("index_body", text)
+
+
+class TestPrefixWildcardAndRegexp(unittest.TestCase):
+    """prefix, wildcard and regexp end in Lucene's PrefixQuery, WildcardQuery and RegexpQuery over the terms of the field in both engines."""
+
+    @staticmethod
+    def _q(kind, value, **more):
+        return translate_to_solr_json_dsl({"size": 0, "track_total_hits": True, "query": {kind: {"message": dict({"value": value}, **more)}}},
+                                          strict=True)["query"]
+
+    def test_a_prefix_is_the_prefix_parser_which_does_not_analyse_the_value(self):
+        self.assertEqual('_query_:"{!prefix f=message}s"', self._q("prefix", "s"))
+
+    def test_a_prefix_with_an_upper_case_letter_is_carried_as_it_is(self):
+        self.assertEqual('_query_:"{!prefix f=message}S"', self._q("prefix", "S"))
+
+    def test_a_wildcard_and_a_regexp_are_written_in_the_lucene_syntax(self):
+        self.assertEqual("message:s*a*", self._q("wildcard", "s*a*"))
+        self.assertEqual("message:m?nkey", self._q("wildcard", "m?nkey"))
+        self.assertEqual("message:/s.*/", self._q("regexp", "s.*"))
+
+    def test_the_other_characters_of_a_wildcard_are_escaped_and_a_slash_of_a_regexp_is(self):
+        self.assertEqual("message:ip\\-1*", self._q("wildcard", "ip-1*"))
+        self.assertEqual("message:/a\\/b.*/", self._q("regexp", "a/b.*"))
+
+    def test_a_field_name_is_normalised_like_the_other_queries(self):
+        body = translate_to_solr_json_dsl({"query": {"wildcard": {"log.file.path": {"value": "/var/log/*"}}}}, strict=True)
+        self.assertEqual("log_file_path:\\/var\\/log\\/*", body["query"])
+
+    def test_an_upper_case_wildcard_or_regexp_is_not_translated_because_solr_lower_cases_it(self):
+        # measured on 116,000,000 documents: OpenSearch 0 for "S*" and "[A-Z].*", Solr's Lucene syntax 97,207,923 and 116,000,000
+        for kind, value in (("wildcard", "S*"), ("regexp", "[A-Z].*"), ("regexp", "\\D+")):
+            with self.assertRaises(UntranslatableError, msg=value):
+                self._q(kind, value)
+
+    def test_settings_that_are_not_carried_and_values_that_cannot_be_written_are_not_translated(self):
+        for kind, value, more in (("prefix", "s", {"case_insensitive": True}), ("wildcard", "s*", {"rewrite": "scoring_boolean"}),
+                                  ("regexp", "s.*", {"flags": "ALL"}), ("regexp", "s.*", {"max_determinized_states": 100}),
+                                  ("wildcard", "a b*", {}), ("wildcard", "a\\*b", {}), ("wildcard", "*", {}), ("prefix", "", {})):
+            with self.assertRaises(UntranslatableError, msg=(kind, value, more)):
+                self._q(kind, value, **more)
+
+    def test_a_clause_of_a_bool_query_keeps_its_nested_form(self):
+        body = translate_to_solr_json_dsl({"query": {"bool": {"must": [{"prefix": {"message": {"value": "s"}}}, {"term": {"a": "b"}}]}}}, strict=True)
+        self.assertEqual('+(_query_:"{!prefix f=message}s") +(a:b)', body["query"])
 
 
 class TestCalendarIntervalToSolrGap(unittest.TestCase):
@@ -2852,7 +2898,7 @@ class TestWhatStrictModeRefuses(unittest.TestCase):
 class TestInlineOperationsAreLeftOutToo(unittest.TestCase):
     """An untranslatable operation written inside a procedure is left out with its task, like one in operations/."""
 
-    PREFIX = {"operation-type": "search", "index": "i", "body": {"query": {"prefix": {"title": "x"}}}}
+    PREFIX = {"operation-type": "search", "index": "i", "body": {"query": {"fuzzy": {"title": "x"}}}}   # a query with no Solr translation
 
     def setUp(self):
         _excluded_operations.clear()

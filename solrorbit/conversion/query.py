@@ -200,6 +200,12 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
         if text is not None:
             return "(%s)" % text
 
+    for kind in ("prefix", "wildcard", "regexp"):
+        if kind in node:
+            text = _multi_term_text(kind, node[kind])
+            if text is not None:
+                return text
+
     if "span_near" in node:
         xml = _span_xml(node)
         if xml is not None:
@@ -646,6 +652,35 @@ def _outside_post_filter(facet):
 def _nested_query(text: str) -> str:
     """A local-params query as a clause that can stand inside a Lucene query string: _query_:"..." with \\ and " escaped."""
     return '_query_:"%s"' % text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _multi_term_text(kind: str, conf):
+    """
+    The Solr form of a ``prefix``, ``wildcard`` or ``regexp`` query on a field, or None when it holds anything else. All three end in Lucene's
+    PrefixQuery, WildcardQuery and RegexpQuery over the terms of the field, with no analysis of the value in OpenSearch. Solr's ``{!prefix}``
+    does the same. The Lucene syntax (``field:s*a*``, ``field:/s.*/``) first runs the value through the field's multi-term analysis, which lower-cases
+    it on a text field, so a pattern with an upper-case letter would match in Solr what it does not in OpenSearch (measured: ``S*`` 0 against
+    97,207,923, ``[A-Z].*`` 0 against 116,000,000); such a pattern is not translated. ``case_insensitive``, ``flags``, ``max_determinized_states``,
+    ``rewrite`` and ``boost`` are not carried either, and a value with whitespace or, for a wildcard, a backslash is refused.
+    """
+    if not isinstance(conf, dict) or len(conf) != 1:
+        return None
+    (field, spec), = conf.items()
+    value = spec.get("value") if isinstance(spec, dict) else spec
+    if isinstance(spec, dict) and set(spec) - {"value"}:
+        return None
+    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
+        return None
+    field = normalize_field_name(field)
+    if kind == "prefix":
+        return _nested_query("{!prefix f=%s}%s" % (field, value))
+    if value != value.lower():
+        return None
+    if kind == "wildcard":
+        if "\\" in value or value == "*":
+            return None
+        return field + ":" + "".join(ch if ch in "*?" else _escape_solr_value(ch) for ch in value)
+    return "%s:/%s/" % (field, value.replace("/", "\\/"))
 
 
 def _span_xml(node):
