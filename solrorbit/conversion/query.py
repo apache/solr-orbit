@@ -25,6 +25,8 @@ IMPORTANT: This module should ONLY be used when converting OpenSearch workloads.
 Native Solr workloads should not go through this translation layer.
 """
 
+import contextvars
+import json
 import logging
 import math
 import re
@@ -244,6 +246,8 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
         return " ".join(parts) if parts else "*:*"
 
     # Unknown / untranslatable query node
+    if _strict.get():
+        raise UntranslatableError("query type %s has no Solr translation" % list(node.keys()))
     logger.warning(
         "Cannot translate OpenSearch query type '%s' to Solr syntax. "
         "Falling back to q=*:* (results may not match workload intent). "
@@ -403,7 +407,16 @@ def _function_score_to_func(fs: dict):
     return "max(div(sub(%r,%s),%r),0)" % (s_lin, d, s_lin)
 
 
-def translate_to_solr_json_dsl(body: dict) -> dict:
+class UntranslatableError(ValueError):
+    """A body holds a form that has no Solr translation yet (raised in strict mode only)."""
+
+
+# Set for the length of one translate_to_solr_json_dsl call, so that the recursive helpers need no extra parameter
+# and every other caller keeps the lenient behaviour.
+_strict = contextvars.ContextVar("solr_orbit_translate_strict", default=False)
+
+
+def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
     """
     Translate an OpenSearch query body to Solr JSON Query DSL format.
 
@@ -413,6 +426,9 @@ def translate_to_solr_json_dsl(body: dict) -> dict:
 
     Args:
         body: OpenSearch query body dict (may contain "query", "aggs", "size", "sort")
+        strict: raise ``UntranslatableError`` for a query type or aggregation with no translation, instead of
+                falling back to ``*:*`` or dropping the aggregation (which leaves an operation that measures
+                something else).
 
     Returns:
         Solr JSON Query DSL dict with keys:
@@ -422,8 +438,29 @@ def translate_to_solr_json_dsl(body: dict) -> dict:
           - ``sort``: sort string (omitted if not specified)
           - ``facet``: Solr JSON Facet API dict (omitted if no aggregations)
     """
+    token = _strict.set(strict)
+    try:
+        return _translate_to_solr_json_dsl(body)
+    finally:
+        _strict.reset(token)
+
+
+# The top-level keys of a search body that the translation carries over; in strict mode any other key (post_filter, collapse,
+# min_score, from, _source, highlight, ...) leaves the operation out, since a body without it measures another request.
+# track_total_hits is carried as the request's own hit count: Solr always counts them.
+_CARRIED_BODY_KEYS = {"query", "size", "sort", "aggs", "aggregations", "track_total_hits"}
+
+# The options of a terms aggregation that are carried over; any other (include, exclude, missing, order, min_doc_count, ...)
+# changes the buckets and leaves the operation out in strict mode.
+_CARRIED_TERMS_OPTIONS = {"field", "size"}
+
+
+def _translate_to_solr_json_dsl(body: dict) -> dict:
     if not body or not isinstance(body, dict):
         return {"query": "*:*"}
+
+    if _strict.get() and set(body) - _CARRIED_BODY_KEYS:
+        raise UntranslatableError("the request body key(s) %s are not translated" % sorted(set(body) - _CARRIED_BODY_KEYS))
 
     fq_list = []
     query_val = body.get("query")
@@ -463,6 +500,11 @@ def translate_to_solr_json_dsl(body: dict) -> dict:
         zone = next(iter(zones), None)
         if zone and facets:
             result["params"] = {"TZ": zone}
+        if _RELATEDNESS in json.dumps(facets):
+            if fq_list:
+                raise ValueError("significant_text over a query with filters not translated: relatedness() needs the "
+                                 "whole foreground as one query")
+            result["params"] = dict(result.get("params", {}), fore=q, back="*:*")
 
     return result
 
@@ -650,6 +692,9 @@ def _date_histogram_zones(aggs):
     return zones
 
 
+_RELATEDNESS = "relatedness($fore,$back)"
+
+
 def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
     """
     Convert OpenSearch aggregations to Solr JSON Facet API format.
@@ -663,6 +708,7 @@ def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
       - ``min``            → ``"min(field)"`` function expression
       - ``max``            → ``"max(field)"`` function expression
       - ``value_count``    → ``"countvals(field)"`` function expression
+      - ``significant_text`` → a terms facet sorted by ``relatedness()`` of the query against the whole collection
 
     Nested aggregations within bucket aggs are recursively converted.
     Unsupported aggregation types are skipped with a WARN log.
@@ -705,13 +751,47 @@ def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
     return result
 
 
+def _significant_text_facet(agg_name: str, agg_def: dict) -> dict:
+    """
+    A significant_text aggregation as a terms facet sorted by relatedness() of the query (``$fore``) against the
+    whole collection (``$back``), which ``translate_to_solr_json_dsl`` supplies as request parameters.
+
+    The score is not OpenSearch's JLH and no text is re-analysed; the counts and the order of the terms are what
+    agree. ``min_doc_count`` and ``size`` are carried when stated; each engine keeps its own defaults otherwise
+    (OpenSearch 3 and 10, Solr 1 and 10). Any other setting (a background filter, a heuristic, duplicate filtering) or a
+    sub-aggregation changes the answer in a way that was not compared, so it is refused rather than dropped.
+    """
+    conf = agg_def["significant_text"]
+    unsupported = sorted(set(conf) - {"field", "size", "min_doc_count"})
+    if agg_def.get("aggs") or agg_def.get("aggregations"):
+        unsupported.append("sub-aggregations")
+    if unsupported:
+        raise ValueError("significant_text aggregation '%s' not translated: %s" % (agg_name, ", ".join(unsupported)))
+    field = normalize_field_name(conf.get("field", ""))
+    if not field:
+        raise ValueError("significant_text aggregation '%s' has no field" % agg_name)
+    facet_def = {"type": "terms", "field": field}
+    if "size" in conf:
+        facet_def["limit"] = conf["size"]
+    if "min_doc_count" in conf:
+        facet_def["mincount"] = conf["min_doc_count"]
+    facet_def["sort"] = "relatedness desc"
+    facet_def["facet"] = {"relatedness": _RELATEDNESS}
+    return facet_def
+
+
 def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
     """Convert a single named OpenSearch aggregation to a Solr facet entry."""
     # --- bucket aggregations ---
     if "terms" in agg_def:
         terms_conf = agg_def["terms"]
         field = normalize_field_name(terms_conf.get("field", ""))
+        if _strict.get() and set(terms_conf) - _CARRIED_TERMS_OPTIONS:
+            raise UntranslatableError("terms aggregation '%s' has option(s) %s that are not translated"
+                                      % (agg_name, sorted(set(terms_conf) - _CARRIED_TERMS_OPTIONS)))
         if not field:
+            if _strict.get():
+                raise UntranslatableError("terms aggregation '%s' has no field" % agg_name)
             logger.warning("terms agg '%s' has no field — skipping", agg_name)
             return None
         facet_def = {"type": "terms", "field": field}
@@ -725,10 +805,15 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
                 facet_def["facet"] = sub
         return facet_def
 
+    if "significant_text" in agg_def:
+        return _significant_text_facet(agg_name, agg_def)
+
     if "date_histogram" in agg_def:
         dh_conf = agg_def["date_histogram"]
         field = normalize_field_name(dh_conf.get("field", ""))
         if not field:
+            if _strict.get():
+                raise UntranslatableError("date_histogram aggregation '%s' has no field" % agg_name)
             logger.warning("date_histogram agg '%s' has no field — skipping", agg_name)
             return None
         gap = _date_histogram_gap(dh_conf, agg_name)
@@ -787,6 +872,8 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
         h_conf = agg_def["histogram"]
         field = normalize_field_name(h_conf.get("field", ""))
         if not field:
+            if _strict.get():
+                raise UntranslatableError("histogram aggregation '%s' has no field" % agg_name)
             logger.warning("histogram agg '%s' has no field — skipping", agg_name)
             return None
         interval = h_conf.get("interval", 1)
@@ -816,6 +903,8 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
         if metric_type in agg_def:
             field = normalize_field_name(agg_def[metric_type].get("field", ""))
             if not field:
+                if _strict.get():
+                    raise UntranslatableError("%s aggregation '%s' has no field (a script, say)" % (metric_type, agg_name))
                 logger.warning("%s agg '%s' has no field — skipping", metric_type, agg_name)
                 return None
             return f"{metric_type}({field})"
@@ -823,11 +912,15 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
     if "value_count" in agg_def:
         field = normalize_field_name(agg_def["value_count"].get("field", ""))
         if not field:
+            if _strict.get():
+                raise UntranslatableError("value_count aggregation '%s' has no field" % agg_name)
             logger.warning("value_count agg '%s' has no field — skipping", agg_name)
             return None
         return f"countvals({field})"
 
     agg_type = next(iter(agg_def), "unknown")
+    if _strict.get():
+        raise UntranslatableError("aggregation type '%s' (name='%s') has no Solr translation" % (agg_type, agg_name))
     logger.warning(
         "Unsupported aggregation type '%s' (name='%s') — skipping in Solr conversion.",
         agg_type, agg_name,
