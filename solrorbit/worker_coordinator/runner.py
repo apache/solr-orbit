@@ -27,6 +27,7 @@
 
 import asyncio
 import contextvars
+import datetime
 import json
 import logging
 import re
@@ -861,7 +862,7 @@ def _write_zone_into_dates(value, fields):
     return value
 
 
-def _translate_ndjson_stream(lines):
+def _translate_ndjson_stream(lines, epoch_fields=None):
     """
     Stream-translate NDJSON to Solr documents (generator version).
 
@@ -892,7 +893,7 @@ def _translate_ndjson_stream(lines):
     )
 
     if has_action_keys:
-        yield from _stream_bulk_pairs(first_line, it)
+        yield from _stream_bulk_pairs(first_line, it, epoch_fields)
     else:
         if isinstance(first_obj, dict):
             if "id" not in first_obj:
@@ -916,7 +917,17 @@ def _translate_ndjson_stream(lines):
                 _logger.warning("Skipping malformed NDJSON line: %s", exc)
 
 
-def _stream_bulk_pairs(first_action_line, lines_iter):
+def _epoch_to_iso(value, unit):
+    """An epoch number as the ISO-8601 instant a ``pdate`` field takes; anything else is returned as it came."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    instant = datetime.datetime.fromtimestamp(value / 1000 if unit == "epoch_millis" else value, datetime.timezone.utc)
+    if unit == "epoch_millis" and instant.microsecond:
+        return instant.strftime("%Y-%m-%dT%H:%M:%S.") + f"{instant.microsecond // 1000:03d}Z"
+    return instant.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stream_bulk_pairs(first_action_line, lines_iter, epoch_fields=None):
     """Stream-parse OpenSearch bulk format (generator version)."""
     _logger = logging.getLogger(__name__)
     action_line = first_action_line
@@ -960,6 +971,10 @@ def _stream_bulk_pairs(first_action_line, lines_iter):
             doc["id"] = _generated_id()
 
         target = doc if fields is None else fields
+        for key, unit in (epoch_fields or {}).items():
+            if key in target:
+                value = target[key]
+                target[key] = [_epoch_to_iso(v, unit) for v in value] if isinstance(value, list) else _epoch_to_iso(value, unit)
         for key, value in list(target.items()):
             if isinstance(value, list) and len(value) == 2:
                 if all(isinstance(v, (int, float)) for v in value):
@@ -1055,6 +1070,8 @@ class SolrBulkIndex(SolrRunner):
         document that holds objects into one document
       - ``zoneless-date-fields``: names of fields whose dates carry no zone; the zone (UTC) is written into them at any depth
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
+      - ``epoch-date-fields`` — optional ``{field: "epoch_second" | "epoch_millis"}``: a number in one of
+        these fields is sent as an ISO-8601 instant, the only form a ``pdate`` field takes
     """
 
     async def __call__(self, client, params):
@@ -1072,7 +1089,7 @@ class SolrBulkIndex(SolrRunner):
         sc = client
         add_options = {"handler": params["update-handler"]} if params.get("update-handler") else {}
 
-        doc_stream = _translate_ndjson_stream(corpus_lines)
+        doc_stream = _translate_ndjson_stream(corpus_lines, params.get("epoch-date-fields"))
         zoneless_fields = frozenset(params.get("zoneless-date-fields") or ())
         total_docs = 0
         errors = 0

@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import set_nested_fields_present, set_nested_leaf_types, take_translation_notes, translate_to_solr_json_dsl
+from .query import set_nested_fields_present, set_nested_leaf_types, take_translation_notes, translate_date_math, translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,13 @@ logger = logging.getLogger(__name__)
 #  3. Any remaining Jinja2 block tag or expression
 _JINJA_RE = re.compile(
     r'"(\{\{[^}]*?\}\})"'            # group 1: already-quoted {{expr}}
+    # group 2: a string literal that only *contains* an expression, e.g. "now-{{p}}d/d". The whole literal is one token: replacing
+    # the expression alone would put the placeholder's quotes in the middle of the literal. Only the text between the quotes is
+    # kept, so that restore can put it back as a whole value or inside a longer string.
+    r'|"((?:[^"\\\n]|\\.)*?\{\{[^}]*?\}\}(?:[^"\\\n]|\\.)*?)"'
     r'|\{%-?\s*if\b.*?\{%-?\s*endif\s*-?%\}'  # full if/else/endif block
+    # a for block generates array elements, so its opening tag alone is not a value
+    r'|\{%-?\s*for\b.*?\{%-?\s*endfor\s*-?%\}'
     r'|\{%.*?%\}'                    # any other block tag
     r'|\{\{.*?\}\}',                 # bare {{expr}}
     re.DOTALL,
@@ -87,6 +93,14 @@ def _jinja_substitute(text: str):
         if m.group(1) is not None:
             # Already-quoted: store inner expression only; restore will re-add quotes
             tokens.append((m.group(1), True))
+        elif m.group(2) is not None:
+            # A literal that contains an expression: its contents are stored, quoted again on restore. The bound of a range
+            # that is date math (`"gte": "now-{{n}}d/d"`) is stored in Solr's spelling, since the translation of the query sees only
+            # the placeholder. Only `gte` and `lt`: OpenSearch rounds an `lte` or `gt` bound up to the end of the unit and a
+            # placeholder carries no bracket to move.
+            before = text[:m.start()]
+            math = translate_date_math(m.group(2)) if re.search(r'"(?:gte|lt)"\s*:\s*$', before) else None
+            tokens.append((math[0] if math else m.group(2), True))
         else:
             tokens.append((m.group(0), False))
         return f'"__J_{idx}__"'
@@ -108,6 +122,8 @@ def _jinja_restore(json_text: str, tokens: list) -> str:
         if was_quoted:
             # Was "{{expr}}" — restore with surrounding quotes
             json_text = json_text.replace(placeholder_json, f'"{original}"')
+            # A placeholder a translation has written into a longer string (a range bound inside a query) has no quotes of its own
+            json_text = json_text.replace(f"__J_{idx}__", original)
         else:
             # Was bare {{expr}} or {%…%} — replace the entire quoted placeholder
             json_text = json_text.replace(placeholder_json, original)
@@ -316,6 +332,14 @@ _excluded_procedures = {}
 _EXCLUDED_PROCEDURES = {
     ("nyc_taxis", "searchable-snapshot"):
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
+    ("http_logs", "grpc-append-no-conflicts-index-only"):
+        "it indexes over OpenSearch's gRPC transport (the proto-bulk operation); Solr has no gRPC indexing endpoint",
+    ("http_logs", "append-index-only-with-ingest-pipeline"):
+        "it indexes through an OpenSearch ingest pipeline (grok, set, remove processors) created by an operation of its own; "
+        "solr-orbit has no operation that creates a Solr update processor chain, which lives in the configset",
+    ("http_logs", "append-no-conflicts-index-reindex-only"):
+        "its one measured task is the reindex of all seven indexes into one; Solr's REINDEXCOLLECTION takes one source and creates its "
+        "own target, so with the task left out the procedure would only index, under a name that promises a reindex",
     ("geonames", "polling-ingest-index-only"):
         "it measures OpenSearch pulling documents from a Kafka topic into an index (ingestion_source); Solr has no such ingestion, "
         "its Kafka consumer is the CrossDC manager, a separate process that replays mirrored Solr requests",
@@ -325,9 +349,28 @@ _EXCLUDED_PROCEDURES = {
         "append-no-conflicts-index-only measures under a name that promises more",
 }
 
+# Collections that only a left-out operation fills, by (workload, collection name): left undeclared, so no procedure creates them
+_UNUSED_COLLECTIONS = {
+    ("http_logs", "reindexed-logs"):
+        "only the reindex fills it and the reindex is left out (REINDEXCOLLECTION takes one source and creates its own target), "
+        "so it would stay empty",
+}
+
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
 # and shard and replica counts a run can override (num_shards, replication_factor). Filled per workload.
 _setup = {"collection": None, "shards": 1, "replicas": 1, "sorted": False}
+
+# Date fields whose mapping accepts an epoch number, with the unit: {field: "epoch_second" | "epoch_millis"}.
+# `pdate` takes only ISO-8601, so a bulk operation carries this for the runner to convert those numbers.
+_epoch_date_fields = {}
+_EPOCH_UNITS = ("epoch_second", "epoch_millis")
+
+# Names of the collections the workload declares, in declaration order. A target such as `logs-*` is an OpenSearch
+# index pattern and Solr has no collection wildcard (`/solr/logs-*/query` answers 404), so it is spelt out from these.
+# Filled per workload, like `_setup`.
+_declared_collections = []
+_unused_collections = []
+_PATTERN_READ_OPS = ("search", "paginated-search", "scroll-search")
 _RAW = "__RAW__"
 
 
@@ -341,8 +384,9 @@ _OPTIONAL = "__OPT__"
 
 def _unquote_raw(text: str) -> str:
     # a key written as "__OPT__name" with a raw value is kept only when the expression's variable is defined
-    text = re.sub(rf'"{_OPTIONAL}(\w+)":\s*"{_RAW}\{{\{{\s*(\w+)\s*\}}\}}{_RAW}",\s*',
-                  r'{% if \2 is defined %}"\1": "{{ \2 }}",{% endif %}', text)
+    # (a text written before the expression, such as a collection's name, is kept with it)
+    text = re.sub(rf'"{_OPTIONAL}(\w+)":\s*"{_RAW}([^{{"]*)\{{\{{\s*(\w+)\s*\}}\}}{_RAW}",\s*',
+                  r'{% if \3 is defined %}"\1": "\2{{ \3 }}",{% endif %}', text)
     return re.sub(rf'"{_RAW}(.*?){_RAW}"', r"\1", text)
 
 
@@ -352,26 +396,112 @@ def _index_default(text: str, setting: str):
     return int(m.group(1) or m.group(2)) if m else None
 
 
-def _setup_operation(op_type: str):
+def _setup_operation(op_type: str, collection: str = None):
     """The setup step solr-orbit-workloads writes for delete-index, create-index or a bare refresh; None without one collection."""
-    c = _setup["collection"]
+    c = collection or _setup["collection"]
     if not c:
         return None
     # Solr keeps the config it loaded under a config set's name, so a config set that is deleted and uploaded again with other
     # content under the same name is served from that cache; a sorted index therefore has a config set name of its own,
     # written only in the procedure that passes `configset_name`, so the other procedures keep the collection's own.
-    name = {_OPTIONAL + "configset": _raw("{{ configset_name }}")} if _setup["sorted"] else {}
+    # With several collections each one has its own config set, so a procedure names a suffix for all of them instead.
+    several = not _setup["collection"]
+    name = ({_OPTIONAL + "configset": _raw(c + "{{ configset_suffix }}" if several else "{{ configset_name }}")}
+            if _setup["sorted"] else {})
     if op_type == "delete-index":
         return {"operation-type": "delete-collection", "collection": c, **name, "delete-configset": True, "ignore-missing": True}
     if op_type == "create-index":
         # a procedure that sorts the index names its own config set in `configset_path`
-        path = "{{ configset_path | default('configsets/%s') }}" % c if _setup["sorted"] else f"configsets/{c}"
+        path = ("configsets/%s{{ configset_suffix | default('') }}" if several else "{{ configset_path | default('configsets/%s') }}") % c \
+            if _setup["sorted"] else f"configsets/{c}"
         return {"operation-type": "create-collection", "collection": c, **name, "configset-path": path,
                 "num-shards": _raw("{{ num_shards | default(%d) }}" % _setup["shards"]),
                 "replication-factor": _raw("{{ replication_factor | default(%d) }}" % (_setup["replicas"] + 1))}
     if op_type == "refresh":
         return {"operation-type": "commit", "collection": c}
     return None
+
+
+def _setup_per_collection(items: list) -> list:
+    """Spell a bare delete or create step out once per declared collection.
+
+    OpenSearch's ``create-index`` with no index creates every index the workload declares. Solr Orbit's bare
+    ``delete-collection`` and ``create-collection`` act on the first collection only (their param sources say a workload
+    with several runs one step each), so a workload that declares several gets one explicit step for each.
+    """
+    if len(_declared_collections) < 2:
+        return items
+    result = []
+    for item in items:
+        op = item.get("operation") if isinstance(item, dict) else None
+        op_type = op.get("operation-type") if isinstance(op, dict) else op
+        bare = op_type in ("delete-collection", "create-collection") and (not isinstance(op, dict) or "collection" not in op)
+        if not bare or set(item) != {"operation"}:
+            result.append(item)
+            continue
+        upstream = "delete-index" if op_type == "delete-collection" else "create-index"
+        # a procedure cannot hold two tasks of one name, so each is named after its collection
+        result.extend({"name": f"{op_type}-{c}", "operation": _setup_operation(upstream, c)} for c in _declared_collections)
+    return result
+
+
+_BARE_STEP = re.compile(
+    r'\{\s*(?:"name"\s*:\s*"([^"]*)"\s*,\s*)?"operation"\s*:\s*'
+    r'(?:"(commit|optimize|wait-for-merges)"|\{\s*"operation-type"\s*:\s*"(commit|optimize|wait-for-merges)")')
+
+
+def _per_collection_tasks(text: str) -> str:
+    """Write each task of a bare ``commit``, ``optimize`` or ``wait-for-merges`` once per declared collection.
+
+    OpenSearch's refresh, force merge and the wait for merges with no index act on every index; Solr Orbit's act on the one
+    collection they name and refuse ``_all``, so a workload that declares several gets one task for each, named after it.
+    """
+    if len(_declared_collections) < 2:
+        return text
+    spans = _object_spans(text)
+    for start in sorted(spans, reverse=True):
+        end = spans[start]
+        task = text[start:end]
+        found = _BARE_STEP.match(task)
+        if not found or '"collection"' in task:
+            continue
+        name, op_type = found.group(1), found.group(2) or found.group(3)
+        copies = []
+        for c in _declared_collections:
+            copy = task
+            if name is not None:
+                copy = copy.replace(f'"name": "{name}"', f'"name": "{name}-{c}"', 1) if f'"name": "{name}"' in copy \
+                    else re.sub(r'"name"\s*:\s*"[^"]*"', f'"name": "{name}-{c}"', copy, count=1)
+            else:
+                copy = '{"name": "%s-%s", ' % (op_type, c) + copy[1:].lstrip()
+            if found.group(2):
+                copy = re.sub(r'"operation"(\s*):(\s*)"%s"' % op_type,
+                              lambda m, c=c: '"operation"%s:%s{"operation-type": "%s", "collection": "%s"}' % (m.group(1), m.group(2), op_type, c),
+                              copy, count=1)
+            else:
+                copy = re.sub(r'"operation-type"(\s*):(\s*)"%s"' % op_type,
+                              lambda m, c=c: '"operation-type"%s:%s"%s", "collection": "%s"' % (m.group(1), m.group(2), op_type, c),
+                              copy, count=1)
+            copies.append(copy)
+        text = text[:start] + ",\n".join(copies) + text[end:]
+    return text
+
+
+def _write_tasks_per_collection(output_dir: str):
+    """Apply _per_collection_tasks to the workload file, the shared parts and the test procedures."""
+    if len(_declared_collections) < 2:
+        return
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _per_collection_tasks(text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
 
 
 def _commit_task_name(name):
@@ -512,6 +642,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _collections_with_objects.clear()
     set_nested_fields_present(False)
     set_nested_leaf_types({})
+    _epoch_date_fields.clear()
+    _declared_collections.clear()
     issues = []
     skipped = []
 
@@ -525,7 +657,17 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     # --- Analyse the workload (renders Jinja2 to get the full structure) ---
     rendered_workload = _load_workload_json(workload_path)
 
-    indices = rendered_workload.get("indices", [])
+    _epoch_date_fields.update(_collect_epoch_date_fields(rendered_workload, source_dir, issues))
+
+    workload_name = os.path.basename(os.path.abspath(source_dir))
+    unused = {name: why for (workload, name), why in _UNUSED_COLLECTIONS.items() if workload == workload_name}
+    for name, why in unused.items():
+        if any(index.get("name") == name for index in rendered_workload.get("indices", [])):
+            issues.append(f"collection '{name}' is not declared: {why}")
+    rendered_workload["indices"] = [i for i in rendered_workload.get("indices", []) if i.get("name") not in unused]
+    indices = rendered_workload["indices"]
+    _unused_collections[:] = list(unused)
+    _declared_collections.extend(index["name"] for index in indices if index.get("name"))
     if len(indices) == 1 and indices[0].get("name"):
         _setup["collection"] = indices[0]["name"]
         body_file = indices[0].get("body")
@@ -571,10 +713,13 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _write_workloads_parts(output_dir, issues)
     _write_workloads_tasks(output_dir, issues)
     _drop_inert_keys(output_dir)
+    _rename_corpus_target(output_dir)
     _name_solr_in_descriptions(output_dir)
     _sort_indexes(output_dir, issues, source_dir)
+    _write_tasks_per_collection(output_dir)
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues)
     _drop_snapshot_branch(output_dir, issues)
+    _drop_left_out_branches(output_dir, issues)
     _remove_empty_operation_files(output_dir)
     _rename_test_procedures(output_dir, _SOLR_TEST_PROCEDURES)
 
@@ -640,6 +785,37 @@ def _has_nested(properties: dict) -> bool:
     """Whether a mapping has a nested field, at any depth."""
     return any(isinstance(config, dict) and (config.get("type") == "nested" or _has_nested(config.get("properties") or {}))
                for config in properties.values())
+def _collect_epoch_date_fields(rendered_workload: dict, source_dir: str, issues: list) -> dict:
+    """Date fields of the workload's index mappings that read an epoch number, with the unit.
+
+    A field's format is a ``||``-separated list tried in order, so the first epoch unit in it is the one a
+    number is read as. Only top-level fields are looked at. A field name that two collections give different
+    units is left out and reported: the bulk operation cannot tell which collection a document goes to.
+    """
+    found, conflicting = {}, set()
+    for index in rendered_workload.get("indices", []):
+        body_file = index.get("body")
+        body_abs = os.path.join(source_dir, body_file) if body_file else None
+        if not body_abs or not os.path.isfile(body_abs):
+            continue
+        try:
+            properties = _load_workload_json(body_abs).get("mappings", {}).get("properties", {})
+        except Exception:
+            continue  # reported by _generate_configsets_from_indices
+        for name, config in properties.items():
+            if not isinstance(config, dict) or config.get("type") != "date":
+                continue
+            unit = next((part.strip() for part in str(config.get("format", "")).split("||")
+                         if part.strip() in _EPOCH_UNITS), None)
+            if unit is None:
+                continue
+            if found.setdefault(name, unit) != unit:
+                conflicting.add(name)
+    for name in sorted(conflicting):
+        del found[name]
+        issues.append(f"bulk-index: date field '{name}' reads epoch_second in one collection and epoch_millis in "
+                      f"another, so no epoch unit is written for it; its numbers are sent as they are")
+    return found
 
 
 def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, output_dir: str, issues: list):
@@ -677,6 +853,15 @@ def _write_converted_workload_json(
     # 1. Rename "indices": → "collections":  (top-level key rename)
     #    Use word-boundary to avoid false matches like "field_indices"
     converted_text = re.sub(r'(?m)^(\s*)"indices"\s*:', r'\1"collections":', raw_text)
+    if _unused_collections:
+        cuts = {}
+        for start, end in _object_spans(converted_text).items():
+            head = converted_text[start:end]
+            head = head[:head.find("{", 1)] if "{" in head[1:] else head
+            found = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+            if found and found.group(1) in _unused_collections and '"operation' not in head:
+                cuts[(start, end)] = f"collection '{found.group(1)}'"
+        converted_text, _ = _cut_spans(converted_text, cuts)
 
     # 2. Replace "body": "<index_file>" → "configset-path": "configsets/<name>" for each index.
     #    Index specs use "body" as a string file path; operation "body" fields are dicts/objects,
@@ -690,6 +875,12 @@ def _write_converted_workload_json(
             converted_text = re.sub(
                 rf'"body"\s*:\s*"(?:{re.escape(body_file)}|\{{\{{[^"]*?{re.escape(body_file)}[^"]*?\}}\}})"',
                 f'"configset-path": "{configset_path}"',
+                converted_text,
+            )
+            # a body that names a template variable ("{{ index_body }}") is the same file, once for each index
+            converted_text = re.sub(
+                rf'("name"\s*:\s*"{re.escape(name)}"\s*,\s*)"body"\s*:\s*"\{{\{{[^"]*\}}\}}"',
+                lambda m: f'{m.group(1)}"configset-path": "{configset_path}"',
                 converted_text,
             )
 
@@ -1129,11 +1320,13 @@ def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
     is left out and the reason is reported: run on an unsorted collection it would measure something else and still succeed.
     """
     collection = _setup["collection"]
-    base = os.path.join(output_dir, "configsets", collection) if collection else None
-    schema = None
-    if base and os.path.isdir(base):
-        with open(os.path.join(base, "schema.xml"), encoding="utf-8") as f:
-            schema = f.read()
+    # with several collections every one is sorted the same way, each through a config set of its own named by a suffix
+    all_collections = [c for c in ([collection] if collection else _declared_collections)
+                       if os.path.isfile(os.path.join(output_dir, "configsets", c, "schema.xml"))]
+    schemas = {}
+    for c in all_collections:
+        with open(os.path.join(output_dir, "configsets", c, "schema.xml"), encoding="utf-8") as f:
+            schemas[c] = f.read()
     made = {}
     candidates = [(root, entry) for root, _dirs, files in os.walk(os.path.join(output_dir, "test_procedures")) for entry in files]
     candidates.append((output_dir, "workload.json"))  # procedures written in the workload itself
@@ -1163,9 +1356,11 @@ def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
             has_field, fields = _literal_setting(body, "index.sort.field")
             if not has_field:
                 continue
-            if schema is None:
-                refuse(start, "the workload has more than one collection, and a sort is set up for a workload with one")
+            if not schemas:
+                refuse(start, "the workload has no collection whose config set could be sorted")
                 continue
+            # a create step with no collection sets up every declared one, and each is sorted the same way
+            collections = all_collections
             if fields is None:
                 refuse(start, "the sort field is not a plain value")
                 continue
@@ -1177,7 +1372,7 @@ def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
             orders = (orders + ["asc"] * len(fields))[:len(fields)]
             uncarried = [k for k in _UNCARRIED_SORT_SETTINGS if f'"{k}"' in body]
             names = [normalize_field_name(name) for name in fields]
-            no_doc_values = [n for n in names if not _schema_sorts(schema, n)]
+            no_doc_values = sorted({n for n in names for c in collections if not _schema_sorts(schemas[c], n)})
             if uncarried:
                 refuse(start, f"{uncarried} have no counterpart in the merge policy")
                 continue
@@ -1185,23 +1380,35 @@ def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
                 refuse(start, f"{no_doc_values} are not fields with doc values" if no_doc_values else "the order is not asc or desc")
                 continue
             sort = ",".join(f"{n} {o}" for n, o in zip(names, orders))
-            if sort not in made:
-                name = f"{collection}_sorted" + (f"_{len(made) + 1}" if made else "")
-                target = os.path.join(output_dir, "configsets", name)
-                shutil.copytree(base, target)
-                config = os.path.join(target, "solrconfig.xml")
-                with open(config, encoding="utf-8") as f:
-                    solrconfig = f.read()
-                if "<indexConfig>" not in solrconfig or "mergePolicyFactory" in solrconfig:
-                    shutil.rmtree(target)
-                    refuse(start, "the config set has a merge policy of its own")
+            key = (sort, tuple(collections))
+            if key not in made:
+                suffix = "_sorted" + (f"_{len(made) + 1}" if made else "")
+                targets = []
+                for c in collections:
+                    config = os.path.join(output_dir, "configsets", c, "solrconfig.xml")
+                    with open(config, encoding="utf-8") as f:
+                        solrconfig = f.read()
+                    if "<indexConfig>" not in solrconfig or "mergePolicyFactory" in solrconfig:
+                        refuse(start, f"the config set of {c} has a merge policy of its own" if not collection
+                               else "the config set has a merge policy of its own")
+                        break
+                    targets.append((c, solrconfig))
+                else:
+                    for c, solrconfig in targets:
+                        target = os.path.join(output_dir, "configsets", c + suffix)
+                        shutil.copytree(os.path.join(output_dir, "configsets", c), target)
+                        with open(os.path.join(target, "solrconfig.xml"), "w", encoding="utf-8") as f:
+                            f.write(solrconfig.replace("<indexConfig>", "<indexConfig>\n" + _MERGE_POLICY % sort, 1))
+                        issues.append(f"config set {c + suffix}: the merge policy sorts the index by {sort}, as {entry} asks")
+                    made[key] = suffix
+                if key not in made:
                     continue
-                with open(config, "w", encoding="utf-8") as f:
-                    f.write(solrconfig.replace("<indexConfig>", "<indexConfig>\n" + _MERGE_POLICY % sort, 1))
-                made[sort] = name
-                issues.append(f"config set {name}: the merge policy sorts the index by {sort}, as {entry} asks")
             closing = text.index("%}", end)
-            edits.append((closing, f', configset_path="configsets/{made[sort]}", configset_name="{made[sort]}" '))
+            if collection:
+                name = collection + made[key]
+                edits.append((closing, f', configset_path="configsets/{name}", configset_name="{name}" '))
+            else:
+                edits.append((closing, f', configset_suffix="{made[key]}" '))
         new_text = text
         for position, insertion in sorted(edits, reverse=True):
             before = new_text[:position].rstrip()
@@ -1222,6 +1429,126 @@ def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
                         if "index.sort.field" in f.read():
                             issues.append(f"{entry}: the index sort it declares was not applied: only a sort named in a "
                                           "procedure's index settings is carried over, and every procedure here runs on an unsorted collection")
+
+
+# The two shared parts of a converted workload in Solr's terms: the cluster state read for a health check, and an optimize alone
+_CHECK_CLUSTER_HEALTH_PART = """{
+  "name": "check-cluster-health",
+  "operation": {
+    "operation-type": "raw-request",
+    "method": "GET",
+    "path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"
+  }
+}
+"""
+_OPTIMIZE_PART = """{
+  "operation": {
+    "operation-type": "optimize"{% if max_segments is defined %},
+    "max-segments": {{ max_segments }}{% endif %}
+  }
+}
+"""
+
+
+def _write_workloads_parts(output_dir: str, issues: list):
+    """
+    Write the cluster-health and force-merge parts of a converted workload for Solr.
+
+    Upstream waits for the cluster to be green, which a Solr collection creation already is when it returns, and after a
+    force-merge refreshes and waits for merges, which Solr's synchronous optimize has finished. A part that is not the
+    converted upstream one is left as it is.
+    """
+    parts = os.path.join(output_dir, "common_operations")
+    for filename, marker, text, said in (
+        ("check_cluster_health.json", '"operation-type": "cluster-health"', _CHECK_CLUSTER_HEALTH_PART,
+         "check-cluster-health reads the cluster state and does not wait for a status: a Solr collection creation has returned when it is read"),
+        ("force_merge.json", '"operation-type": "wait-for-merges"', _OPTIMIZE_PART,
+         "the force-merge part is an optimize alone: Solr's optimize returns when the merge is done, "
+         "so the refresh and the wait for merges that follow it upstream are left out"),
+    ):
+        path = os.path.join(parts, filename)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                if marker not in f.read():
+                    continue
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            issues.append(f"{filename}: {said}")
+
+
+_CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"operation-type": "raw-request", "method": "GET", '
+                              '"path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"}}')
+_OPTIMIZE_OPERATION = '{"operation-type": "optimize"{% if max_segments is defined %}, "max-segments": {{ max_segments }}{% endif %}}'
+# the task after a force merge is named after a commit by the time this runs: the rename of refresh-after-* comes first
+_AFTER_FORCE_MERGE_TASKS = ("commit-after-force-merge", "refresh-after-force-merge", "wait-until-merges-finish")
+
+
+def _write_workloads_tasks(output_dir: str, issues: list):
+    """
+    The same forms as ``_write_workloads_parts`` for the tasks a test procedure writes inline.
+
+    The cluster-health task, the force-merge operation (upstream gives it a request timeout and a parameter of its own) and
+    the refresh and the wait for merges after it. Textual, like the exclusions, because Jinja2 keeps the file from being parsed.
+    """
+    folder = os.path.join(output_dir, "test_procedures")
+    if not os.path.isdir(folder):
+        return
+    for entry in sorted(os.listdir(folder)):
+        if not entry.endswith(".json"):
+            continue
+        path = os.path.join(folder, entry)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        spans = _object_spans(text)
+        edits = []   # (start, end, replacement or None to remove the task)
+        for start, end in spans.items():
+            body = text[start:end]
+            head = body[:body.find("{", 1)] if "{" in body[1:] else body
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+            inner = any(start < s2 and e2 <= end for s2, e2 in spans.items())
+            if name and name.group(1) == "check-cluster-health" and '"operation-type": "cluster-health"' in body:
+                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK, "the check-cluster-health task"))
+            elif name and name.group(1) in _AFTER_FORCE_MERGE_TASKS and ('"operation-type": "wait-for-merges"' in body
+                                                                         or '"operation-type": "commit"' in body):
+                edits.append((start, end, None, f"the {name.group(1)} task"))
+            elif re.match(r'\{\s*"operation-type"\s*:\s*"optimize"', body) and not inner and "request-timeout" in body:
+                collection = re.search(r'"collection"\s*:\s*("(?:[^"\\]|\\.)*")', body)
+                replacement = _OPTIMIZE_OPERATION if not collection else _OPTIMIZE_OPERATION.replace(
+                    '"optimize"', '"optimize", "collection": ' + collection.group(1), 1)
+                edits.append((start, end, replacement, "the optimize operation"))
+        if not edits:
+            continue
+        for start, end, new, _what in sorted(edits, reverse=True):
+            if new is None:
+                after = re.match(r"\s*,", text[end:])
+                if after:
+                    end += after.end()
+                else:
+                    before = re.search(r",\s*$", text[:start])
+                    start = before.start() if before else start
+                text = text[:start] + text[end:]
+            else:
+                text = text[:start] + new + text[end:]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        issues.extend(f"{entry}: {what} written as in the shared parts" for *_rest, what in sorted(edits))
+
+
+_CORPUS_TARGET_KEY = re.compile(r'"target-index"(\s*:)')
+
+
+def _rename_corpus_target(output_dir: str):
+    """The key a corpus names its collection by is ``target-collection`` here. With one collection the loader falls back to it,
+    with several it is mandatory."""
+    path = os.path.join(output_dir, "workload.json")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    new_text = _CORPUS_TARGET_KEY.sub(r'"target-collection"\1', text)
+    if new_text != text:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new_text)
 
 
 # The two shared parts of a converted workload in Solr's terms: the cluster state read for a health check, and an optimize alone
@@ -1432,7 +1759,8 @@ def _cursor_mark(values: list) -> str:
     return base64.b64encode(bytes([2]) + body).decode()
 
 
-_ISO_INSTANT = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z")
+# An instant with a trailing Z, or a date alone, which OpenSearch reads as that day at 00:00 UTC
+_ISO_INSTANT = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z)?")
 
 
 def _cursor_value(kind: str, value):
@@ -1449,7 +1777,7 @@ def _cursor_value(kind: str, value):
     if kind == "pdate" and isinstance(value, str):
         m = _ISO_INSTANT.fullmatch(value)
         if m:
-            year, month, day, hour, minute, second = (int(g) for g in m.groups()[:6])
+            year, month, day, hour, minute, second = (int(g or 0) for g in m.groups()[:6])
             millis = int((m.group(7) or "0").ljust(3, "0"))
             try:
                 moment = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
@@ -1471,10 +1799,13 @@ def _search_after_body(body: dict, collection: str):
     drops the values would fetch the first page again and report success.
     """
     after, sort = body.get("search_after"), body.get("sort")
-    if collection not in {name for name, _ in _field_types}:
+    known = {name for name, _ in _field_types}
+    if collection not in known:
         # an operation names its collection with a template ({{ index_name | default('big5') }}), which is a placeholder while
-        # it is converted; the field types are kept under the workload's collection
-        collection = _setup["collection"]
+        # it is converted, or with a list of collections (an index pattern spelt out); the field types are kept under each
+        # declared collection, and the first one that has them speaks for the list
+        listed = [name for name in str(collection).split(",") if name in known]
+        collection = listed[0] if listed else _setup["collection"]
     clauses = sort if isinstance(sort, list) else [sort] if sort else []
     fields = []
     for clause in clauses:
@@ -1648,18 +1979,40 @@ def _exclude(op, reason, skipped, label=None):
 _JINJA_IF_TAG = re.compile(r"\{%-?\s*(?P<tag>if|elif|else|endif)\b(?P<cond>[^%]*?)-?%\}")
 
 
-def _without_snapshot_branch(text: str):
-    """*text* without the ``use_snapshot`` branch of every ``{% if use_snapshot %}...{% else %}...{% endif %}`` in it, and the
-    number of blocks removed. The tags are followed by their nesting, so an ``if`` inside the branch, or an ``endif`` of an
-    unrelated block after it, is not mistaken for the end of the one that is cut. A block with an ``elif`` is left as it is."""
-    removed = 0
+# Parameters that only a left-out feature reads: a branch that tests one is never taken, so it is cut, with the reason
+_LEFT_OUT_PARAMETERS = {
+    "use_snapshot": None,  # the reason is _SNAPSHOT_REASON
+    "generated_corpus": "the corpus it names is generated by a script the workload does not ship",
+    "ingest_pipeline": "it selects an ingest pipeline, and the ingest pipelines are left out",
+}
+
+
+def _dead_condition(cond: str, parameters):
+    """False when the ``if`` condition holds only while a parameter of a left-out feature is set, True when it holds exactly
+    while it is not (``not use_snapshot``), None when it says anything else."""
+    cond = cond.strip()
+    negated = re.fullmatch(r"not\s+(\w+)", cond)
+    if negated and negated.group(1) in parameters:
+        return True
+    parts = re.split(r"\s+and\s+", cond)
+    if all(any(re.search(rf"\b{re.escape(name)}\b", part) for name in parameters) and "not" not in part.split() for part in parts):
+        return False
+    return None
+
+
+def _without_branches_of(text: str, parameters):
+    """*text* without the branches of every ``{% if %}...{% elif %}...{% else %}...{% endif %}`` that test a parameter of a left-out
+    feature, and the names of the parameters whose branches were cut. The tags are followed by their nesting, so an ``if``
+    inside a branch, or an ``endif`` of an unrelated block after it, is not mistaken for the end of the one that is cut. A block
+    with a condition that tests anything else is left as it is."""
+    cut = []
+    position = 0
     while True:
-        opening = next((m for m in _JINJA_IF_TAG.finditer(text)
-                        if m.group("tag") == "if" and re.fullmatch(r"\s*(not\s+)?use_snapshot\s*", m.group("cond"))), None)
+        opening = next((m for m in _JINJA_IF_TAG.finditer(text, position)
+                        if m.group("tag") == "if" and _dead_condition(m.group("cond"), parameters) is not None), None)
         if opening is None:
-            return text, removed
-        negated = "not" in opening.group("cond")
-        depth, else_tag, close = 0, None, None
+            return text, cut
+        depth, branches, close = 0, [opening], None
         for tag in _JINJA_IF_TAG.finditer(text, opening.end()):
             if tag.group("tag") == "if":
                 depth += 1
@@ -1669,15 +2022,56 @@ def _without_snapshot_branch(text: str):
                     break
                 depth -= 1
             elif depth == 0:
-                if tag.group("tag") == "elif":
-                    return text, removed
-                else_tag = tag
+                branches.append(tag)
         if close is None:
-            return text, removed
-        yes = text[opening.end():else_tag.start() if else_tag else close.start()]
-        no = text[else_tag.end():close.start()] if else_tag else ""
-        text = text[:opening.start()] + (yes if negated else no).strip() + text[close.end():]
-        removed += 1
+            return text, cut
+        branches.append(close)
+        kept, resolved = "", True
+        for i, tag in enumerate(branches[:-1]):
+            body = text[tag.end():branches[i + 1].start()]
+            if tag.group("tag") == "else":
+                kept = body
+                break
+            value = _dead_condition(tag.group("cond"), parameters)
+            if value is None:
+                resolved = False
+                break
+            if value is True:
+                kept = body
+                break
+        if not resolved:
+            position = opening.end()
+            continue
+        cut.extend(name for name in parameters if re.search(rf"\b{re.escape(name)}\b", text[opening.start():close.end()]))
+        text = text[:opening.start()] + kept.strip() + text[close.end():]
+        position = opening.start()
+
+
+def _without_snapshot_branch(text: str):
+    """*text* without the ``use_snapshot`` branches (see ``_without_branches_of``), and the number of blocks removed."""
+    new_text, cut = _without_branches_of(text, ("use_snapshot",))
+    return new_text, len(cut)
+
+
+def _drop_left_out_branches(output_dir: str, issues: list):
+    """Cut the branches that test a parameter only a left-out feature reads, in the workload and its shared parts."""
+    paths = [os.path.join(output_dir, "workload.json")]
+    parts = os.path.join(output_dir, "common_operations")
+    if os.path.isdir(parts):
+        paths += [os.path.join(parts, entry) for entry in sorted(os.listdir(parts))]
+    for path in paths:
+        if not path.endswith(".json") or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        new_text, cut = _without_branches_of(text, tuple(_LEFT_OUT_PARAMETERS))
+        if new_text == text:
+            continue
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        for name in dict.fromkeys(cut):
+            issues.append(f"{os.path.basename(path)}: the branch on '{name}' is left out: "
+                          f"{_LEFT_OUT_PARAMETERS[name] or _SNAPSHOT_REASON}")
 
 
 def _drop_snapshot_branch(output_dir: str, issues: list):
@@ -1798,6 +2192,12 @@ def _cut_spans(text: str, cuts: dict):
     return text, dropped
 
 
+# A task that passes a search pipeline in its request parameters; the operations that create one have no Solr counterpart
+_PIPELINE_PARAM = re.compile(r'"search-pipeline"\s*:')
+_PIPELINE_REASON = ("its tasks pass a search pipeline and the operations that create the pipelines have no Solr counterpart; Solr "
+                    "ignores the unknown parameter, so it would measure the plain search under a pipeline's name")
+
+
 def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
     """Take the schedule tasks that run a skipped operation, and the procedures that exist only for one, out of the
     test procedures. Textual, like the renaming: a procedure Jinja2 cannot parse is copied as text."""
@@ -1805,8 +2205,6 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
     task = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in names)) if names else None
     procedures = {name: why for (workload, name), why in _EXCLUDED_PROCEDURES.items() if workload == workload_name}
     procedures.update(_excluded_procedures)
-    if not task and not procedures:
-        return
     removed_files = set()
     dropped_refs = []      # (folder, path) of the fragments that a procedure which was dropped collected
     for root, _dirs, files in os.walk(output_dir):
@@ -1825,6 +2223,8 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                 head = text[start:end]
                 head = head[:head.find("{", 1)] if "{" in head[1:] else head
                 found = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+                if found and '"schedule"' in head and _PIPELINE_PARAM.search(text[start:end]) and found.group(1) not in procedures:
+                    procedures[found.group(1)] = _PIPELINE_REASON
                 if found and found.group(1) in procedures and '"schedule"' in text[start:end]:
                     cuts[(start, end)] = f"procedure '{found.group(1)}': {procedures[found.group(1)]}"
                     dropped_refs.extend((root, ref) for ref in _collected_parts(text[start:end]))
@@ -1844,7 +2244,6 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)
             issues.extend(f"removed {d}" for d in dropped)
-
     for folder in ("test_procedures", "operations", "common_operations"):
         for root, dirs, files in os.walk(os.path.join(output_dir, folder), topdown=False):
             if not dirs and not files and root != output_dir:
@@ -1879,6 +2278,33 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                     f.write(text)
                 issues.extend(f"removed {d}" for d in dropped)
     _remove_orphaned_fragments(output_dir, dropped_refs, issues)
+
+
+def _resolve_collection_pattern(op, issues, skipped):
+    """Spell out an index pattern (``logs-*``) in an operation's target as the declared collections it matches.
+
+    A read gets all of them as a comma-separated list, which Solr searches as one whole. Any other operation gets the
+    first one: a request through a comma-separated path acts on the first collection only, so the others are named in
+    ``issues``. A pattern that matches no declared collection leaves the operation out. Returns False in that case.
+    """
+    target = op.get("collection")
+    if not isinstance(target, str) or "*" not in target:
+        return True
+    matched = [name for name in _declared_collections if fnmatch.fnmatchcase(name, target)]
+    op_type = op.get("operation-type") or op.get("type", "")
+    op_name = op.get("name", op_type)
+    if not matched:
+        return _exclude(op, f"target '{target}' matches none of the collections the workload declares: "
+                            f"{', '.join(_declared_collections) or 'none'}", skipped)
+    if op_type in _PATTERN_READ_OPS:
+        op["collection"] = ",".join(matched)
+        return True
+    op["collection"] = matched[0]
+    if len(matched) > 1:
+        issues.append(f"{op_name} ({op_type}): target '{target}' matches {len(matched)} collections and a Solr update "
+                      f"request acts on the first one only, so it was pointed at '{matched[0]}'; not covered: "
+                      f"{', '.join(matched[1:])}")
+    return True
 
 
 def _collected_parts(text: str):
@@ -1953,6 +2379,10 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         if solr_name != upstream_name:
             op["name"] = _renamed_operations.setdefault(upstream_name, solr_name)
 
+    # a bulk through an ingest pipeline: Solr has no pipeline of that name to apply, so it would index plainly under that name
+    if op_type == "bulk" and op.get("pipeline"):
+        return _exclude(op, f"it indexes through the ingest pipeline '{op['pipeline']}', which Solr has no counterpart of", skipped)
+
     if op_type == "index-stats" and _is_merge_wait(op):
         _convert_merge_wait(op)
         return True
@@ -1989,12 +2419,16 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     if op.get("operation-type") == "bulk-index" and _ZONELESS_DATE_FIELDS.get(_setup["collection"]):
         op.setdefault("zoneless-date-fields", list(_ZONELESS_DATE_FIELDS[_setup["collection"]]))
+    if op.get("operation-type") == "bulk-index" and _epoch_date_fields:
+        op.setdefault("epoch-date-fields", dict(_epoch_date_fields))
 
     # Rename index → collection
     if "index" in op:
         op["collection"] = op.pop("index")
     if "indices" in op:
         op["collection"] = op.pop("indices")
+    if not _resolve_collection_pattern(op, issues, skipped):
+        return False
 
     # For create-index → create-collection: inject absolute configset-path when available
     if op_type == "create-index" and output_dir:
@@ -2232,7 +2666,7 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
                     _convert_operation(op, issues, skipped, "", "")
                 if was_refresh and "name" in item:
                     item["name"] = _commit_task_name(item["name"])
-            return _serialise_jinja_fragment(ops_list, tokens, wrap_array=True)
+            return _serialise_jinja_fragment(_setup_per_collection(ops_list), tokens, wrap_array=True)
         except ValueError:
             # Complex Jinja2 — fall back to text substitution for known op-type strings
             result = _convert_operations_text(raw, issues, skipped)

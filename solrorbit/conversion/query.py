@@ -238,6 +238,9 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
         for field, value in node["term"].items():
             v = value.get("value", value) if isinstance(value, dict) else value
             field = normalize_field_name(field)
+            # A value with a space is one term, so it is quoted as `terms` does: unquoted, the space ends the value
+            if re.search(r"\s", str(v)):
+                return f'{field}:"{_escape_solr_phrase(v)}"'
             return f"{field}:{_escape_solr_value(v)}"
 
     if "terms" in node:
@@ -1021,6 +1024,7 @@ def _multi_terms_facet(agg_name: str, agg_def: dict, query=None):
     outer values, so the leaves hold the same top tuples as OpenSearch's; limiting the outer levels too (the obvious form)
     loses a tuple as soon as an outer field has more than ``size`` values. The answer is a tree that the caller reads for
     its ``size`` largest leaves, and every combination of the outer levels is counted, as OpenSearch counts them.
+    Each level is refined, so the counts are exact over any number of collections or shards (OpenSearch's default is not).
     Anything but ``terms`` of plain fields and a ``size`` (order, min_doc_count, missing, shard_size, a script) is not translated.
     """
     conf = agg_def["multi_terms"] or {}
@@ -1031,7 +1035,9 @@ def _multi_terms_facet(agg_name: str, agg_def: dict, query=None):
         logger.warning("multi_terms agg '%s' has a setting (order, min_doc_count, missing, a script) that is not translated — skipping",
                        agg_name)
         return None
-    levels = [{"type": "terms", "field": normalize_field_name(t["field"]), "sort": "count desc",
+    # refine: a request over several collections (or shards) takes each one's best values only, so a tuple's count would miss
+    # what the others hold for it; refine asks them for it
+    levels = [{"type": "terms", "field": normalize_field_name(t["field"]), "sort": "count desc", "refine": True,
                "limit": int(size) if i == len(terms) - 1 else -1} for i, t in enumerate(terms)]
     nested = agg_def.get("aggs") or agg_def.get("aggregations")
     if nested:
@@ -1761,6 +1767,44 @@ OS_TO_PYTHON_FORMAT = {
 }
 
 
+# OpenSearch date math (`now-5000d/d`) and Solr's (`NOW-5000DAYS/DAY`): the same arithmetic, other spelling. Solr has no week unit, so
+# `w` is not translated. A `{{ expression }}` standing for a number is carried through untouched.
+_DATE_MATH_UNITS = {"y": "YEAR", "M": "MONTH", "d": "DAY", "h": "HOUR", "H": "HOUR", "m": "MINUTE", "s": "SECOND"}
+_DATE_MATH_OP = re.compile(r"(?:([+-])(\d+|\x00\d+\x00)([yMdhHms])|/([yMdhHms]))")
+_JINJA_EXPRESSION = re.compile(r"\{\{.*?\}\}", re.DOTALL)
+
+
+def translate_date_math(text):
+    """The Solr date math for an OpenSearch ``now`` expression, or None when ``text`` is not one Solr can spell.
+
+    ``now-5000d/d`` becomes ``NOW-5000DAYS/DAY``; ``now`` alone becomes ``NOW``. Returns ``(solr_text, rounded)``, where ``rounded``
+    says the expression ends in a rounding (``/d``), which OpenSearch moves to the END of the unit for ``lte`` and ``gt``."""
+    if not isinstance(text, str) or not text.startswith("now"):
+        return None
+    expressions = []
+
+    def hide(match):
+        expressions.append(match.group(0))
+        return "\x00%d\x00" % (len(expressions) - 1)
+
+    rest = _JINJA_EXPRESSION.sub(hide, text[3:])
+    out, position, rounded = ["NOW"], 0, False
+    while position < len(rest):
+        match = _DATE_MATH_OP.match(rest, position)
+        if match is None:
+            return None
+        if match.group(4):
+            out.append("/" + _DATE_MATH_UNITS[match.group(4)])
+            rounded = True
+        else:
+            number = match.group(2)
+            if number.startswith("\x00"):
+                number = expressions[int(number.strip("\x00"))]
+            out.append("%s%s%sS" % (match.group(1), number, _DATE_MATH_UNITS[match.group(3)]))
+            rounded = False
+        position = match.end()
+    return "".join(out), rounded
+
 _ZONELESS_INSTANT = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2}(?:\.\d{1,3})?))?")
 
 
@@ -1780,8 +1824,11 @@ def _convert_date_to_solr_format(date_str, os_format=None) -> tuple:
     If the date is already in ISO format or conversion fails, returns the
     original string unchanged.
     """
-    if not isinstance(date_str, str) or date_str in ("*", "now"):
+    if not isinstance(date_str, str) or date_str == "*":
         return date_str, False
+    math = translate_date_math(date_str)
+    if math is not None:
+        return math
 
     # If format is provided, use it to parse the date
     if os_format:
@@ -1833,6 +1880,9 @@ def _round_date_only_bound(value: str) -> str:
     need translating, and naming the next day's first instant says that without
     depending on how fine Solr's date precision happens to be.
     """
+    if value.startswith("NOW") and re.search(r"/(?:YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)$", value):
+        # Date math rounded down to a unit: the first instant of the next unit is the same edge
+        return value + "+1" + value.rsplit("/", 1)[1] + "S"
     try:
         dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:

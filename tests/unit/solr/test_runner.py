@@ -339,6 +339,52 @@ class TestSolrBulkIndexHandler(unittest.TestCase):
         self.assertEqual(["update/json/docs"] * 2, [c.kwargs["handler"] for c in mock_sc.add.call_args_list])
 
 
+class TestSolrBulkIndexEpochDateFields(unittest.TestCase):
+    """A number in a date field the workload names is an epoch, and `pdate` takes only ISO-8601."""
+
+    def _sent(self, lines, epoch_fields):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": lines, "bulk-size": 500}
+        if epoch_fields is not None:
+            params["epoch-date-fields"] = epoch_fields
+        _run(SolrBulkIndex()(mock_sc, params))
+        return mock_sc.add.call_args[0][1]
+
+    def test_epoch_seconds_become_an_iso_instant(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": 893966178, "status": 200}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual("1998-04-30T19:56:18Z", docs[0]["@timestamp"])
+        self.assertEqual(200, docs[0]["status"])
+
+    def test_epoch_millis_keep_the_milliseconds(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"ts": 893966178123}'], {"ts": "epoch_millis"})
+        self.assertEqual("1998-04-30T19:56:18.123Z", docs[0]["ts"])
+
+    def test_a_string_in_an_epoch_field_is_left_alone(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": "1998-04-30T19:56:18Z"}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual("1998-04-30T19:56:18Z", docs[0]["@timestamp"])
+
+    def test_every_value_of_a_multivalued_field_is_converted(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"ts": [0, 86400]}'], {"ts": "epoch_second"})
+        self.assertEqual(["1970-01-01T00:00:00Z", "1970-01-02T00:00:00Z"], docs[0]["ts"])
+
+    def test_a_number_in_a_field_the_workload_did_not_name_is_unchanged(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": 893966178, "size": 24736}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual(24736, docs[0]["size"])
+
+    def test_without_the_parameter_nothing_changes(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": 893966178}'], None)
+        self.assertEqual(893966178, docs[0]["@timestamp"])
+
+    def test_an_update_action_converts_the_fields_it_sets(self):
+        docs = self._sent(['{"update": {"_id": "7"}}', '{"doc": {"@timestamp": 893966178}}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual({"set": "1998-04-30T19:56:18Z"}, docs[0]["@timestamp"])
+
+
 class TestSolrBulkIndexUpdateActions(unittest.TestCase):
     """An `update` action sends its `{"doc": ...}` fields as an atomic update of the existing document."""
 

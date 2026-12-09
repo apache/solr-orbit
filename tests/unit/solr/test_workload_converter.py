@@ -24,8 +24,11 @@ import re
 import tempfile
 import unittest
 
+from solrorbit.conversion import workload_converter as convert_module
 from solrorbit.conversion.workload_converter import (
     CONVERTED_MARKER,
+    _parse_jinja_fragment,
+    _serialise_jinja_fragment,
     _convert_merge_wait,
     _convert_merge_wait_text,
     _convert_operations_text,
@@ -715,6 +718,19 @@ class TestTranslateToSolrJsonDsl(unittest.TestCase):
         # query is not a dict, so we just get q=*:* and limit from size (not present here)
         self.assertEqual("*:*", result["query"])
 
+    def test_a_term_value_with_spaces_is_one_quoted_value(self):
+        """`request.raw` holds the whole request line; unquoted, the spaces end the value and Solr answers HTTP 400."""
+        result = translate_to_solr_json_dsl({"query": {"term": {"request.raw": {"value": "GET / HTTP/1.0"}}}})
+        self.assertEqual('request_raw:"GET / HTTP/1.0"', result["query"])
+
+    def test_a_term_value_with_a_quote_or_backslash_in_a_quoted_value_is_escaped(self):
+        result = translate_to_solr_json_dsl({"query": {"term": {"msg": 'say "hi" \\ now'}}})
+        self.assertEqual('msg:"say \\"hi\\" \\\\ now"', result["query"])
+
+    def test_a_term_value_without_spaces_is_escaped_as_before(self):
+        result = translate_to_solr_json_dsl({"query": {"term": {"url": "a/b:c"}}})
+        self.assertEqual(r"url:a\/b\:c", result["query"])
+
 
 class TestConvertAggregationsToFacets(unittest.TestCase):
     def test_empty_returns_empty(self):
@@ -889,9 +905,10 @@ class TestMultiTermsAggregation(unittest.TestCase):
 
     def test_outer_levels_are_unlimited_and_the_last_is_limited_to_size(self):
         facet = self._facet({"terms": [{"field": "process.name"}, {"field": "cloud.region"}, {"field": "host.name"}], "size": 5})["m"]
-        self.assertEqual({"type": "terms", "field": "process_name", "sort": "count desc", "limit": -1,
-                          "facet": {"t1": {"type": "terms", "field": "cloud_region", "sort": "count desc", "limit": -1,
-                                           "facet": {"t2": {"type": "terms", "field": "host_name", "sort": "count desc", "limit": 5}}}}},
+        self.assertEqual({"type": "terms", "field": "process_name", "sort": "count desc", "refine": True, "limit": -1,
+                          "facet": {"t1": {"type": "terms", "field": "cloud_region", "sort": "count desc", "refine": True, "limit": -1,
+                                           "facet": {"t2": {"type": "terms", "field": "host_name", "sort": "count desc",
+                                                            "refine": True, "limit": 5}}}}},
                          facet)
 
     def test_size_defaults_to_ten_as_in_opensearch(self):
@@ -909,6 +926,10 @@ class TestMultiTermsAggregation(unittest.TestCase):
                      {"terms": [{"field": "a"}]}):
             with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
                 self.assertEqual({}, self._facet(conf))
+
+    def test_every_level_is_refined_so_counts_are_exact_over_several_collections(self):
+        facet = self._facet({"terms": [{"field": "a"}, {"field": "b"}]})["m"]
+        self.assertTrue(facet["refine"] and facet["facet"]["t1"]["refine"])
 
 
 class TestIndexNameParameter(unittest.TestCase):
@@ -2116,11 +2137,6 @@ class TestSetupStepsForm(unittest.TestCase):
         from solrorbit.conversion.workload_converter import _jinja_restore, _raw
         self.assertEqual('{"n": {{ x | default(1) }}}', _jinja_restore(json.dumps({"n": _raw("{{ x | default(1) }}")}), []))
 
-    def test_with_several_collections_the_setup_steps_stay_bare(self):
-        out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
-        self.assertEqual("delete-collection", json.loads(out["common_operations/delete_index.json"])["operation"])
-        self.assertIn('"operation": "commit"', out["test_procedures/default.json"])
-        self.assertNotIn("refresh", out["test_procedures/default.json"])
 
     def test_the_task_named_after_a_refresh_is_named_after_a_commit(self):
         out, _ = self._convert_with_setup_steps(["c"], '{"settings": {}}')
@@ -2162,6 +2178,28 @@ class TestSetupStepsForm(unittest.TestCase):
         self.assertNotIn("refresh", out)
         self.assertIn("commit-after-index", out)
         self.assertIn("commit-after-merge", out)
+
+    def test_with_several_collections_each_gets_its_own_delete_and_create_step(self):
+        out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
+        deletes = json.loads("[" + out["common_operations/delete_index.json"] + "]")
+        self.assertEqual(
+            [{"name": "delete-collection-" + c,
+              "operation": {"operation-type": "delete-collection", "collection": c, "delete-configset": True,
+                            "ignore-missing": True}} for c in ("a", "b")], deletes)
+        creates = out["common_operations/create_index.json"]
+        for c in ("a", "b"):
+            self.assertIn('"collection": "%s"' % c, creates)
+            self.assertIn('"configset-path": "configsets/%s"' % c, creates)
+        self.assertEqual(2, creates.count('"operation-type": "create-collection"'))
+        self.assertIn('"name": "create-collection-b"', creates)
+        self.assertEqual(2, creates.count('"num-shards": {{ num_shards | default(1) }}'))
+
+    def test_with_several_collections_a_bare_refresh_is_a_commit_of_each(self):
+        out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
+        procedure = out["test_procedures/default.json"]
+        for c in ("a", "b"):
+            self.assertIn('"name": "commit-after-index-%s"' % c, procedure)
+            self.assertIn('{"operation-type": "commit", "collection": "%s"}' % c, procedure)
 
 
 class TestRenamedProcedures(unittest.TestCase):
@@ -2279,6 +2317,24 @@ class TestSearchAfter(unittest.TestCase):
             op = {"name": "after", "operation-type": "search", "body": {"query": {"match_all": {}}, "sort": [{"ts": "asc"}], "search_after": [value]}}
             self.assertFalse(_convert_operation(op, [], [], "", ""), value)
             self.assertIn("search_after", self.wc._excluded_operations["after"], value)
+
+    def test_a_list_of_collections_takes_the_field_types_of_its_first_known_collection(self):
+        self.wc._field_types[("c2", "ts")] = "pdate"
+        self.wc._setup.update(collection=None)  # as for a workload with several collections
+        op = {"name": "after", "operation-type": "search", "collection": "c,c2",
+              "body": {"query": {"match_all": {}}, "sort": [{"ts": "desc"}], "search_after": ["2023-01-01T23:59:58.000Z"]}}
+        self.assertTrue(_convert_operation(op, [], [], "", ""))
+        self.assertIn("cursorMark", op["body"]["params"])
+
+    def test_a_date_with_no_time_is_midnight_utc(self):
+        """OpenSearch reads `1998-06-10` in `strict_date_optional_time` as that day at 00:00 UTC (http_logs' mark)."""
+        self.assertEqual(897436800000, self.wc._cursor_value("pdate", "1998-06-10"))
+        op, _ = self._op({"query": {"match_all": {}}, "sort": [{"ts": "desc"}], "search_after": ["1998-06-10"]})
+        self.assertEqual(self.wc._cursor_mark([897436800000, ""]), op["body"]["params"]["cursorMark"])
+
+    def test_a_date_with_no_time_that_does_not_exist_or_has_no_zone_after_a_time_is_not_built(self):
+        self.assertIsNone(self.wc._cursor_value("pdate", "1998-02-30"))
+        self.assertIsNone(self.wc._cursor_value("pdate", "1998-06-10T12:00:00"))
 
 
 class TestScrollConversion(unittest.TestCase):
@@ -3147,7 +3203,7 @@ class TestIndexSort(unittest.TestCase):
             self._convert(procedures)
             self.assertIn("no counterpart", self.wc._excluded_procedures["sorted"], setting)
 
-    def test_with_more_than_one_collection_a_sorted_procedure_is_left_out(self):
+    def test_without_a_collection_whose_config_set_exists_a_sorted_procedure_is_left_out(self):
         self.wc._setup["collection"] = None
         out = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, out)
@@ -3157,7 +3213,7 @@ class TestIndexSort(unittest.TestCase):
         issues = []
         _sort_indexes(out, issues)
         self.assertEqual({"sorted", "dated"}, set(self.wc._excluded_procedures))
-        self.assertIn("more than one collection", self.wc._excluded_procedures["sorted"])
+        self.assertIn("no collection whose config set", self.wc._excluded_procedures["sorted"])
 
     def test_a_sorted_procedure_written_in_workload_json_is_looked_at_too(self):
         out = tempfile.mkdtemp()
@@ -3215,6 +3271,77 @@ class TestIndexSort(unittest.TestCase):
         with open(os.path.join(d, "default.json"), "w", encoding="utf-8") as f:
             f.write('{"x": 1}')
         self.assertFalse(_declares_index_sort(d))
+
+
+class TestIndexSortOfSeveralCollections(unittest.TestCase):
+    """A procedure that sorts the index of a workload with several collections: a config set of its own for each, chosen by a suffix."""
+    SCHEMA = TestIndexSort.SCHEMA
+    SOLRCONFIG = TestIndexSort.SOLRCONFIG
+    PROCEDURES = ('[{"name": "sorted", "schedule": [\n'
+                  '  {% with default_index_settings={"index.sort.field": "pickup_datetime", "index.sort.order": "desc"}, index_name="a-*" %}\n'
+                  '  {{ x }}\n  {% endwith %}\n]},\n'
+                  ' {"name": "plain", "schedule": [\n  {% with default_index_settings={}, index_name="a-*" %}\n  {{ y }}\n  {% endwith %}\n]}]\n')
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        wc._setup["collection"] = None
+        wc._setup["sorted"] = True
+        wc._declared_collections[:] = ["a-1", "a-2"]
+        wc._excluded_procedures.clear()
+
+    def tearDown(self):
+        self.wc._setup["sorted"] = False
+        self.wc._declared_collections[:] = []
+        self.wc._excluded_procedures.clear()
+
+    def _convert(self, schema=None, solrconfig=None):
+        out = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, out)
+        for c in ("a-1", "a-2"):
+            os.makedirs(os.path.join(out, "configsets", c))
+            for name, text in (("schema.xml", schema or self.SCHEMA), ("solrconfig.xml", solrconfig or self.SOLRCONFIG)):
+                with open(os.path.join(out, "configsets", c, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+        os.makedirs(os.path.join(out, "test_procedures"))
+        with open(os.path.join(out, "test_procedures", "default.json"), "w", encoding="utf-8") as f:
+            f.write(self.PROCEDURES)
+        issues = []
+        _sort_indexes(out, issues)
+        with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+            return out, f.read(), issues
+
+    def test_each_collection_gets_a_sorted_config_set_and_the_procedure_names_the_suffix(self):
+        out, text, _ = self._convert()
+        for c in ("a-1", "a-2"):
+            with open(os.path.join(out, "configsets", c + "_sorted", "solrconfig.xml"), encoding="utf-8") as f:
+                self.assertIn('<str name="sort">pickup_datetime desc</str>', f.read())
+        self.assertIn('index_name="a-*", configset_suffix="_sorted" %}', text)
+        self.assertEqual(1, text.count("configset_suffix"))  # the plain procedure is left as it was
+        self.assertEqual({}, self.wc._excluded_procedures)
+
+    def test_a_sort_field_that_one_collection_does_not_sort_leaves_the_procedure_out(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, out)
+        for c, schema in (("a-1", self.SCHEMA), ("a-2", self.SCHEMA.replace('<field name="pickup_datetime" type="pdate" indexed="true" stored="true" />',
+                                                                           '<field name="other" type="pdate" />'))):
+            os.makedirs(os.path.join(out, "configsets", c))
+            for name, text in (("schema.xml", schema), ("solrconfig.xml", self.SOLRCONFIG)):
+                with open(os.path.join(out, "configsets", c, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+        os.makedirs(os.path.join(out, "test_procedures"))
+        with open(os.path.join(out, "test_procedures", "default.json"), "w", encoding="utf-8") as f:
+            f.write(self.PROCEDURES)
+        _sort_indexes(out, [])
+        self.assertIn("sorted", self.wc._excluded_procedures)
+        self.assertFalse(any(d.endswith("_sorted") for d in os.listdir(os.path.join(out, "configsets"))))
+
+    def test_the_setup_steps_read_the_suffix_for_the_path_and_for_the_config_set_name(self):
+        create = self.wc._unquote_raw(json.dumps(_setup_operation("create-index", "a-1")))
+        self.assertIn('"configset-path": "configsets/a-1{{ configset_suffix | default(\'\') }}"', create)
+        self.assertIn('{% if configset_suffix is defined %}"configset": "a-1{{ configset_suffix }}",{% endif %}', create)
+        delete = self.wc._unquote_raw(json.dumps(_setup_operation("delete-index", "a-1")))
+        self.assertIn('{% if configset_suffix is defined %}"configset": "a-1{{ configset_suffix }}",{% endif %}', delete)
 
 
 class TestNestedQueries(unittest.TestCase):
@@ -3349,3 +3476,441 @@ class TestNestedQueries(unittest.TestCase):
                 self.assertIn('name="_nest_path_"', f.read())
             with open(os.path.join(dst, "configsets", "q", "solrconfig.xml")) as f:
                 self.assertNotIn("dots-to-underscores", f.read())  # a nested field is not an object to flatten
+
+
+class TestEpochDateFields(unittest.TestCase):
+    """A bulk operation names the date fields whose corpus values are epoch numbers: `pdate` takes ISO-8601 only."""
+
+    @staticmethod
+    def _index(**fields):
+        return json.dumps({"mappings": {"properties": {
+            name: {"type": "date", "format": fmt} if fmt else {"type": "keyword"} for name, fmt in fields.items()}}})
+
+    def _convert(self, indices):
+        """indices: {collection: index.json text}. Returns (the bulk operation, the conversion issues)."""
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for name, text in indices.items():
+            with open(os.path.join(src, f"{name}.json"), "w") as f:
+                f.write(text)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({
+                "indices": [{"name": name, "body": f"{name}.json"} for name in indices],
+                "operations": [{"name": "index-append", "operation-type": "bulk", "bulk-size": 5000},
+                               {"name": "q", "operation-type": "search", "body": {"query": {"match_all": {}}}}],
+                "test_procedures": [{"name": "default", "schedule": [{"operation": "index-append"}, {"operation": "q"}]}],
+            }, f)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            operations = {op["name"]: op for op in json.load(f)["operations"]}
+        return operations, result["issues"]
+
+    def test_the_first_epoch_format_of_a_date_field_is_written_on_the_bulk_operation(self):
+        ops, _ = self._convert({"logs": self._index(ts="strict_date_optional_time||epoch_second")})
+        self.assertEqual({"ts": "epoch_second"}, ops["index-append"]["epoch-date-fields"])
+
+    def test_epoch_millis_after_a_pattern_is_found_too(self):
+        ops, _ = self._convert({"hits": self._index(
+            ts="yyyy-MM-dd HH:mm:ss||strict_date_optional_time||epoch_millis")})
+        self.assertEqual({"ts": "epoch_millis"}, ops["index-append"]["epoch-date-fields"])
+
+    def test_collections_with_the_same_mapping_give_one_entry(self):
+        same = self._index(ts="strict_date_optional_time||epoch_second")
+        ops, _ = self._convert({"logs-1": same, "logs-2": same})
+        self.assertEqual({"ts": "epoch_second"}, ops["index-append"]["epoch-date-fields"])
+
+    def test_a_date_without_an_epoch_format_and_a_keyword_add_nothing(self):
+        ops, _ = self._convert({"logs": self._index(ts="strict_date_optional_time", host=None)})
+        self.assertNotIn("epoch-date-fields", ops["index-append"])
+
+    def test_two_units_for_one_field_name_write_nothing_and_say_so(self):
+        ops, issues = self._convert({"a": self._index(ts="epoch_second"), "b": self._index(ts="epoch_millis")})
+        self.assertNotIn("epoch-date-fields", ops["index-append"])
+        self.assertTrue(any("'ts'" in issue and "epoch" in issue for issue in issues), issues)
+
+    def test_only_the_bulk_operation_carries_it(self):
+        ops, _ = self._convert({"logs": self._index(ts="epoch_second")})
+        self.assertNotIn("epoch-date-fields", ops["q"])
+
+
+
+
+class TestConfigsetPathOfAJinjaBody(unittest.TestCase):
+    """An index whose ``body`` is a template variable (``"{{ index_body }}"``) still gets the config set of its collection."""
+
+    def test_each_collection_names_its_configset(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "index.json"), "w") as f:
+            f.write('{"mappings": {"properties": {"f": {"type": "keyword"}}}}')
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write('{% set index_body = "index.json" %}\n{\n"indices": [\n'
+                    '  {"name": "a", "body": "{{ index_body }}"},\n  {"name": "b", "body": "{{ index_body }}"}],\n'
+                    ' "schedule": []}')
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            out = f.read()
+        self.assertIn('{"name": "a", "configset-path": "configsets/a"}', out)
+        self.assertIn('{"name": "b", "configset-path": "configsets/b"}', out)
+
+
+class TestBareStepsOverSeveralCollections(unittest.TestCase):
+    """A commit, optimize or wait-for-merges that names no collection acts on one of them in Solr: one task for each."""
+
+    def setUp(self):
+        convert_module._declared_collections[:] = ["a", "b"]
+
+    def tearDown(self):
+        convert_module._declared_collections[:] = []
+
+    def test_a_named_commit_is_one_task_per_collection(self):
+        out = convert_module._per_collection_tasks('[{"name": "commit-after-index", "operation": "commit"}]')
+        tasks = json.loads(out)
+        self.assertEqual(["commit-after-index-a", "commit-after-index-b"], [t["name"] for t in tasks])
+        self.assertEqual([{"operation-type": "commit", "collection": c} for c in ("a", "b")], [t["operation"] for t in tasks])
+
+    def test_an_optimize_with_a_template_condition_and_no_name_gets_one(self):
+        text = '{"operation": {"operation-type": "optimize"{% if m is defined %}, "max-segments": {{ m }}{% endif %}}}'
+        out = convert_module._per_collection_tasks(text)
+        self.assertEqual(2, out.count("{% if m is defined %}"))
+        self.assertIn('"name": "optimize-a"', out)
+        self.assertIn('"operation-type": "optimize", "collection": "b"', out)
+
+    def test_wait_for_merges_keeps_its_other_keys(self):
+        text = ('{"name": "wait", "operation": {"operation-type": "wait-for-merges", "retry-wait-period": 2.0, '
+                '"include-in-reporting": false}}')
+        tasks = json.loads("[" + convert_module._per_collection_tasks(text) + "]")
+        self.assertEqual({"operation-type": "wait-for-merges", "collection": "b", "retry-wait-period": 2.0,
+                          "include-in-reporting": False}, tasks[1]["operation"])
+
+    def test_a_step_that_names_its_collection_and_other_operations_are_left_alone(self):
+        text = ('[{"name": "x", "operation": {"operation-type": "commit", "collection": "a"}}, '
+                '{"name": "q", "operation": "match-all"}]')
+        self.assertEqual(text, convert_module._per_collection_tasks(text))
+
+    def test_one_collection_changes_nothing(self):
+        convert_module._declared_collections[:] = ["a"]
+        text = '[{"name": "c", "operation": "commit"}]'
+        self.assertEqual(text, convert_module._per_collection_tasks(text))
+
+
+class TestHttpLogsProceduresWithoutASolrCounterpart(unittest.TestCase):
+    """http_logs' gRPC and ingest-pipeline procedures exist for something Solr has no counterpart of: they are left out."""
+
+    def test_the_three_procedures_are_removed_and_the_others_kept(self):
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "test_procedures"))
+        path = os.path.join(out, "test_procedures", "default.json")
+        names = ["append-no-conflicts", "grpc-append-no-conflicts-index-only", "append-index-only-with-ingest-pipeline",
+                 "append-no-conflicts-index-reindex-only", "update"]
+        with open(path, "w") as f:
+            f.write("[" + ",\n".join('{"name": "%s", "schedule": [{"operation": "match-all"}]}' % n for n in names) + "]")
+        issues = []
+        convert_module._remove_excluded_tasks(out, "http_logs", issues)
+        with open(path) as f:
+            kept = [p["name"] for p in json.loads(f.read())]
+        self.assertEqual(["append-no-conflicts", "update"], kept)
+        self.assertEqual(3, sum(1 for i in issues if i.startswith("removed procedure")), issues)
+
+
+class TestCollectionOnlyAReindexFilled(unittest.TestCase):
+    """http_logs declares ``reindexed-logs`` for the reindex alone; with the reindex left out nothing loads it, and an empty
+    collection would still be created, committed, merged and given a sorted config set in every procedure."""
+
+    def _convert(self, name):
+        src = os.path.join(tempfile.mkdtemp(), name)
+        os.makedirs(src)
+        self.addCleanup(__import__("shutil").rmtree, os.path.dirname(src))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write(json.dumps({
+                "indices": [{"name": "logs-a"}, {"name": "reindexed-logs"}, {"name": "logs-b"}],
+                "corpora": [{"name": "c", "documents": [{"target-index": "logs-a", "source-file": "a.json", "document-count": 1}]}],
+                "schedule": [],
+            }, indent=2))
+        dst = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, dst)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return json.loads(f.read()), result, dst
+
+    def test_the_collection_is_not_declared_and_gets_no_config_set(self):
+        out, result, dst = self._convert("http_logs")
+        self.assertEqual(["logs-a", "logs-b"], [c["name"] for c in out["collections"]])
+        self.assertFalse(os.path.exists(os.path.join(dst, "configsets", "reindexed-logs")))
+        self.assertTrue(any("reindexed-logs" in i and "reindex" in i for i in result["issues"]), result["issues"])
+
+    def test_another_workload_keeps_a_collection_of_that_name(self):
+        out, _, _ = self._convert("something_else")
+        self.assertEqual(["logs-a", "reindexed-logs", "logs-b"], [c["name"] for c in out["collections"]])
+
+
+class TestParametersOfLeftOutFeatures(unittest.TestCase):
+    """http_logs reads ``generated_corpus`` and ``ingest_pipeline`` only for features that are left out (a corpus that upstream's
+    expand script generates, and the ingest pipelines); the branches that test them name files the workload does not ship."""
+
+    WORKLOAD = """{
+  "indices": [{"name": "logs-a"}],
+  "corpora": [
+    {%- if generated_corpus is defined %}
+    {"name": "gen", "documents": [{{ benchmark.collect(parts="gen-docs-*.json") }}]}
+    {%- elif ingest_pipeline is defined and ingest_pipeline == "grok" %}
+    {"name": "unparsed", "documents": [{"target-index": "logs-a", "source-file": "u.json", "document-count": 1}]}
+    {%- else %}
+    {"name": "plain", "documents": [{"target-index": "logs-a", "source-file": "a.json", "document-count": 1,
+       {% if use_zstd %}"x": 1{% else %}"x": 2{% endif %}}]}
+    {%- endif %}
+  ],
+  "schedule": []
+}
+"""
+
+    def _convert(self, name):
+        src = os.path.join(tempfile.mkdtemp(), name)
+        os.makedirs(src)
+        self.addCleanup(__import__("shutil").rmtree, os.path.dirname(src))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write(self.WORKLOAD)
+        dst = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, dst)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return f.read(), result
+
+    def test_the_branches_are_dropped_and_the_plain_one_kept_with_the_condition_inside_it(self):
+        text, result = self._convert("http_logs")
+        self.assertNotIn("generated_corpus", text)
+        self.assertNotIn("ingest_pipeline", text)
+        self.assertNotIn("unparsed", text)
+        self.assertIn('"name": "plain"', text)
+        self.assertIn("{% if use_zstd %}", text)  # a condition of the kept branch is not ours to remove
+        self.assertTrue(any("generated_corpus" in i for i in result["issues"]), result["issues"])
+
+    def test_a_branch_that_tests_anything_else_is_left_as_it_is(self):
+        text, cut = convert_module._without_branches_of(
+            "{% if generated_corpus is defined %}a{% elif other %}b{% else %}c{% endif %}", ("generated_corpus",))
+        self.assertEqual(([], "{% if generated_corpus is defined %}a{% elif other %}b{% else %}c{% endif %}"), (cut, text))
+
+
+class TestBulkThroughAPipeline(unittest.TestCase):
+    """A bulk that names an ingest pipeline would index as a plain bulk on Solr, which has no pipeline of that name to apply."""
+
+    def test_the_operation_is_left_out_and_a_plain_bulk_kept(self):
+        issues, skipped = [], []
+        piped = {"name": "index-with-pipeline", "operation-type": "bulk", "bulk-size": 5000, "pipeline": "p"}
+        plain = {"name": "index-append", "operation-type": "bulk", "bulk-size": 5000}
+        self.assertFalse(convert_module._convert_operation(piped, issues, skipped, "", ""))
+        self.assertTrue(convert_module._convert_operation(plain, issues, skipped, "", ""))
+        self.assertEqual(["index-with-pipeline"], skipped)
+        self.assertIn("ingest pipeline", convert_module._excluded_operations["index-with-pipeline"])
+        convert_module._excluded_operations.clear()
+
+
+class TestProcedureThatNamesASearchPipeline(unittest.TestCase):
+    """A task that passes a search pipeline names something no step of the converted workload creates: Solr ignores the unknown
+    request parameter, so the procedure would run, report no error and measure the plain search under a pipeline's name."""
+
+    PIPELINED = ('{"name": "pipelined", "schedule": [{"name": "m", "operation": "match-all", '
+                 '"request-params": {"search-pipeline": "p"}}]}')
+    PLAIN = '{"name": "plain", "schedule": [{"operation": "match-all"}]}'
+
+    def _kept(self, path_in_output, text):
+        out = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, out)
+        path = os.path.join(out, path_in_output)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        issues = []
+        convert_module._remove_excluded_tasks(out, "any_workload", issues)
+        with open(path) as f:
+            return json.loads(f.read()), issues
+
+    def test_the_procedure_is_left_out_with_the_reason_and_the_other_is_kept(self):
+        kept, issues = self._kept("test_procedures/default.json", "[" + self.PIPELINED + "," + self.PLAIN + "]")
+        self.assertEqual(["plain"], [p["name"] for p in kept])
+        self.assertTrue(any("pipelined" in i and "search pipeline" in i for i in issues), issues)
+
+    def test_a_workload_that_holds_its_procedures_is_not_cut_as_a_whole(self):
+        kept, _ = self._kept("workload.json", '{"name": "w", "test_procedures": [' + self.PIPELINED + "," + self.PLAIN + "]}")
+        self.assertEqual(["plain"], [p["name"] for p in kept["test_procedures"]])
+
+
+class TestCorpusTargetCollection(unittest.TestCase):
+    """The loader reads ``target-collection`` in a corpus; a workload of several collections cannot load without it."""
+
+    def _convert(self, workload_text):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write(workload_text)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return f.read()
+
+    def test_target_index_of_each_document_file_becomes_target_collection(self):
+        out = self._convert(json.dumps({
+            "indices": [{"name": "a"}, {"name": "b"}],
+            "corpora": [{"name": "c", "documents": [
+                {"target-index": "a", "source-file": "a.json", "document-count": 1},
+                {"target-index": "b", "source-file": "b.json", "document-count": 1}]}],
+            "schedule": [],
+        }))
+        self.assertNotIn("target-index", out)
+        self.assertEqual(
+            [d["target-collection"] for d in json.loads(out)["corpora"][0]["documents"]], ["a", "b"])
+
+    def test_a_field_that_is_named_like_the_key_is_left_alone(self):
+        out = self._convert(json.dumps({
+            "indices": [{"name": "a"}],
+            "corpora": [{"name": "c", "documents": [{"source-file": "a.json", "document-count": 1}]}],
+            "schedule": [],
+            "meta": "target-index",
+        }))
+        self.assertIn('"meta": "target-index"', out)
+
+
+class TestIndexPatternTarget(unittest.TestCase):
+    """Solr has no wildcard collection name (`/solr/logs-*/query` is a 404), so a pattern is spelt out."""
+
+    COLLECTIONS = ["logs-1", "logs-2", "reindexed-logs"]
+
+    def _convert(self, operations):
+        """Returns (the converted operations by name, the conversion result)."""
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({
+                "indices": [{"name": name} for name in self.COLLECTIONS],
+                "operations": operations,
+                "test_procedures": [{"name": "default", "schedule": [{"operation": op["name"]} for op in operations]}],
+            }, f)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return {op["name"]: op for op in json.load(f)["operations"]}, result
+
+    @staticmethod
+    def _search(name, index):
+        return {"name": name, "operation-type": "search", "index": index, "body": {"query": {"match_all": {}}}}
+
+    def test_a_pattern_becomes_the_declared_collections_it_matches_in_declaration_order(self):
+        ops, _ = self._convert([self._search("q", "logs-*")])
+        self.assertEqual("logs-1,logs-2", ops["q"]["collection"])
+
+    def test_a_pattern_matching_one_collection_names_that_collection(self):
+        ops, _ = self._convert([self._search("q", "re*")])
+        self.assertEqual("reindexed-logs", ops["q"]["collection"])
+
+    def test_a_literal_name_and_a_target_without_a_pattern_are_unchanged(self):
+        ops, _ = self._convert([self._search("a", "logs-1"), self._search("b", "logs-1,logs-2")])
+        self.assertEqual("logs-1", ops["a"]["collection"])
+        self.assertEqual("logs-1,logs-2", ops["b"]["collection"])
+
+    def test_a_scroll_over_a_pattern_is_spelt_out_too(self):
+        op = self._search("s", "logs-*")
+        op.update({"pages": 2, "results-per-page": 10})
+        ops, _ = self._convert([op])
+        self.assertEqual("logs-1,logs-2", ops["s"]["collection"])
+
+    def test_a_pattern_that_matches_no_declared_collection_leaves_the_operation_out_and_says_why(self):
+        ops, result = self._convert([self._search("q", "nothing-*"), self._search("kept", "logs-1")])
+        self.assertNotIn("q", ops)
+        self.assertIn("kept", ops)
+        self.assertIn("q", result["skipped"])
+        self.assertIn("nothing-*", convert_module._excluded_operations["q"])
+
+    def test_an_operation_that_writes_gets_the_first_match_and_the_rest_are_named(self):
+        ops, result = self._convert([{"name": "merge", "operation-type": "force-merge", "index": "logs-*"}])
+        self.assertEqual("logs-1", ops["merge"]["collection"])
+        self.assertTrue(any("merge" in issue and "logs-2" in issue for issue in result["issues"]), result["issues"])
+
+
+class TestJinjaInsideLiteralsAndLoops(unittest.TestCase):
+    """An expression inside a string literal, and a for block that writes array elements, must not keep a fragment from parsing."""
+
+    RANGE = ('{"name": "q", "operation-type": "search", "body": {"query": {"match": {"title": '
+             '"{{ prefix | default(\'a\') }}-{{ n }} tail"}}}}')
+    LOOP = ('{"name": "r", "operation-type": "search", "body": {"query": {"bool": {"must": [\n'
+            '{% for i in range(1, 4) %}{"term": {"f{{i}}": "v"}}{% if not loop.last %},{% endif %}\n{% endfor %}\n]}}}}')
+
+    def test_an_expression_inside_a_string_literal_parses_and_is_written_back_unchanged(self):
+        parsed, tokens = _parse_jinja_fragment(self.RANGE)
+        self.assertEqual("search", parsed["operation-type"])
+        self.assertIn('"title": "{{ prefix | default(\'a\') }}-{{ n }} tail"', _serialise_jinja_fragment(parsed, tokens))
+
+    def test_a_for_block_inside_an_array_parses_and_is_written_back_unchanged(self):
+        parsed, tokens = _parse_jinja_fragment(self.LOOP)
+        self.assertEqual(1, len(parsed["body"]["query"]["bool"]["must"]))
+        out = _serialise_jinja_fragment(parsed, tokens)
+        self.assertIn("{% for i in range(1, 4) %}", out)
+        self.assertIn("{% endfor %}", out)
+
+    def test_both_render_to_what_they_rendered_to_before_the_conversion(self):
+        import jinja2
+        env = jinja2.Environment()
+        for text in (self.RANGE, self.LOOP):
+            parsed, tokens = _parse_jinja_fragment(text)
+            self.assertEqual(json.loads(env.from_string(text).render(n=3)),
+                             json.loads(env.from_string(_serialise_jinja_fragment(parsed, tokens)).render(n=3)))
+
+    def test_a_workload_with_both_is_converted_and_not_copied_as_it_was(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "index.json"), "w") as f:
+                json.dump({"mappings": {"properties": {"title": {"type": "text"}}}}, f)
+            os.makedirs(os.path.join(src, "operations"))
+            with open(os.path.join(src, "operations", "default.json"), "w") as f:
+                f.write(self.RANGE + ",\n" + self.LOOP)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                f.write('{"version": 2, "indices": [{"name": "logs", "body": "index.json"}], "corpora": [], '
+                        '"operations": [{% import "benchmark.helpers" as benchmark with context %}{{ benchmark.collect(parts="operations/*.json") }}]}')
+            result = convert_opensearch_workload(src, os.path.join(dst, "out"))
+            with open(os.path.join(dst, "out", "operations", "default.json")) as f:
+                text = f.read()
+        self.assertFalse([i for i in result["issues"] if "cannot parse" in i], result["issues"])
+        self.assertNotIn('"match": {', text)
+        self.assertIn("{{ prefix | default('a') }}", text)
+
+
+class TestDateMath(unittest.TestCase):
+    """`now-5000d/d` in OpenSearch and `NOW-5000DAYS/DAY` in Solr are the same arithmetic."""
+
+    def test_the_units_and_the_rounding_are_spelled_as_solr_spells_them(self):
+        from solrorbit.conversion.query import translate_date_math
+        self.assertEqual(("NOW", False), translate_date_math("now"))
+        self.assertEqual(("NOW/DAY", True), translate_date_math("now/d"))
+        self.assertEqual(("NOW-5000DAYS/DAY", True), translate_date_math("now-5000d/d"))
+        self.assertEqual(("NOW+1HOURS-30MINUTES", False), translate_date_math("now+1h-30m"))
+        self.assertEqual(("NOW-2MONTHS/MONTH", True), translate_date_math("now-2M/M"))
+
+    def test_an_expression_that_stands_for_the_number_is_carried_through(self):
+        from solrorbit.conversion.query import translate_date_math
+        self.assertEqual(("NOW-{{ n | default(3) }}DAYS/DAY", True), translate_date_math("now-{{ n | default(3) }}d/d"))
+
+    def test_what_solr_cannot_spell_is_not_translated(self):
+        from solrorbit.conversion.query import translate_date_math
+        for text in ("now/w", "now-1w", "nowhere", "1998-01-01", "now-d", None, 5):
+            self.assertIsNone(translate_date_math(text), text)
+
+    def test_range_bounds_in_date_math(self):
+        out = translate_to_solr_json_dsl({"query": {"range": {"@timestamp": {"gte": "now-5000d/d", "lt": "now/d"}}}})
+        self.assertEqual("@timestamp:[NOW-5000DAYS/DAY TO NOW/DAY}", out["query"])
+
+    def test_an_lte_or_gt_bound_rounded_up_names_the_first_instant_of_the_next_unit(self):
+        self.assertEqual("@timestamp:[* TO NOW/DAY+1DAYS}",
+                         translate_to_solr_json_dsl({"query": {"range": {"@timestamp": {"lte": "now/d"}}}})["query"])
+        self.assertEqual("@timestamp:[NOW-1HOURS/HOUR+1HOURS TO *]",
+                         translate_to_solr_json_dsl({"query": {"range": {"@timestamp": {"gt": "now-1h/h"}}}})["query"])
+
+    def test_a_bound_that_is_only_now_is_the_instant_and_is_not_rounded(self):
+        self.assertEqual("@timestamp:[* TO NOW]", translate_to_solr_json_dsl({"query": {"range": {"@timestamp": {"lte": "now"}}}})["query"])
+
+    def test_a_range_bound_that_holds_an_expression_is_translated_in_a_converted_operations_file(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "index.json"), "w") as f:
+                json.dump({"mappings": {"properties": {"@timestamp": {"type": "date"}}}}, f)
+            os.makedirs(os.path.join(src, "operations"))
+            with open(os.path.join(src, "operations", "default.json"), "w") as f:
+                f.write('{"name": "range", "operation-type": "search", "body": {"query": {"range": {"@timestamp": '
+                        '{"gte": "now-{{\'15-05-1998\' | days_ago(now)}}d/d", "lt": "now/d"}}}}}')
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                f.write('{"version": 2, "indices": [{"name": "logs", "body": "index.json"}], "corpora": [], '
+                        '"operations": [{% import "benchmark.helpers" as benchmark with context %}{{ benchmark.collect(parts="operations/*.json") }}]}')
+            convert_opensearch_workload(src, os.path.join(dst, "out"))
+            with open(os.path.join(dst, "out", "operations", "default.json")) as f:
+                text = f.read()
+        self.assertIn("@timestamp:[NOW-{{'15-05-1998' | days_ago(now)}}DAYS/DAY TO NOW/DAY}", text)
