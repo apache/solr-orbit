@@ -336,8 +336,8 @@ class ProcessLauncherTests(TestCase):
             self.assertEqual(ret, 4321)
 
 
-class ProcessLauncherRootTests(TestCase):
-    """bin/solr start refuses to run as root unless a force flag is passed."""
+class ProcessLauncherStartCommandTests(TestCase):
+    """The flags bin/solr start receives for the Solr version and the user running it."""
 
     def _start_command(self, version):
         with mock.patch('os.chdir'), \
@@ -345,6 +345,17 @@ class ProcessLauncherRootTests(TestCase):
                 mock.patch.object(launcher.ProcessLauncher, '_run_subprocess', return_value=0) as run:
             launcher.ProcessLauncher._start_process("/solr", {"SOLR_PORT": "8983"}, version)
         return run.call_args[1]["command_line"].split()
+
+    def test_solr_9_uses_short_cloud_flag(self):
+        cmd = self._start_command("9.0.0")
+        self.assertIn("-c", cmd)
+        self.assertNotIn("--cloud", cmd)
+
+    def test_solr_10_has_no_cloud_flag(self):
+        cmd = self._start_command("10.0.0")
+        self.assertNotIn("-c", cmd)
+        self.assertNotIn("--cloud", cmd)
+
 
     @mock.patch('os.geteuid', return_value=0)
     def test_root_adds_force_flag(self, _):

@@ -132,17 +132,17 @@ class LocalProcessLauncher(Launcher):
         cmd.append("start")
         cmd += ["-p", env.get("SOLR_PORT", "8983")]
 
-        # Solr 9.x requires --cloud flag for SolrCloud mode; Solr 10+ uses it by default
+        # Solr 9.x requires -c (cloud) flag; 9.0-9.6 reject --cloud for SolrCloud mode; Solr 10+ uses it by default
         distribution_version = self.cluster_config.variables.get("distribution", {}).get("version")
         if distribution_version is None:
-            cmd.append("--cloud")
+            cmd.append("-c")
         else:
             version_parts = str(distribution_version).split("-", maxsplit=1)[0].split(".")
             try:
                 if int(version_parts[0]) < 10:
-                    cmd.append("--cloud")
+                    cmd.append("-c")
             except (ValueError, IndexError):
-                cmd.append("--cloud")
+                cmd.append("-c")
 
         major_version = _solr_major_version(str(distribution_version)) if distribution_version is not None else 0
         cmd += solr_force_args(major_version)
