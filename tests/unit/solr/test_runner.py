@@ -18,7 +18,9 @@
 """Unit tests for Solr runners (solrorbit/worker_coordinator/runner.py)"""
 
 import asyncio
+import json
 import unittest
+import urllib.parse
 from unittest.mock import MagicMock
 
 import requests
@@ -26,6 +28,7 @@ import requests
 from solrorbit import exceptions
 from solrorbit.worker_coordinator.runner import (
     RawRequest,
+    SolrStreamingExpression,
     _translate_ndjson_batch,
     _translate_ndjson_stream,
     _write_zone_into_dates,
@@ -385,6 +388,43 @@ class TestSolrBulkIndexEpochDateFields(unittest.TestCase):
         self.assertEqual({"set": "1998-04-30T19:56:18Z"}, docs[0]["@timestamp"])
 
 
+class TestSolrBulkIndexGeoPointFields(unittest.TestCase):
+    """OpenSearch reads a point from `[lon, lat]`; `location_rpt` is single-valued and reads `"lat,lon"`."""
+
+    def _sent(self, line, geo_fields):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": ['{"index": {"_id": "1"}}', line], "bulk-size": 500}
+        if geo_fields is not None:
+            params["geo-point-fields"] = geo_fields
+        _run(SolrBulkIndex()(mock_sc, params))
+        return mock_sc.add.call_args[0][1][0]
+
+    def test_a_lon_lat_array_becomes_a_lat_lon_string(self):
+        doc = self._sent('{"location": [-86.158, 39.7684]}', ["location"])
+        self.assertEqual("39.7684,-86.158", doc["location"])
+
+    def test_a_point_inside_an_object_is_found(self):
+        doc = self._sent('{"geoip": {"country_name": "US", "location": [-2.0, 54.0]}}', ["location"])
+        self.assertEqual({"country_name": "US", "location": "54.0,-2.0"}, doc["geoip"])
+
+    def test_a_string_point_and_an_object_point_are_left(self):
+        self.assertEqual("54.0,-2.0", self._sent('{"location": "54.0,-2.0"}', ["location"])["location"])
+        self.assertEqual({"lat": 54.0, "lon": -2.0}, self._sent('{"location": {"lat": 54.0, "lon": -2.0}}', ["location"])["location"])
+
+    def test_an_array_of_other_than_two_numbers_is_left(self):
+        self.assertEqual([1, 2, 3], self._sent('{"location": [1, 2, 3]}', ["location"])["location"])
+        self.assertEqual(["a", "b"], self._sent('{"location": ["a", "b"]}', ["location"])["location"])
+
+    def test_a_nested_pair_in_a_field_the_workload_did_not_name_is_unchanged(self):
+        doc = self._sent('{"geoip": {"range": [1.5, 2.5]}}', ["location"])
+        self.assertEqual([1.5, 2.5], doc["geoip"]["range"])
+
+    def test_without_the_parameter_a_nested_point_is_unchanged(self):
+        doc = self._sent('{"geoip": {"location": [-86.158, 39.7684]}}', None)
+        self.assertEqual([-86.158, 39.7684], doc["geoip"]["location"])
+
+
 class TestSolrBulkIndexUpdateActions(unittest.TestCase):
     """An `update` action sends its `{"doc": ...}` fields as an atomic update of the existing document."""
 
@@ -690,6 +730,54 @@ class TestRunnerRegistrationSmoke(unittest.TestCase):
         params = {"collection": "smoke-coll", "q": "*:*"}
         result = self._run_via_framework("search", {"default": mock_sc}, params)
         self.assertEqual(5, result["hits"])
+
+
+class TestStreamingExpression(unittest.TestCase):
+    @staticmethod
+    def _client(docs, status_code=200):
+        resp = requests.Response()
+        resp.status_code = status_code
+        resp.url = "http://localhost:8983/solr/source/stream"
+        resp._content = json.dumps({"result-set": {"docs": docs}}).encode()
+        mock_sc = MagicMock()
+        mock_sc.raw_request.return_value = resp
+        return mock_sc
+
+    def test_posts_the_expression_to_the_stream_handler_of_the_collection(self):
+        client = self._client([{"EOF": True, "RESPONSE_TIME": 3}])
+        _run(SolrStreamingExpression()(client, {"collection": "source", "expression": 'search(source,q="*:*")'}))
+        method, path, body, headers, timeout = client.raw_request.call_args.args
+        self.assertEqual(("POST", "/solr/source/stream"), (method, path))
+        self.assertIsNone(timeout)
+        self.assertEqual({"expr": ['search(source,q="*:*")']}, urllib.parse.parse_qs(body))
+        self.assertEqual("application/x-www-form-urlencoded", headers["Content-Type"])
+
+    def test_the_request_waits_as_long_as_the_operation_says(self):
+        client = self._client([{"EOF": True}])
+        _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "update(...)", "request-timeout": 1800}))
+        self.assertEqual(1800, client.raw_request.call_args.args[4])
+
+    def test_reports_what_update_indexed(self):
+        client = self._client([{"batchIndexed": 500, "totalIndexed": 500}, {"batchIndexed": 6, "totalIndexed": 506}, {"EOF": True}])
+        result = _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "update(...)"}))
+        self.assertEqual(506, result["weight"])
+        self.assertEqual("docs", result["unit"])
+
+    def test_counts_the_tuples_of_an_expression_without_update(self):
+        client = self._client([{"a": 1}, {"a": 2}, {"EOF": True}])
+        result = _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "search(...)"}))
+        self.assertEqual(2, result["weight"])
+
+    def test_an_exception_in_the_body_fails_the_request(self):
+        """/stream answers 200 for an expression that fails: the failure is in the body."""
+        client = self._client([{"EXCEPTION": "Error parsing fieldname", "EOF": True}])
+        with self.assertRaises(exceptions.BenchmarkTransportError) as ctx:
+            _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "search(...)"}))
+        self.assertIn("Error parsing fieldname", str(ctx.exception))
+
+    def test_a_server_error_is_a_transport_error(self):
+        with self.assertRaises(exceptions.BenchmarkTransportError):
+            _run(SolrStreamingExpression()(self._client([], status_code=500), {"collection": "source", "expression": "search(...)"}))
 
 
 class TestRawRequest(unittest.TestCase):

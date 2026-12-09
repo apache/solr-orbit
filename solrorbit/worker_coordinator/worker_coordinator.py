@@ -2260,7 +2260,8 @@ class AsyncExecutor:
                     timeout=self.base_timeout if request_timeout is None else request_timeout
                 )
             except asyncio.TimeoutError:
-                self.logger.error("Client %s request timed out after %s s", self.client_id, self.base_timeout)
+                self.logger.error("Client %s request timed out after %s s", self.client_id,
+                                  self.base_timeout if request_timeout is None else request_timeout)
                 request_meta_data = {"success": False, "error-type": "timeout"}
 
                 # Simulate full timing lifecycle

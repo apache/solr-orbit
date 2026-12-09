@@ -63,6 +63,7 @@ def register_default_runners():
     register_runner("create-collection", SolrCreateCollection(), async_runner=True)
     register_runner("delete-collection", SolrDeleteCollection(), async_runner=True)
     register_runner("raw-request", RawRequest(), async_runner=True)
+    register_runner("streaming-expression", SolrStreamingExpression(), async_runner=True)
     register_runner("collection-metrics", SolrCollectionMetrics(), async_runner=True)
     register_runner("node-metrics", SolrNodeMetrics(), async_runner=True)
     _paginated_runner = SolrPaginatedSearch()
@@ -847,6 +848,27 @@ def _generated_id():
 _ZONELESS_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?")
 
 
+def _write_lat_lon_into_geo_points(value, fields):
+    """Write a geo point the way ``location_rpt`` reads it, at any depth of a document. OpenSearch takes a point as the array
+    ``[lon, lat]``; Solr reads that array as two values of a single-valued field and refuses the document, and it reads the
+    string ``"lat,lon"``. A value that is not a pair of numbers (a string, an object, an array of points) is left."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in fields and _is_lon_lat_pair(item):
+                value[key] = "%s,%s" % (item[1], item[0])
+            else:
+                _write_lat_lon_into_geo_points(item, fields)
+    elif isinstance(value, list):
+        for item in value:
+            _write_lat_lon_into_geo_points(item, fields)
+    return value
+
+
+def _is_lon_lat_pair(item):
+    return isinstance(item, list) and len(item) == 2 and all(
+        isinstance(n, (int, float)) and not isinstance(n, bool) for n in item)
+
+
 def _write_zone_into_dates(value, fields):
     """Write the zone, UTC, into the dates of the named fields that have none, at any depth of a document: a Solr date field
     refuses ``2009-06-16T09:55:57.320``. A value that carries a zone, or is not a date, is left."""
@@ -1069,6 +1091,7 @@ class SolrBulkIndex(SolrRunner):
       - ``update-handler``: the handler the batches are posted to (default ``update``); ``update/json/docs`` flattens a
         document that holds objects into one document
       - ``zoneless-date-fields``: names of fields whose dates carry no zone; the zone (UTC) is written into them at any depth
+      - ``geo-point-fields``: names of the fields that hold a geo point; a ``[lon, lat]`` array in one is sent as ``"lat,lon"``, at any depth
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
       - ``epoch-date-fields`` — optional ``{field: "epoch_second" | "epoch_millis"}``: a number in one of
         these fields is sent as an ISO-8601 instant, the only form a ``pdate`` field takes
@@ -1091,6 +1114,7 @@ class SolrBulkIndex(SolrRunner):
 
         doc_stream = _translate_ndjson_stream(corpus_lines, params.get("epoch-date-fields"))
         zoneless_fields = frozenset(params.get("zoneless-date-fields") or ())
+        geo_point_fields = frozenset(params.get("geo-point-fields") or ())
         total_docs = 0
         errors = 0
 
@@ -1100,6 +1124,8 @@ class SolrBulkIndex(SolrRunner):
         for doc in doc_stream:
             if zoneless_fields:
                 _write_zone_into_dates(doc, zoneless_fields)
+            if geo_point_fields:
+                _write_lat_lon_into_geo_points(doc, geo_point_fields)
             batch.append(doc)
             if len(batch) >= batch_size:
                 total_docs += len(batch)
@@ -1578,3 +1604,51 @@ class RawRequest(SolrRunner):
 
     def __str__(self):
         return "raw-request"
+
+
+# ---------------------------------------------------------------------------
+# Runner: streaming-expression
+# ---------------------------------------------------------------------------
+
+class SolrStreamingExpression(SolrRunner):
+    """
+    Run a streaming expression (``/stream``) and wait for it to finish.
+
+    ``/stream`` answers HTTP 200 when the expression fails and reports the failure in an ``EXCEPTION`` tuple of the body, so
+    the body is read: an ``EXCEPTION`` fails the request. An expression wrapped in ``update`` reports what it wrote.
+
+    Params:
+      - ``collection``: the collection the expression is sent to
+      - ``expression``: the streaming expression
+      - ``request-timeout`` (optional): seconds to wait for the answer, which comes when the expression has run to its end
+    Returns the number of documents ``update`` indexed, or the number of tuples the expression returned.
+    """
+
+    async def __call__(self, client, params):
+        collection = _get_collection(params)
+        expression = params["expression"]
+        body = urllib.parse.urlencode({"expr": expression})
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        start = time.perf_counter()
+        resp = await _run_in_executor(client.raw_request, "POST", f"/solr/{collection}/stream", body, headers, params.get("request-timeout"))
+        elapsed = time.perf_counter() - start
+        resp.raise_for_status()
+
+        docs = resp.json()["result-set"]["docs"]
+        failures = [doc["EXCEPTION"] for doc in docs if "EXCEPTION" in doc]
+        if failures:
+            raise exceptions.BenchmarkTransportError(
+                f"streaming expression failed: {failures[0]}", status_code=resp.status_code, error="EXCEPTION", info=failures[0])
+        written = [doc["totalIndexed"] for doc in docs if "totalIndexed" in doc]
+        weight = written[-1] if written else len([doc for doc in docs if not doc.get("EOF")])
+
+        return {
+            "weight": weight,
+            "unit": "docs",
+            "http-status": resp.status_code,
+            "took": elapsed,
+        }
+
+    def __str__(self):
+        return "streaming-expression"

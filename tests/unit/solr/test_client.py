@@ -43,6 +43,20 @@ def _make_response(status_code=200, json_data=None, text="", headers=None):
     return resp
 
 
+class TestSolrAdminClientRawRequestTimeout(unittest.TestCase):
+    def _sent_timeout(self, **kwargs):
+        client = SolrAdminClient("localhost", timeout=30)
+        client._session = MagicMock()
+        client.raw_request("POST", "/solr/c/stream", **kwargs)
+        return client._session.request.call_args.kwargs["timeout"]
+
+    def test_the_timeout_of_the_client_is_used_when_the_request_names_none(self):
+        self.assertEqual(30, self._sent_timeout())
+
+    def test_a_request_can_wait_longer_than_the_client_does(self):
+        self.assertEqual(1800, self._sent_timeout(timeout=1800))
+
+
 class TestSolrAdminClientGetVersion(unittest.TestCase):
     def _make_client_with_mock_session(self):
         client = SolrAdminClient("localhost")

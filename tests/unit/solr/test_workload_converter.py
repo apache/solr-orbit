@@ -18,6 +18,7 @@
 """Unit tests for solrorbit/conversion/workload_converter.py"""
 
 import json
+import jinja2
 import math
 import os
 import re
@@ -3066,6 +3067,35 @@ class TestFieldTypes(unittest.TestCase):
         self.assertEqual("pint", wc._field_types[("b", "n")])
 
 
+class TestAParameterOfAPivotInAProcedureFile(unittest.TestCase):
+    def test_the_page_size_parameter_reaches_the_task_that_starts_the_transform(self):
+        # the create and the start of a transform are read apart, each with the tokens of its own text
+        from solrorbit.conversion import workload_converter as wc
+        wc._transforms.clear()
+        text = """{"name": "t", "schedule": [
+          {"name": "create-t", "operation": {
+            "operation-type": "create-transform",
+            "transform-id": "t",
+            "body": {
+              "source": {"index": "events"},
+              "dest": {"index": "out"},
+              "pivot": {
+                "group_by": {"v": {"terms": {"field": "verb"}}},
+                "aggregations": {"n": {"value_count": {"field": "verb"}}}
+              },
+              "settings": {
+                "max_page_search_size": {{max_page_search_size | default(500)}}
+              }
+            }
+          }},
+          {"name": "start-t", "operation": {"operation-type": "start-transform", "transform-id": "t"}}
+        ]}"""
+        converted = wc._convert_operations_text(text, [], [])
+        self.assertIn("update(out,batchSize={{max_page_search_size | default(500)}},", converted)
+        self.assertNotIn("__J_", converted)
+        wc._transforms.clear()
+
+
 class TestTasksCutFromTheTextOfAProcedure(unittest.TestCase):
     def test_the_comma_before_the_closing_bracket_goes_when_the_last_tasks_do(self):
         from solrorbit.conversion.workload_converter import _convert_operations_text, _without_trailing_commas
@@ -3476,6 +3506,180 @@ class TestNestedQueries(unittest.TestCase):
                 self.assertIn('name="_nest_path_"', f.read())
             with open(os.path.join(dst, "configsets", "q", "solrconfig.xml")) as f:
                 self.assertNotIn("dots-to-underscores", f.read())  # a nested field is not an object to flatten
+
+
+class TestTermsTransformBecomesAStreamingExpression(unittest.TestCase):
+    """A terms pivot becomes: delete the target collection, create it, run `update(select(rollup(search)))`."""
+
+    def _convert(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "events.json"), "w") as f:
+            json.dump({"mappings": {"properties": {"bytes": {"type": "integer"}, "useragent": {"properties": {
+                "name": {"type": "keyword"}}}}}}, f)
+        transform = {"transform": {
+            "source_index": "events", "target_index": "by-browser", "continuous": False,
+            "groups": [{"terms": {"source_field": "useragent.name", "target_field": "browser"}}],
+            "aggregations": {"count": {"value_count": {"field": "useragent.name"}}, "bytes_avg": {"avg": {"field": "bytes"}}}}}
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({
+                "indices": [{"name": "events", "body": "events.json"}],
+                "test_procedures": [{"name": "transform", "schedule": [
+                    {"name": "delete-t", "operation": {"operation-type": "delete-transform", "transform-id": "by-browser"}},
+                    {"name": "create-t", "operation": {"operation-type": "create-transform", "transform-id": "by-browser", "body": transform}},
+                    {"name": "start-t", "operation": {"operation-type": "start-transform", "transform-id": "by-browser"}},
+                    {"name": "wait-t", "operation": {"operation-type": "wait-for-transform", "transform-id": "by-browser"}}]}],
+            }, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            procedure = json.load(f)["test_procedures"][0]
+        return {task["name"]: task["operation"] for task in procedure["schedule"]}
+
+    def test_the_four_transform_steps_become_three_tasks(self):
+        tasks = self._convert()
+        self.assertEqual(["delete-collection", "create-collection", "streaming-expression"],
+                         [op["operation-type"] for op in tasks.values()])
+
+    def test_the_metric_columns_are_selected_by_unquoted_names(self):
+        # Measured on Solr 10.1.0: select(rollup(...), "count(f)" as c) returns tuples without `c`, with no error.
+        expression = self._convert()["start-t"]["expression"]
+        self.assertIn("count(useragent_name) as count_l", expression)
+        self.assertIn("avg(bytes) as bytes_avg_d", expression)
+        self.assertNotIn('"count(', expression)
+        self.assertNotIn('"avg(', expression)
+
+
+class TestDateHistogramTransform(unittest.TestCase):
+    """A `date_histogram` pivot becomes a rollup over the start of each interval, written in epoch milliseconds as OpenSearch does."""
+
+    def _convert(self, groups, aggregations=None):
+        """Returns (the tasks of the procedure by name, the conversion issues)."""
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "events.json"), "w") as f:
+            json.dump({"mappings": {"properties": {"@timestamp": {"type": "date"}, "bytes": {"type": "integer"},
+                                                   "agent": {"type": "keyword"}}}}, f)
+        transform = {"transform": {
+            "source_index": "events", "target_index": "by-minute", "continuous": False, "groups": groups,
+            "aggregations": aggregations or {"count": {"value_count": {"field": "@timestamp"}},
+                                             "bytes_avg": {"avg": {"field": "bytes"}}}}}
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({
+                "indices": [{"name": "events", "body": "events.json"}],
+                "test_procedures": [{"name": "transform", "schedule": [
+                    {"name": "create-t", "operation": {"operation-type": "create-transform", "transform-id": "t", "body": transform}},
+                    {"name": "start-t", "operation": {"operation-type": "start-transform", "transform-id": "t"}}]},
+                    {"name": "other", "schedule": [{"operation": {"operation-type": "create-collection", "collection": "events"}}]}],
+            }, f)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            procedures = {p["name"]: p for p in json.load(f)["test_procedures"]}
+        tasks = {task["name"]: task["operation"] for task in procedures.get("transform", {}).get("schedule", [])}
+        return tasks, result["issues"]
+
+    @staticmethod
+    def _minute(interval="1m"):
+        return [{"date_histogram": {"source_field": "@timestamp", "target_field": "date", "fixed_interval": interval}}]
+
+    def test_a_minute_becomes_the_start_of_the_minute_in_epoch_milliseconds(self):
+        expression = self._convert(self._minute())[0]["start-t"]["expression"]
+        self.assertIn("mult(floor(div(epoch(@timestamp),60000)),60000) as date", expression)
+        self.assertIn('over="date"', expression)
+        self.assertIn("date as date_l", expression)
+        self.assertIn("count(@timestamp) as count_l", expression)
+
+    def test_a_field_that_does_not_start_like_an_identifier_is_last_in_the_export_list(self):
+        # Measured on Solr 10.1.0: fl="@timestamp,bytes" is read as one field name; fl="bytes,@timestamp" is read as two.
+        expression = self._convert(self._minute())[0]["start-t"]["expression"]
+        self.assertIn('fl="bytes,@timestamp"', expression)
+        self.assertIn('sort="@timestamp asc"', expression)
+
+    def test_other_fixed_intervals_are_written_in_milliseconds(self):
+        self.assertIn(",30000)", self._convert(self._minute("30s"))[0]["start-t"]["expression"])
+        self.assertIn(",3600000)", self._convert(self._minute("1h"))[0]["start-t"]["expression"])
+
+    def test_terms_and_a_minute_sort_by_the_terms_first(self):
+        groups = [{"terms": {"source_field": "agent", "target_field": "browser"}}] + self._minute()
+        expression = self._convert(groups)[0]["start-t"]["expression"]
+        self.assertIn('sort="agent asc,@timestamp asc"', expression)
+        self.assertIn('over="agent,date"', expression)
+
+    @staticmethod
+    def _calendar(interval, **more):
+        return [{"date_histogram": dict({"source_field": "@timestamp", "target_field": "date", "calendar_interval": interval}, **more)}]
+
+    def _bucket(self, interval):
+        return self._convert(self._calendar(interval))[0]["start-t"]["expression"]
+
+    def test_a_calendar_month_is_the_first_day_of_its_month(self):
+        # Measured against OpenSearch 3.10.0 transforms on 2524 documents: 39 of 39 buckets equal. `dateTime` is Solr's name; `date` is dropped.
+        for spelling in ("month", "1M"):
+            self.assertIn('epoch(dateTime(concat(year(@timestamp),month(@timestamp),delim="-"),"yyyy-M")) as date', self._bucket(spelling))
+
+    def test_a_calendar_quarter_is_the_first_month_of_its_quarter(self):
+        for spelling in ("quarter", "1q"):
+            self.assertIn("concat(year(@timestamp),sub(mult(quarter(@timestamp),3),2),delim=\"-\")", self._bucket(spelling))
+
+    def test_a_calendar_year_is_the_first_of_january(self):
+        for spelling in ("year", "1y"):
+            self.assertIn('epoch(dateTime(year(@timestamp),"yyyy")) as date', self._bucket(spelling))
+
+    def test_a_calendar_week_starts_on_monday_and_stays_positive_before_1970(self):
+        for spelling in ("week", "1w"):
+            expression = self._bucket(spelling)
+            self.assertIn("mod(add(mod(add(floor(div(epoch(@timestamp),86400000)),3),7),7),7)", expression)
+            self.assertIn(",86400000) as date", expression)
+
+    def test_a_calendar_unit_up_to_a_day_is_the_fixed_interval_of_the_same_length(self):
+        self.assertIn("mult(floor(div(epoch(@timestamp),3600000)),3600000) as date", self._bucket("hour"))
+        self.assertIn("mult(floor(div(epoch(@timestamp),86400000)),86400000) as date", self._bucket("1d"))
+
+    def test_a_bucket_that_the_translation_cannot_write_is_left_out_with_its_reason(self):
+        for groups, reason in ((self._calendar("2d"), "calendar_interval '2d'"),
+                               (self._calendar("month", timezone="America/New_York"), "timezone"),
+                               (self._calendar("month", format="yyyy-MM"), "format"),
+                               ([{"date_histogram": {"source_field": "@timestamp", "target_field": "date",
+                                      "fixed_interval": "1d", "calendar_interval": "1d"}}], "both")):
+            tasks, issues = self._convert(groups)
+            self.assertEqual({}, tasks, groups)
+            self.assertTrue(any(reason in issue for issue in issues), (reason, issues))
+
+    def test_an_explicit_utc_timezone_is_the_default_and_is_accepted(self):
+        self.assertIn("epoch(dateTime(year(@timestamp)", self._convert(self._calendar("year", timezone="UTC"))[0]["start-t"]["expression"])
+
+    def test_two_fields_an_export_list_cannot_hold_together_are_left_out(self):
+        groups = self._minute()
+        aggregations = {"n": {"value_count": {"field": "@other"}}}
+        tasks, issues = self._convert(groups, aggregations)
+        self.assertEqual({}, tasks)
+        self.assertTrue(any("export field list" in issue for issue in issues), issues)
+
+
+class TestGeoPointFields(unittest.TestCase):
+    """A bulk operation names the geo_point fields: the corpus writes a point `[lon, lat]`, which Solr refuses in `location_rpt`."""
+
+    def _bulk_op(self, properties):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "logs.json"), "w") as f:
+            json.dump({"mappings": {"properties": properties}}, f)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({
+                "indices": [{"name": "logs", "body": "logs.json"}],
+                "operations": [{"name": "index-append", "operation-type": "bulk", "bulk-size": 5000}],
+                "test_procedures": [{"name": "default", "schedule": [{"operation": "index-append"}]}],
+            }, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return {op["name"]: op for op in json.load(f)["operations"]}["index-append"]
+
+    def test_a_top_level_geo_point_is_named(self):
+        op = self._bulk_op({"location": {"type": "geo_point"}, "host": {"type": "keyword"}})
+        self.assertEqual(["location"], op["geo-point-fields"])
+
+    def test_a_geo_point_inside_an_object_is_named_by_its_own_name(self):
+        op = self._bulk_op({"geoip": {"properties": {"country_name": {"type": "keyword"}, "location": {"type": "geo_point"}}}})
+        self.assertEqual(["location"], op["geo-point-fields"])
+
+    def test_a_mapping_without_a_geo_point_adds_nothing(self):
+        self.assertNotIn("geo-point-fields", self._bulk_op({"host": {"type": "keyword"}}))
 
 
 class TestEpochDateFields(unittest.TestCase):
@@ -3914,3 +4118,194 @@ class TestDateMath(unittest.TestCase):
             with open(os.path.join(dst, "out", "operations", "default.json")) as f:
                 text = f.read()
         self.assertIn("@timestamp:[NOW-{{'15-05-1998' | days_ago(now)}}DAYS/DAY TO NOW/DAY}", text)
+
+
+class TestElasticsearchStylePivot(unittest.TestCase):
+    """The upstream eventdata workload still asks for its pivots in the shape of Elasticsearch (`source`, `pivot`, `group_by`), with
+    filters, distinct counts and a geo tile, which OpenSearch's own transform rejects; they become streaming expressions."""
+
+    def _convert(self, pivot, source="events", extra=None, raw=None):
+        """Returns (the tasks of the procedure by name, the conversion issues). ``raw`` maps text of the workload file to its replacement."""
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "events.json"), "w") as f:
+            json.dump({"mappings": {"properties": {"@timestamp": {"type": "date"}, "bytes": {"type": "integer"},
+                                                   "response": {"type": "short"}, "verb": {"type": "keyword"},
+                                                   "geoip": {"properties": {"location": {"type": "geo_point"}}}}}}, f)
+        body = dict({"source": {"index": source}, "dest": {"index": "out"}, "pivot": pivot}, **(extra or {}))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({
+                "indices": [{"name": "events", "body": "events.json"}],
+                "test_procedures": [{"name": "transform", "schedule": [
+                    {"name": "create-t", "operation": {"operation-type": "create-transform", "transform-id": "t", "body": body}},
+                    {"name": "start-t", "operation": {"operation-type": "start-transform", "transform-id": "t"}}]},
+                    {"name": "other", "schedule": [{"operation": {"operation-type": "create-collection", "collection": "events"}}]}],
+            }, f)
+        if raw:
+            with open(os.path.join(src, "workload.json")) as f:
+                text = json.dumps(json.load(f), indent=2)    # a file as people write it: the converter reads a literal line by line
+            for old, new in raw.items():
+                self.assertIn(old, text)
+                text = text.replace(old, new)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                f.write(text)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            procedures = {p["name"]: p for p in json.load(f)["test_procedures"]}
+        return {t["name"]: t["operation"] for t in procedures.get("transform", {}).get("schedule", [])}, result["issues"]
+
+    TERMS = {"group_by": {"browser": {"terms": {"field": "verb"}}},
+             "aggregations": {"count": {"value_count": {"field": "verb"}},
+                              "200": {"filter": {"term": {"response": 200}}},
+                              "get": {"filter": {"term": {"verb": "GET"}}},
+                              "bytes.avg": {"avg": {"field": "bytes"}},
+                              "bytes.dc": {"cardinality": {"field": "bytes"}}}}
+
+    def test_the_page_size_of_the_pivot_is_the_batch_of_the_update(self):
+        self.assertIn("update(out,batchSize=500,", self._convert(self.TERMS)[0]["start-t"]["expression"])
+        for size in (50, 10000):
+            expression = self._convert(self.TERMS, extra={"settings": {"max_page_search_size": size}})[0]["start-t"]["expression"]
+            self.assertIn(f"update(out,batchSize={size},", expression)
+
+    def test_the_page_size_of_the_plugin_is_the_batch_of_the_update(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"test_procedures": [{"name": "transform", "schedule": [
+                {"operation": {"operation-type": "create-transform", "transform-id": "t", "body": {"transform": {
+                    "source_index": "events", "target_index": "out", "enabled": False, "page_size": 250,
+                    "groups": [{"terms": {"source_field": "verb", "target_field": "verb"}}],
+                    "aggregations": {"n": {"value_count": {"field": "verb"}}}}}}},
+                {"operation": {"operation-type": "start-transform", "transform-id": "t"}}]}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            self.assertIn("update(out,batchSize=250,", f.read())
+
+    def test_a_page_size_that_is_a_workload_parameter_stays_one(self):
+        # the upstream workload writes `"max_page_search_size": {{max_page_search_size | default(500)}}`, bare or quoted
+        for old, new in (('"__PAGE__"', "{{max_page_search_size | default(500)}}"), ('"__PAGE__"', '"{{max_page_search_size | default(500)}}"')):
+            tasks, issues = self._convert(self.TERMS, extra={"settings": {"max_page_search_size": "__PAGE__"}}, raw={old: new})
+            self.assertIn("update(out,batchSize={{max_page_search_size | default(500)}},", tasks["start-t"]["expression"])
+            self.assertNotIn("__J_", tasks["start-t"]["expression"])
+
+    def _timeout_of_start(self, waits):
+        """The request-timeout of the task that starts the transform, for a workload that waits with ``waits`` (a dict of the wait)."""
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        schedule = [
+            {"operation": {"operation-type": "create-transform", "transform-id": "t", "body": {
+                "source": {"index": "events"}, "dest": {"index": "out"},
+                "pivot": {"group_by": {"v": {"terms": {"field": "verb"}}}, "aggregations": {"n": {"value_count": {"field": "verb"}}}}}}},
+            {"operation": {"operation-type": "start-transform", "transform-id": "t"}}]
+        if waits is not None:
+            schedule.append({"operation": dict({"operation-type": "wait-for-transform", "transform-id": "t"}, **waits)})
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"test_procedures": [{"name": "transform", "schedule": schedule}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            text = f.read()
+        self.assertNotIn("__J_", text)
+        self.assertNotIn("__RAW__", text)
+        # the value is a parameter of the workload, so the output is a template: the default is read from it, and it is rendered below
+        match = re.search(r'"request-timeout": \{\{ transform_timeout \| default\((\d+)\) \| tojson \}\}', text)
+        if match is None:
+            self.assertNotIn("request-timeout", text)
+            return None
+        rendered = jinja2.Template(text).render(**self.rendered_with)
+        timeout = json.loads(rendered)["test_procedures"][0]["schedule"]
+        return next(t["operation"] for t in timeout if t["operation"]["operation-type"] == "streaming-expression")["request-timeout"]
+
+    rendered_with = {}
+
+    def test_a_pivot_that_takes_longer_than_the_workload_waits_upstream_is_given_the_time_as_a_parameter(self):
+        self.assertEqual(1800, self._timeout_of_start({"timeout": "30m"}))
+        self.rendered_with = {"transform_timeout": 3000}
+        try:
+            self.assertEqual(3000, self._timeout_of_start({"timeout": "30m"}))
+        finally:
+            self.rendered_with = {}
+
+    def test_the_longest_wait_of_the_workload_is_how_long_the_expression_may_run(self):
+        # the wait comes after the start, and OpenSearch Benchmark waited that long for the job
+        self.assertEqual(1800, self._timeout_of_start({"transform-timeout": 1800, "timeout": "30m"}))
+        self.assertEqual(7200, self._timeout_of_start({"timeout": "2h"}))
+        self.assertEqual(3600, self._timeout_of_start({"transform-timeout": 3600, "timeout": "30m"}))
+        self.assertEqual(90, self._timeout_of_start({"timeout": 90}))
+
+    def test_a_transform_with_no_wait_gets_no_request_timeout(self):
+        self.assertIsNone(self._timeout_of_start(None))
+        self.assertIsNone(self._timeout_of_start({"timeout": "soon"}))
+
+    def test_a_page_size_that_is_not_a_positive_number_is_not_translated(self):
+        for size in (0, -5, "500", 2.5, True):
+            tasks, issues = self._convert(self.TERMS, extra={"settings": {"max_page_search_size": size}})
+            self.assertNotIn("expression", tasks.get("start-t", {}), size)
+            self.assertTrue(any("page size" in str(i) for i in issues), (size, issues))
+
+    def test_a_terms_pivot_with_filters_and_a_distinct_count_is_a_rollup(self):
+        expression = self._convert(self.TERMS)[0]["start-t"]["expression"]
+        self.assertIn("if(eq(response,200),1,0) as filter_0", expression)
+        self.assertIn('if(eq(verb,"GET"),1,0) as filter_1', expression)
+        self.assertIn("countDist(bytes)", expression)
+        # `sum` is a double and a long field refuses 3.0
+        self.assertIn("round(sum(filter_0)) as 200_l", expression)
+        self.assertIn("countDist(bytes) as bytes.dc_l", expression)
+        self.assertIn("avg(bytes) as bytes.avg_d", expression)
+        self.assertTrue(expression.startswith("update(out,"), expression)
+        self.assertIn("rollup(", expression)
+        self.assertNotIn("hashRollup", expression)
+        self.assertIn('sort="verb asc"', expression)
+
+    def test_a_geo_tile_is_read_from_the_stored_value_and_rolled_up_in_memory(self):
+        pivot = {"group_by": {"tile": {"geotile_grid": {"field": "geoip.location", "precision": 15}}},
+                 "aggregations": {"count": {"value_count": {"field": "@timestamp"}}, "200": {"filter": {"term": {"response": 200}}}}}
+        expression = self._convert(pivot)[0]["start-t"]["expression"]
+        # a spatial field has no docValues; Solr says so and names the way out
+        self.assertIn('includeStoredFields="true"', expression)
+        self.assertIn('double(valueAt(split(geoip_location,","),0)) as tile_lat', expression)
+        # a tile cannot be a sort of the export, so the groups are held in memory
+        self.assertIn("hashRollup(", expression)
+        self.assertIn('sort="id asc"', expression)
+        self.assertIn("32767", expression)       # x and y end at 2^15 - 1
+        self.assertIn("85.0511287798", expression)
+        self.assertIn('concat("15",', expression)
+        self.assertIn("tile as tile_s", expression)
+        self.assertIn("round(sum(filter_0)) as 200_l", expression)
+
+    def test_a_tile_is_named_with_the_precision_it_was_asked_for(self):
+        pivot = {"group_by": {"tile": {"geotile_grid": {"field": "geoip.location", "precision": 4}}},
+                 "aggregations": {"count": {"value_count": {"field": "@timestamp"}}}}
+        expression = self._convert(pivot)[0]["start-t"]["expression"]
+        self.assertIn('concat("4",', expression)
+        self.assertIn(",15)", expression)
+
+    def test_a_date_histogram_of_the_elasticsearch_body_is_a_bucket(self):
+        pivot = {"group_by": {"date": {"date_histogram": {"field": "@timestamp", "fixed_interval": "1m"}}},
+                 "aggregations": {"count": {"value_count": {"field": "@timestamp"}}}}
+        expression = self._convert(pivot)[0]["start-t"]["expression"]
+        self.assertIn("mult(floor(div(epoch(@timestamp),60000)),60000) as date", expression)
+        self.assertIn('over="date"', expression)
+
+    def test_what_a_rollup_cannot_say_is_left_out_with_its_reason(self):
+        cases = (
+            ({"group_by": self.TERMS["group_by"], "aggregations": {"codes": {"terms": {"field": "verb", "size": 10}}}}, "computes terms"),
+            ({"group_by": self.TERMS["group_by"], "aggregations": {"r": {"filter": {"range": {"response": {"gte": 200}}}}}}, "single term"),
+            ({"group_by": self.TERMS["group_by"], "aggregations": {"r": {"filter": {"term": {"response": True}}}}}, "neither a number"),
+            ({"group_by": {"t": {"geotile_grid": {"field": "geoip.location", "precision": 40}}}, "aggregations": {}}, "precision"),
+            ({"group_by": {"h": {"histogram": {"field": "bytes", "interval": 10}}}, "aggregations": {}}, "histogram"),
+        )
+        for pivot, reason in cases:
+            tasks, issues = self._convert(pivot)
+            self.assertEqual({}, tasks, pivot)
+            self.assertTrue(any(reason in issue for issue in issues), (reason, issues))
+
+    def test_a_terms_aggregation_on_an_empty_field_is_dropped_and_the_rest_is_translated(self):
+        # upstream's minute pivot has {"codes": {"terms": {"field": "", "size": 10}}} beside its real metrics
+        pivot = dict(self.TERMS, aggregations=dict(self.TERMS["aggregations"], codes={"terms": {"field": "", "size": 10}}))
+        tasks, issues = self._convert(pivot)
+        expression = tasks["start-t"]["expression"]
+        self.assertIn("countDist(bytes) as bytes.dc_l", expression)
+        self.assertNotIn("codes", expression)
+        self.assertTrue(any("'codes'" in issue and "empty field name" in issue for issue in issues), issues)
+
+    def test_a_continuous_transform_is_left_out(self):
+        tasks, issues = self._convert(self.TERMS, extra={"sync": {"time": {"field": "@timestamp"}}})
+        self.assertEqual({}, tasks)
+        self.assertTrue(any("continuous" in issue for issue in issues), issues)
