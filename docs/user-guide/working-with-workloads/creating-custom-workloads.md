@@ -20,7 +20,7 @@ my-benchmark/
 │       ├── schema.xml
 │       └── solrconfig.xml
 └── files/
-    └── my_data.json.gz
+    └── my_data.json.bz2
 ```
 
 **workload.json:**
@@ -41,7 +41,7 @@ my-benchmark/
       "name": "my_data",
       "documents": [
         {
-          "source-file": "files/my_data.json.gz",
+          "source-file": "files/my_data.json.bz2",
           "document-count": 100000,
           "compressed-bytes": 50000000,
           "uncompressed-bytes": 200000000
@@ -99,7 +99,7 @@ solr-orbit run \
 
 ## Preparing corpus data
 
-Corpus data must be in gzip-compressed NDJSON (Newline-Delimited JSON) format, where each
+Corpus data must be in bzip2-compressed NDJSON (Newline-Delimited JSON) format, where each
 line is a JSON document to index. Documents should include an `id` field matching your
 Solr schema's unique key field.
 
@@ -111,8 +111,11 @@ Solr schema's unique key field.
 Compress the file:
 
 ```bash
-gzip my_data.json
+bzip2 my_data.json
 ```
+
+`.zst` and `.gz` also work. See [corpora](../../reference/workloads/corpora.html#data-file-format)
+for every supported format.
 
 ---
 
@@ -123,7 +126,7 @@ it, create a companion `-1k` file alongside the main corpus:
 
 ```bash
 # Create a 1,000-document companion file
-zcat files/my_data.json.gz | head -n 1000 | gzip > files/my_data-1k.json.gz
+bzcat files/my_data.json.bz2 | head -n 1000 | bzip2 > files/my_data-1k.json.bz2
 ```
 
 Solr Orbit automatically uses the `-1k` variant when `--test-mode` is passed — no

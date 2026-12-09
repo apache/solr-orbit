@@ -30,7 +30,7 @@ my-workload/
 ├── test_procedures/
 │   └── default.json               # Named test procedures
 ├── files/
-│   └── data.json.gz               # Corpus data (gzip-compressed NDJSON)
+│   └── data.json.bz2              # Corpus data (bzip2-compressed NDJSON)
 └── configsets/
     └── my-schema/
         ├── schema.xml
@@ -57,7 +57,7 @@ The following example shows all the essential elements of a `workload.json` file
       "name": "nyc_taxis",
       "documents": [
         {
-          "source-file": "files/data.json.gz",
+          "source-file": "files/data.json.bz2",
           "document-count": 165346692,
           "compressed-bytes": 4917851637,
           "uncompressed-bytes": 74818096036
@@ -134,7 +134,7 @@ entry names the dataset and lists one or more document files.
 | Field | Type | Description |
 | :---- | :---- | :---- |
 | `name` | string | The name of the data corpus, used to match against a collection when indexing. |
-| `source-file` | string | The relative path to the data file inside the workload directory. Must be a gzip-compressed NDJSON file (one JSON document per line). |
+| `source-file` | string | The relative path to the data file inside the workload directory. Must be a compressed NDJSON file (one JSON document per line), usually `.bz2`. See [corpora](../../reference/workloads/corpora.html#data-file-format) for all supported formats. |
 | `document-count` | integer | The number of documents in the source file. Solr Orbit uses this to divide the corpus evenly among indexing clients. |
 | `uncompressed-bytes` | integer | The decompressed size in bytes. Used to estimate required disk space. |
 | `compressed-bytes` | integer | The compressed size in bytes. Used to estimate download time. |
@@ -247,7 +247,7 @@ files that belong to the corpus, one per line. Solr Orbit downloads each listed 
 the configured `base_url` before the benchmark starts.
 
 ```
-data.json.gz
+data.json.bz2
 ```
 
 For local workloads (where files already exist on disk), `files.txt` is optional.
