@@ -337,7 +337,7 @@ class ProcessLauncherTests(TestCase):
 
 
 class ProcessLauncherStartCommandTests(TestCase):
-    """Solr 9.0-9.6 reject --cloud, so cloud mode must be requested with -c."""
+    """The flags bin/solr start receives for the Solr version and the user running it."""
 
     def _start_command(self, version):
         with mock.patch('os.chdir'), \
@@ -355,6 +355,18 @@ class ProcessLauncherStartCommandTests(TestCase):
         cmd = self._start_command("10.0.0")
         self.assertNotIn("-c", cmd)
         self.assertNotIn("--cloud", cmd)
+
+
+    @mock.patch('os.geteuid', return_value=0)
+    def test_root_adds_force_flag(self, _):
+        self.assertIn("-force", self._start_command("9.10.1"))
+        self.assertIn("--force", self._start_command("10.0.0"))
+
+    @mock.patch('os.geteuid', return_value=1000)
+    def test_non_root_has_no_force_flag(self, _):
+        cmd = self._start_command("10.0.0")
+        self.assertNotIn("--force", cmd)
+        self.assertNotIn("-force", cmd)
 
 
 class IterationBasedStopWatch:

@@ -34,7 +34,7 @@ import psutil
 from solrorbit import time, telemetry
 from solrorbit.builder import java_resolver, cluster
 from solrorbit.builder.launchers.launcher import Launcher
-from solrorbit.exceptions import LaunchError
+from solrorbit.builder.solr_provisioner import _solr_major_version, solr_force_args
 from solrorbit.utils import io, opts
 from solrorbit.utils.periodic_waiter import PeriodicWaiter
 
@@ -128,9 +128,6 @@ class LocalProcessLauncher(Launcher):
                 env[key] = env[key] + separator + value
 
     def _start_process(self, host, binary_path, env):
-        if os.name == "posix" and os.geteuid() == 0:
-            raise LaunchError("Cannot launch Solr as root. Please run as a non-root user.")
-
         cmd = [io.escape_path(os.path.join(binary_path, "bin", "solr"))]
         cmd.append("start")
         cmd += ["-p", env.get("SOLR_PORT", "8983")]
@@ -146,6 +143,9 @@ class LocalProcessLauncher(Launcher):
                     cmd.append("-c")
             except (ValueError, IndexError):
                 cmd.append("-c")
+
+        major_version = _solr_major_version(str(distribution_version)) if distribution_version is not None else 0
+        cmd += solr_force_args(major_version)
 
         self.shell_executor.execute(host, " ".join(cmd), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, detach=True)
 

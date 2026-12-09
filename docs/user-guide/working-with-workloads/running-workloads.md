@@ -120,7 +120,7 @@ solr-orbit run \
 ```
 
 When `--test-mode` is active, Solr Orbit uses a companion `-1k` corpus file (for
-example, `data-1k.json.gz`) instead of the full dataset. See
+example, `data-1k.json.bz2`) instead of the full dataset. See
 [Creating Custom Workloads](creating-custom-workloads.html#test-mode-support) for instructions
 on creating the companion file for your own workload.
 

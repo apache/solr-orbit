@@ -174,7 +174,7 @@ data without downloading the full corpus:
 
 ```json
 {
-  "source-file": "files/data.json.gz",
+  "source-file": "files/data.json.bz2",
   "document-count": 165346692,
   "number-of-docs": 1000000,
   "offset": 0

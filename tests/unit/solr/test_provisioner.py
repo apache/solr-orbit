@@ -25,7 +25,7 @@ import stat
 from unittest.mock import MagicMock, patch
 
 from solrorbit import exceptions
-from solrorbit.builder.solr_provisioner import SolrProvisioner, SolrDockerLauncher, _assert_port_free, SolrProvisionerError
+from solrorbit.builder.solr_provisioner import SolrProvisioner, SolrDockerLauncher, _assert_port_free, SolrProvisionerError, solr_force_args
 
 def _make_cluster_config(variables: dict):
     """Create a minimal cluster_config mock with the given variables dict."""
@@ -203,6 +203,46 @@ class TestAssertPortFree(unittest.TestCase):
             with patch("subprocess.run", return_value=MagicMock(returncode=0)):
                 with self.assertRaises(exceptions.SystemSetupError):
                     launcher.start(version_tag="9")
+
+
+class TestSolrForceArgs(unittest.TestCase):
+    """bin/solr start refuses to run as root without a force flag."""
+
+    @patch("os.geteuid", return_value=1000)
+    def test_no_force_flag_for_non_root(self, _):
+        self.assertEqual([], solr_force_args(9))
+        self.assertEqual([], solr_force_args(10))
+
+    @patch("os.geteuid", return_value=0)
+    def test_single_dash_force_for_solr_9_as_root(self, _):
+        self.assertEqual(["-force"], solr_force_args(9))
+
+    @patch("os.geteuid", return_value=0)
+    def test_double_dash_force_for_solr_10_as_root(self, _):
+        self.assertEqual(["--force"], solr_force_args(10))
+
+    def _start_command(self, version):
+        p = SolrProvisioner(port=0)
+        with patch("solrorbit.builder.solr_provisioner._assert_port_free"), \
+                patch.object(p, "_bin_solr", return_value="/solr/bin/solr"), \
+                patch.object(p, "_detect_version", return_value=version), \
+                patch.object(p, "_wait_for_ready"), \
+                patch("subprocess.run", return_value=MagicMock(returncode=0)) as run:
+            p.start("/solr")
+        return run.call_args[0][0]
+
+    @patch("os.geteuid", return_value=0)
+    def test_provisioner_start_passes_force_as_root(self, _):
+        self.assertIn("--force", self._start_command("10.0.0"))
+        self.assertIn("-force", self._start_command("9.10.1"))
+
+    @patch("os.geteuid", return_value=1000)
+    def test_provisioner_start_omits_force_for_non_root(self, _):
+        cmd = self._start_command("10.0.0")
+        self.assertNotIn("--force", cmd)
+        self.assertNotIn("-force", cmd)
+
+
 class TestProvisionerDownload(unittest.TestCase):
     """Tests for Solr download caching and failure handling."""
     def test_interrupted_download_does_not_cache_partial_file(self):
