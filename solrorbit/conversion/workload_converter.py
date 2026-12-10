@@ -677,7 +677,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _epoch_date_fields.update(_collect_epoch_date_fields(rendered_workload, source_dir, issues))
     _geo_point_fields.update(_collect_geo_point_fields(rendered_workload, source_dir))
     _geo_ll_fields.update(_collect_geo_ll_fields(rendered_workload))
-    _has_geo_polygon = _contains_key(rendered_workload, "geo_polygon")
+    _has_geo_polygon = _contains_key(rendered_workload, "geo_polygon") or _has_polygon_shape(rendered_workload)
     _zoneless_date_fields.update(_collect_zoneless_date_fields(rendered_workload, source_dir))
 
     workload_name = os.path.basename(os.path.abspath(source_dir))
@@ -872,6 +872,19 @@ def _collect_zoneless_date_fields(rendered_workload: dict, source_dir: str) -> s
         except Exception:
             continue  # reported by _generate_configsets_from_indices
     return found
+
+
+def _has_polygon_shape(node) -> bool:
+    """Whether a ``geo_shape`` query anywhere in the rendered workload asks with a polygon."""
+    if isinstance(node, dict):
+        shape = node.get("geo_shape")
+        if isinstance(shape, dict) and any(isinstance(v, dict) and isinstance(v.get("shape"), dict)
+                                           and str(v["shape"].get("type")).lower() == "polygon" for v in shape.values()):
+            return True
+        return any(_has_polygon_shape(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_has_polygon_shape(value) for value in node)
+    return False
 
 
 def _contains_key(node, key) -> bool:

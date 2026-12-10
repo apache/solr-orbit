@@ -4668,3 +4668,51 @@ class TestGeoDistanceAndPolygon(unittest.TestCase):
         ops, _schema = self._convert({"plain": {"query": {"match_all": {}}}, "ring": {"size": 0, "query": {"match_all": {}}, "aggs": {"g": bad}}})
         self.assertNotIn("ring", ops)
         self.assertIn("plain", ops)
+
+
+class TestGeoShapeQuery(unittest.TestCase):
+    """The two geo_shape operations of geopointshape: an envelope and a polygon, the default relation, on a field Solr reads as RPT."""
+
+    MAPPING = {"location": {"type": "geo_shape"}}
+    ENVELOPE = {"geo_shape": {"location": {"shape": {"type": "envelope", "coordinates": [[-0.1, 61.0], [15.0, 48.0]]}}}}
+    POLYGON = {"geo_shape": {"location": {"shape": {"type": "polygon", "coordinates": [[[-0.1, 49.0], [5.0, 48.0], [15.0, 49.0], [-0.1, 49.0]]]}}}}
+
+    def _convert(self, operations):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "w.json"), "w") as f:
+            json.dump({"mappings": {"properties": self.MAPPING}}, f)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "w", "body": "w.json"}],
+                       "operations": [{"name": n, "operation-type": "search", "index": "w", "body": {"query": q}} for n, q in operations.items()],
+                       "test_procedures": [{"name": "d", "schedule": [{"operation": n} for n in operations]}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            ops = {op["name"]: op for op in json.load(f)["operations"]}
+        with open(os.path.join(dst, "configsets", "w", "schema.xml")) as f:
+            return ops, f.read()
+
+    def test_an_envelope_is_the_box_with_its_corners_in_the_order_solr_reads_them(self):
+        # OpenSearch: [[west, north], [east, south]]; Solr: ENVELOPE(west, east, north, south)
+        ops, _schema = self._convert({"box": self.ENVELOPE})
+        self.assertEqual("{!field f=location}Intersects(ENVELOPE(-0.1,15,61,48)) distErrPct=0", ops["box"]["body"]["query"])
+
+    def test_a_polygon_is_one_ring_in_longitude_latitude_order(self):
+        ops, _schema = self._convert({"poly": self.POLYGON})
+        self.assertEqual("{!field f=location}Intersects(POLYGON((-0.1 49,5 48,15 49,-0.1 49))) distErrPct=0", ops["poly"]["body"]["query"])
+
+    def test_a_shape_field_is_a_prefix_tree_field(self):
+        _ops, schema = self._convert({"box": self.ENVELOPE})
+        self.assertIn('<field name="location" type="location_rpt"', schema)
+
+    def test_only_a_polygon_makes_the_field_type_read_shapes_with_jts(self):
+        _ops, with_polygon = self._convert({"poly": self.POLYGON})
+        _ops, envelope_only = self._convert({"box": self.ENVELOPE})
+        self.assertIn('spatialContextFactory="JTS"', with_polygon)
+        self.assertNotIn("JTS", envelope_only)
+
+    def test_a_relation_a_hole_or_another_shape_type_is_left_out(self):
+        with_hole = {"geo_shape": {"location": {"shape": {"type": "polygon", "coordinates": [[[0, 0], [9, 0], [9, 9], [0, 0]], [[1, 1], [2, 1], [2, 2], [1, 1]]]}}}}
+        within = {"geo_shape": {"location": {"shape": {"type": "envelope", "coordinates": [[0, 9], [9, 0]]}, "relation": "within"}}}
+        circle = {"geo_shape": {"location": {"shape": {"type": "circle", "coordinates": [0, 0], "radius": "1km"}}}}
+        ops, _schema = self._convert({"plain": {"match_all": {}}, "hole": with_hole, "within": within, "circle": circle})
+        self.assertEqual(["plain"], list(ops))

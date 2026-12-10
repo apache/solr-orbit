@@ -92,6 +92,7 @@ OPENSEARCH_TO_SOLR_TYPES = {
 
     # Spatial
     "geo_point": "location_rpt",    # LatLonPointSpatialField with docValues filters exactly like OpenSearch's geo_point
+    "geo_shape": "location_rpt",    # a shape given as WKT; the query side reads polygons with JTS when the workload has one
 }
 
 
