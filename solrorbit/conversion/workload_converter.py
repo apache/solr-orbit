@@ -808,6 +808,10 @@ def _write_workloads_parts(output_dir: str, issues: list):
 
 _CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"operation-type": "raw-request", "method": "GET", '
                               '"path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"}}')
+# the request timeout the shared force-merge part gives, for a force-merge that upstream names by its type and gives none
+_RAW_REQUEST_TIMEOUT = "{{ request_timeout | default(60) | tojson }}"
+
+
 def _optimize_operation(collection, timeout):
     """The force-merge a procedure spells out, as Solr runs it. ``timeout`` is the request timeout upstream gave it (a number or a
     Jinja2 expression), which an optimize that rewrites a large index needs: the answer comes when the merge is done."""
@@ -853,6 +857,11 @@ def _write_workloads_tasks(output_dir: str, issues: list):
                 timeout = re.search(r'"request-timeout"\s*:\s*(\d+|\{\{.*?\}\})', body)
                 edits.append((start, end, _optimize_operation(collection and collection.group(1), timeout and timeout.group(1)),
                               "the optimize operation"))
+            elif not inner and (bare := re.match(r'\{[^{}]*?("operation"\s*:\s*)"force-merge"', body)):
+                # a task that names the operation by its type, which no workload defines: it has no request timeout of its own
+                end_of_name = bare.end()
+                edits.append((start + bare.start(1), start + end_of_name,
+                              '"operation": ' + _optimize_operation(None, _RAW_REQUEST_TIMEOUT), "the force-merge task named by its type"))
         if not edits:
             continue
         for start, end, new, _what in sorted(edits, reverse=True):

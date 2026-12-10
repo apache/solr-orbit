@@ -1478,6 +1478,16 @@ class TestWorkloadsTasks(unittest.TestCase):
         text, _ = self._convert(self.PROCEDURE.replace('{{ request_timeout | default(60) | tojson }}', "7200"))
         self.assertIn('{"operation-type": "optimize", "request-timeout": 7200{% if max_segments is defined %}', text)
 
+    def test_a_force_merge_named_by_its_type_is_an_optimize_with_the_request_timeout_of_the_shared_part(self):
+        # noaa and vectorsearch write {"operation": "force-merge"} and define no operation of that name: solr-orbit has no runner for it
+        text, issues = self._convert('[{"name": "p", "schedule": [\n  {"operation": "force-merge", "clients": 1},\n'
+                                     '  {"operation": "match_all", "clients": 1}\n]}]')
+        self.assertIn('"operation": {"operation-type": "optimize", "request-timeout": {{ request_timeout | default(60) | tojson }}'
+                      '{% if max_segments is defined %}, "max-segments": {{ max_segments }}{% endif %}},\n    "clients": 1'.replace("\n    ", " "), text)
+        self.assertNotIn('"force-merge"', text)
+        self.assertIn('"operation": "match_all"', text)
+        self.assertEqual(1, len(issues))
+
     def test_an_optimize_a_workload_wrote_itself_without_a_request_timeout_is_left_as_it_is(self):
         text, _ = self._convert(self.PROCEDURE.replace(', "request-timeout": {{ request_timeout | default(60) | tojson }}', ""))
         self.assertIn('{"operation-type": "optimize"}', text)
