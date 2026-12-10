@@ -27,12 +27,15 @@
 
 import asyncio
 import contextvars
+import datetime
 import json
 import logging
+import re
 import sys
 import time
 import types
 import urllib.parse
+import uuid
 from io import BytesIO
 from typing import List
 
@@ -51,22 +54,16 @@ def register_default_runners():
     # Engine-agnostic operations
     register_runner(workload.OperationType.Sleep, Sleep(), async_runner=True)
     register_runner(workload.OperationType.Composite, Composite(), async_runner=True)
-    # Backup operations (TODO: port to Solr backup API)
-    register_runner(workload.OperationType.CreateBackup, CreateBackup(), async_runner=True)
-    register_runner(workload.OperationType.RestoreBackup, RestoreBackup(), async_runner=True)
-    register_runner(workload.OperationType.DeleteBackupRepository, Retry(DeleteBackupRepository()), async_runner=True)
-    register_runner(workload.OperationType.CreateBackupRepository, Retry(CreateBackupRepository()), async_runner=True)
-    register_runner(workload.OperationType.WaitForBackupCreate, Retry(WaitForBackupCreate()), async_runner=True)
     # Solr-native runners
     register_runner("bulk-index", SolrBulkIndex(), async_runner=True)
     register_runner("search", SolrSearch(), async_runner=True)
     register_runner("commit", SolrCommit(), async_runner=True)
-    register_runner("refresh", SolrCommit(), async_runner=True)
     register_runner("optimize", SolrOptimize(), async_runner=True)
     register_runner("wait-for-merges", SolrWaitForMerges(), async_runner=True)
     register_runner("create-collection", SolrCreateCollection(), async_runner=True)
     register_runner("delete-collection", SolrDeleteCollection(), async_runner=True)
     register_runner("raw-request", RawRequest(), async_runner=True)
+    register_runner("streaming-expression", SolrStreamingExpression(), async_runner=True)
     register_runner("collection-metrics", SolrCollectionMetrics(), async_runner=True)
     register_runner("node-metrics", SolrNodeMetrics(), async_runner=True)
     _paginated_runner = SolrPaginatedSearch()
@@ -155,20 +152,6 @@ class Runner:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         return False
-
-    def _default_kw_params(self, params):
-        # map of API kwargs to Solr Orbit config parameters
-        kw_dict = {
-            "body": "body",
-            "headers": "headers",
-            "index": "index",
-            "opaque_id": "opaque-id",
-            "params": "request-params",
-            "request_timeout": "request-timeout",
-        }
-        full_result =  {k: params.get(v) for (k, v) in kw_dict.items()}
-        # filter Nones
-        return dict(filter(lambda kv: kv[1] is not None, full_result.items()))
 
     def _transport_request_params(self, params):
         request_params = params.get("request-params", {})
@@ -471,94 +454,6 @@ class Sleep(Runner):
         return "sleep"
 
 
-class DeleteBackupRepository(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Deletes a snapshot repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "delete-snapshot-repository"
-
-
-class CreateBackupRepository(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Creates a new snapshot repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "create-snapshot-repository"
-
-
-class CreateBackup(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Creates a new snapshot repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "create-snapshot"
-
-
-class WaitForBackupCreate(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "wait-for-snapshot-create"
-
-
-class RestoreBackup(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Restores a snapshot from an already registered repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "restore-snapshot"
-
-
-
 class CompositeContext:
     ctx = contextvars.ContextVar("composite_context")
 
@@ -618,7 +513,6 @@ class Composite(Runner):
             # Solr data operations
             "bulk-index",
             "commit",
-            "refresh",
             "optimize",
             "wait-for-merges",
             # Solr admin operations
@@ -862,7 +756,7 @@ def _solr_runner_decorator(fn):
 
 def _get_collection(params):
     """Extract and validate the collection name from params."""
-    collection = params.get("collection") or params.get("index") or None
+    collection = params.get("collection") or None
     if not collection:
         raise exceptions.DataError(
             "Operation parameter 'collection' is missing. "
@@ -871,8 +765,7 @@ def _get_collection(params):
         )
     if collection == "_all":
         raise exceptions.DataError(
-            "Operation targets collection '_all' which is an OpenSearch concept. "
-            "Solr does not support querying all collections simultaneously. "
+            "Operation targets collection '_all', but Solr does not support querying all collections simultaneously. "
             "Remove or replace this operation in your Solr workload."
         )
     return collection
@@ -945,7 +838,60 @@ def _translate_ndjson_batch(lines):
     return docs
 
 
-def _translate_ndjson_stream(lines):
+def _generated_id():
+    """The id of a document that carries none. Solr compares only the unique key, so an id made from the document's
+    content would make a second indexing of the same document replace the first; a new id adds it, as indexing a
+    document without an id does elsewhere."""
+    return str(uuid.uuid4())
+
+
+_ZONELESS_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?")
+
+
+def _write_lat_lon_into_geo_points(value, fields):
+    """Write a geo point the way ``location_rpt`` reads it, at any depth of a document. OpenSearch takes a point as the array
+    ``[lon, lat]``; Solr reads that array as two values of a single-valued field and refuses the document, and it reads the
+    string ``"lat,lon"``. A value that is not a pair or an object of two numbers (a string, an array of points) is left."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in fields and _is_lon_lat_pair(item):
+                value[key] = "%s,%s" % (item[1], item[0])
+            elif key in fields and _is_lat_lon_object(item):
+                value[key] = "%s,%s" % (item["lat"], item["lon"])
+            else:
+                _write_lat_lon_into_geo_points(item, fields)
+    elif isinstance(value, list):
+        for item in value:
+            _write_lat_lon_into_geo_points(item, fields)
+    return value
+
+
+def _is_lat_lon_object(item):
+    return isinstance(item, dict) and set(item) == {"lat", "lon"} and all(
+        isinstance(n, (int, float)) and not isinstance(n, bool) for n in item.values())
+
+
+def _is_lon_lat_pair(item):
+    return isinstance(item, list) and len(item) == 2 and all(
+        isinstance(n, (int, float)) and not isinstance(n, bool) for n in item)
+
+
+def _write_zone_into_dates(value, fields):
+    """Write the zone, UTC, into the dates of the named fields that have none, at any depth of a document: a Solr date field
+    refuses ``2009-06-16T09:55:57.320``. A value that carries a zone, or is not a date, is left."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in fields and isinstance(item, str) and _ZONELESS_INSTANT.fullmatch(item):
+                value[key] = item + "Z"
+            else:
+                _write_zone_into_dates(item, fields)
+    elif isinstance(value, list):
+        for item in value:
+            _write_zone_into_dates(item, fields)
+    return value
+
+
+def _translate_ndjson_stream(lines, epoch_fields=None):
     """
     Stream-translate NDJSON to Solr documents (generator version).
 
@@ -976,11 +922,11 @@ def _translate_ndjson_stream(lines):
     )
 
     if has_action_keys:
-        yield from _stream_bulk_pairs(first_line, it)
+        yield from _stream_bulk_pairs(first_line, it, epoch_fields)
     else:
         if isinstance(first_obj, dict):
             if "id" not in first_obj:
-                first_obj["id"] = str(hash(json.dumps(first_obj, sort_keys=True)))
+                first_obj["id"] = _generated_id()
             yield first_obj
         for line in it:
             line = line.strip()
@@ -990,7 +936,7 @@ def _translate_ndjson_stream(lines):
                 obj = json.loads(line)
                 if isinstance(obj, dict):
                     if "id" not in obj:
-                        obj["id"] = str(hash(json.dumps(obj, sort_keys=True)))
+                        obj["id"] = _generated_id()
                     for key, value in list(obj.items()):
                         if isinstance(value, list) and len(value) == 2:
                             if all(isinstance(v, (int, float)) for v in value):
@@ -1000,7 +946,17 @@ def _translate_ndjson_stream(lines):
                 _logger.warning("Skipping malformed NDJSON line: %s", exc)
 
 
-def _stream_bulk_pairs(first_action_line, lines_iter):
+def _epoch_to_iso(value, unit):
+    """An epoch number as the ISO-8601 instant a ``pdate`` field takes; anything else is returned as it came."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    instant = datetime.datetime.fromtimestamp(value / 1000 if unit == "epoch_millis" else value, datetime.timezone.utc)
+    if unit == "epoch_millis" and instant.microsecond:
+        return instant.strftime("%Y-%m-%dT%H:%M:%S.") + f"{instant.microsecond // 1000:03d}Z"
+    return instant.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stream_bulk_pairs(first_action_line, lines_iter, epoch_fields=None):
     """Stream-parse OpenSearch bulk format (generator version)."""
     _logger = logging.getLogger(__name__)
     action_line = first_action_line
@@ -1041,9 +997,13 @@ def _stream_bulk_pairs(first_action_line, lines_iter):
                 break
 
         if not id_found:
-            doc["id"] = str(abs(hash(json.dumps(doc, sort_keys=True))))
+            doc["id"] = _generated_id()
 
         target = doc if fields is None else fields
+        for key, unit in (epoch_fields or {}).items():
+            if key in target:
+                value = target[key]
+                target[key] = [_epoch_to_iso(v, unit) for v in value] if isinstance(value, list) else _epoch_to_iso(value, unit)
         for key, value in list(target.items()):
             if isinstance(value, list) and len(value) == 2:
                 if all(isinstance(v, (int, float)) for v in value):
@@ -1135,7 +1095,13 @@ class SolrBulkIndex(SolrRunner):
 
     Params:
       - ``collection``, ``bulk-size`` (default 500), ``commit`` (default False)
+      - ``update-handler``: the handler the batches are posted to (default ``update``); ``update/json/docs`` flattens a
+        document that holds objects into one document
+      - ``zoneless-date-fields``: names of fields whose dates carry no zone; the zone (UTC) is written into them at any depth
+      - ``geo-point-fields``: names of the fields that hold a geo point; a ``[lon, lat]`` array or a ``{"lon", "lat"}`` object in one is sent as ``"lat,lon"``, at any depth
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
+      - ``epoch-date-fields`` — optional ``{field: "epoch_second" | "epoch_millis"}``: a number in one of
+        these fields is sent as an ISO-8601 instant, the only form a ``pdate`` field takes
     """
 
     async def __call__(self, client, params):
@@ -1151,8 +1117,11 @@ class SolrBulkIndex(SolrRunner):
         do_commit = params.get("commit", False)
         collection = _get_collection(params)
         sc = client
+        add_options = {"handler": params["update-handler"]} if params.get("update-handler") else {}
 
-        doc_stream = _translate_ndjson_stream(corpus_lines)
+        doc_stream = _translate_ndjson_stream(corpus_lines, params.get("epoch-date-fields"))
+        zoneless_fields = frozenset(params.get("zoneless-date-fields") or ())
+        geo_point_fields = frozenset(params.get("geo-point-fields") or ())
         total_docs = 0
         errors = 0
 
@@ -1160,11 +1129,15 @@ class SolrBulkIndex(SolrRunner):
 
         batch = []
         for doc in doc_stream:
+            if zoneless_fields:
+                _write_zone_into_dates(doc, zoneless_fields)
+            if geo_point_fields:
+                _write_lat_lon_into_geo_points(doc, geo_point_fields)
             batch.append(doc)
             if len(batch) >= batch_size:
                 total_docs += len(batch)
                 try:
-                    await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000)
+                    await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000, **add_options)
                 except pysolr.SolrError as exc:
                     logging.getLogger(__name__).error("Bulk index error on batch: %s", exc)
                     errors += len(batch)
@@ -1173,7 +1146,7 @@ class SolrBulkIndex(SolrRunner):
         if batch:
             total_docs += len(batch)
             try:
-                await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000)
+                await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000, **add_options)
             except pysolr.SolrError as exc:
                 logging.getLogger(__name__).error("Bulk index error on final batch: %s", exc)
                 errors += len(batch)
@@ -1354,6 +1327,8 @@ class SolrOptimize(SolrRunner):
     Params:
       - ``collection``
       - ``max-segments`` (int, optional). Omitted by default.
+      - ``request-timeout`` (seconds, optional): how long to wait for the merge. The answer comes when the merge is done, so a
+        large index needs more than the client's own timeout.
 
     **The default is Solr's own, which is no longer "one segment".** Modern
     Solr honours the merge policy's ``maxSegmentSizeMB`` when ``maxSegments``
@@ -1377,6 +1352,9 @@ class SolrOptimize(SolrRunner):
         # pysolr sends a bare `<optimize />` when it is absent, which is what
         # lets Solr apply maxSegmentSizeMB.
         kwargs = {} if max_segments in (None, "") else {"maxSegments": int(max_segments)}
+        timeout = params.get("request-timeout")
+        if timeout not in (None, ""):
+            kwargs["timeout"] = float(timeout)
 
         start = time.perf_counter()
         await _run_in_executor(sc.optimize, collection, **kwargs)
@@ -1638,3 +1616,51 @@ class RawRequest(SolrRunner):
 
     def __str__(self):
         return "raw-request"
+
+
+# ---------------------------------------------------------------------------
+# Runner: streaming-expression
+# ---------------------------------------------------------------------------
+
+class SolrStreamingExpression(SolrRunner):
+    """
+    Run a streaming expression (``/stream``) and wait for it to finish.
+
+    ``/stream`` answers HTTP 200 when the expression fails and reports the failure in an ``EXCEPTION`` tuple of the body, so
+    the body is read: an ``EXCEPTION`` fails the request. An expression wrapped in ``update`` reports what it wrote.
+
+    Params:
+      - ``collection``: the collection the expression is sent to
+      - ``expression``: the streaming expression
+      - ``request-timeout`` (optional): seconds to wait for the answer, which comes when the expression has run to its end
+    Returns the number of documents ``update`` indexed, or the number of tuples the expression returned.
+    """
+
+    async def __call__(self, client, params):
+        collection = _get_collection(params)
+        expression = params["expression"]
+        body = urllib.parse.urlencode({"expr": expression})
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        start = time.perf_counter()
+        resp = await _run_in_executor(client.raw_request, "POST", f"/solr/{collection}/stream", body, headers, params.get("request-timeout"))
+        elapsed = time.perf_counter() - start
+        resp.raise_for_status()
+
+        docs = resp.json()["result-set"]["docs"]
+        failures = [doc["EXCEPTION"] for doc in docs if "EXCEPTION" in doc]
+        if failures:
+            raise exceptions.BenchmarkTransportError(
+                f"streaming expression failed: {failures[0]}", status_code=resp.status_code, error="EXCEPTION", info=failures[0])
+        written = [doc["totalIndexed"] for doc in docs if "totalIndexed" in doc]
+        weight = written[-1] if written else len([doc for doc in docs if not doc.get("EOF")])
+
+        return {
+            "weight": weight,
+            "unit": "docs",
+            "http-status": resp.status_code,
+            "took": elapsed,
+        }
+
+    def __str__(self):
+        return "streaming-expression"
