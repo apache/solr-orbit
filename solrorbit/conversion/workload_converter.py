@@ -45,7 +45,8 @@ from datetime import datetime, timezone
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import set_nested_fields_present, set_nested_leaf_types, take_translation_notes, translate_date_math, translate_to_solr_json_dsl
+from .query import (GEO_POINT_LATLON_SUFFIX, set_bound_defaults, set_nested_fields_present, set_nested_leaf_types, set_range_fields, take_translation_notes,
+                    translate_date_math, translate_to_solr_json_dsl)
 
 logger = logging.getLogger(__name__)
 
@@ -365,6 +366,9 @@ _setup = {"collection": None, "shards": 1, "replicas": 1, "sorted": False}
 # `pdate` takes only ISO-8601, so a bulk operation carries this for the runner to convert those numbers.
 _epoch_date_fields = {}
 _geo_point_fields = set()
+# geo_point fields that a geo_bounding_box or a geotile_grid reads: they get a LatLonPointSpatialField companion
+_geo_ll_fields = set()
+_zoneless_date_fields = set()
 _EPOCH_UNITS = ("epoch_second", "epoch_millis")
 
 # Names of the collections the workload declares, in declaration order. A target such as `logs-*` is an OpenSearch
@@ -646,8 +650,12 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _collections_with_objects.clear()
     set_nested_fields_present(False)
     set_nested_leaf_types({})
+    set_range_fields(())
+    set_bound_defaults(_BOUND_DEFAULTS.get(os.path.basename(os.path.abspath(source_dir)), {}))
     _epoch_date_fields.clear()
     _geo_point_fields.clear()
+    _geo_ll_fields.clear()
+    _zoneless_date_fields.clear()
     _declared_collections.clear()
     issues = []
     skipped = []
@@ -664,6 +672,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 
     _epoch_date_fields.update(_collect_epoch_date_fields(rendered_workload, source_dir, issues))
     _geo_point_fields.update(_collect_geo_point_fields(rendered_workload, source_dir))
+    _geo_ll_fields.update(_collect_geo_ll_fields(rendered_workload))
+    _zoneless_date_fields.update(_collect_zoneless_date_fields(rendered_workload, source_dir))
 
     workload_name = os.path.basename(os.path.abspath(source_dir))
     unused = {name: why for (workload, name), why in _UNUSED_COLLECTIONS.items() if workload == workload_name}
@@ -760,6 +770,11 @@ _MULTI_VALUED_FIELDS = {"big5": ("tags",), "sonested": ("tag",)}
 # date field refuses it, and an update processor chain does not reach the child documents of a nested field, so the bulk-index
 # operation that loads the collection names the fields and the runner writes the zone (UTC) into them.
 _ZONELESS_DATE_FIELDS = {"sonested": ("creationDate", "date")}
+# The data range of a workload whose histograms are not bounded by their queries. A week of OpenSearch's date_histogram starts on a Monday
+# and its fixed intervals count from the epoch, so the start is a Monday that is also a multiple of 2000 days: 1997-05-19. TAVG is in tenths
+# of a degree; its buckets are 10 wide and start at a multiple of 10.
+_BOUND_DEFAULTS = {"noaa": {"date_range_start": "1997-05-19T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z",
+                            "TAVG_histogram_start": "-100", "TAVG_histogram_end": "2730"}}
 
 # The collections whose mapping has objects: their documents are nested JSON, and Solr's /update reads an object as an atomic
 # update, while /update/json/docs flattens it into one document, with the leaves named by their path joined with a dot.
@@ -821,6 +836,58 @@ def _collect_epoch_date_fields(rendered_workload: dict, source_dir: str, issues:
         del found[name]
         issues.append(f"bulk-index: date field '{name}' reads epoch_second in one collection and epoch_millis in "
                       f"another, so no epoch unit is written for it; its numbers are sent as they are")
+    return found
+
+
+def _collect_zoneless_date_fields(rendered_workload: dict, source_dir: str) -> set:
+    """Names of the ``date`` fields of the workload's index mappings that take a date without a zone, at any depth of an object.
+
+    A ``date`` mapping with no ``format`` reads ``strict_date_optional_time`` and, as OpenSearch does, a date with no zone as UTC;
+    a Solr date field refuses ``2014-06-21T00:00:00``. The bulk operation names the fields and the runner writes the zone (UTC)
+    into the values that have none. A field with a ``format`` of its own is left to it, so the epoch fields and the formats that
+    carry a zone are not touched.
+    """
+    found = set()
+
+    def walk(properties):
+        for name, config in properties.items():
+            if not isinstance(config, dict):
+                continue
+            if config.get("type") == "date" and config.get("format") in (None, "strict_date_optional_time", "date_optional_time"):
+                found.add(name)
+            walk(config.get("properties", {}))
+
+    for index in rendered_workload.get("indices", []):
+        body_file = index.get("body")
+        body_abs = os.path.join(source_dir, body_file) if body_file else None
+        if not body_abs or not os.path.isfile(body_abs):
+            continue
+        try:
+            walk(_load_workload_json(body_abs).get("mappings", {}).get("properties", {}))
+        except Exception:
+            continue  # reported by _generate_configsets_from_indices
+    return found
+
+
+def _collect_geo_ll_fields(rendered_workload) -> set:
+    """Flattened names of the fields a ``geo_bounding_box`` query or a ``geotile_grid`` aggregation reads, anywhere in the workload."""
+    found = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            box = node.get("geo_bounding_box")
+            if isinstance(box, dict):
+                found.update(normalize_field_name(name) for name in box)
+            grid = node.get("geotile_grid")
+            if isinstance(grid, dict) and isinstance(grid.get("field"), str):
+                found.add(normalize_field_name(grid["field"]))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(rendered_workload)
     return found
 
 
@@ -1028,14 +1095,26 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
         Absolute path to the generated configset directory
         (``<output_dir>/configsets/<collection_name>/``)
     """
-    from .schema import translate_opensearch_mapping, generate_schema_xml
+    from .schema import translate_opensearch_mapping, generate_schema_xml, range_field_names
 
     configset_dir = os.path.join(output_dir, "configsets", collection_name)
     os.makedirs(configset_dir, exist_ok=True)
 
     field_defs, copy_fields = translate_opensearch_mapping(properties, multi_valued=_MULTI_VALUED_FIELDS.get(collection_name, ()))
+    companions = [name for name, definition in field_defs.items() if definition.get("type") == "location_rpt" and name in _geo_ll_fields]
+    for name in companions:
+        field_defs[name + GEO_POINT_LATLON_SUFFIX] = {"type": "location_ll", "indexed": True, "stored": False, "docValues": True}
+        copy_fields.append((name, name + GEO_POINT_LATLON_SUFFIX))
     _field_types.update({(collection_name, name): definition.get("type") for name, definition in field_defs.items()})
+    if range_field_names(properties):
+        from . import query as _query
+        set_range_fields(_query._range_fields | set(range_field_names(properties)))
     schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields, unique_key="id", name=collection_name)
+    if companions:
+        schema_xml = schema_xml.replace(
+            "  <!-- Fields -->",
+            '  <!-- Spatial: lat/lon point with doc values, beside the point field, for geo_bounding_box and geotile_grid -->\n'
+            '  <fieldType name="location_ll" class="solr.LatLonPointSpatialField" docValues="true" />\n\n  <!-- Fields -->', 1)
 
     # Write schema.xml
     with open(os.path.join(configset_dir, "schema.xml"), "w", encoding="utf-8") as f:
@@ -2831,8 +2910,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     if op.get("operation-type") == "bulk-index" and _setup["collection"] in _collections_with_objects:
         op.setdefault("update-handler", _JSON_DOCS_HANDLER)
 
-    if op.get("operation-type") == "bulk-index" and _ZONELESS_DATE_FIELDS.get(_setup["collection"]):
-        op.setdefault("zoneless-date-fields", list(_ZONELESS_DATE_FIELDS[_setup["collection"]]))
+    if op.get("operation-type") == "bulk-index" and (_zoneless_date_fields or _ZONELESS_DATE_FIELDS.get(_setup["collection"])):
+        op.setdefault("zoneless-date-fields", sorted(_zoneless_date_fields | set(_ZONELESS_DATE_FIELDS.get(_setup["collection"], ()))))
     if op.get("operation-type") == "bulk-index" and _epoch_date_fields:
         op.setdefault("epoch-date-fields", dict(_epoch_date_fields))
     if op.get("operation-type") == "bulk-index" and _geo_point_fields:

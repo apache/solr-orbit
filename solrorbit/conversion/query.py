@@ -234,6 +234,9 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
     if "match_none" in node:
         return "-*:*"
 
+    if "geo_bounding_box" in node:
+        return _geo_bounding_box_query(node["geo_bounding_box"])
+
     if "term" in node:
         for field, value in node["term"].items():
             v = value.get("value", value) if isinstance(value, dict) else value
@@ -295,6 +298,8 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
         for field, bounds in node["range"].items():
             field = normalize_field_name(field)
             lo, lo_bracket, hi, hi_bracket = _range_bounds(bounds)
+            if field in _range_fields:
+                return _range_field_clause(field, lo, lo_bracket, hi, hi_bracket)
             return f"{field}:{lo_bracket}{lo} TO {hi}{hi_bracket}"
 
     if "exists" in node:
@@ -542,6 +547,24 @@ _workload_has_nested = False
 _nested_leaf_types: dict = {}
 
 
+# The range fields of the workload being converted (``double_range``): a document holds the two bounds in ``<field>_gte`` and
+# ``<field>_lte``, and a query on the field asks for the stored range to intersect the query's, as OpenSearch's range query does.
+_range_fields: set = set()
+
+
+def set_range_fields(names) -> None:
+    """Say which fields of the workload being converted are range fields."""
+    global _range_fields
+    _range_fields = set(names)
+
+
+def _range_field_clause(field: str, lo, lo_bracket, hi, hi_bracket) -> str:
+    """A stored range [a, b] intersects the query's [lo, hi] when a <= hi and b >= lo (strict for a bound written ``gt``/``lt``)."""
+    low = "{" if lo_bracket == "{" else "["
+    high = "}" if hi_bracket == "}" else "]"
+    return f"({field}_gte:[* TO {hi}{high} AND {field}_lte:{low}{lo} TO *])"
+
+
 def set_nested_leaf_types(types: dict) -> None:
     """Say which Solr field type each leaf of the workload's nested fields has."""
     global _nested_leaf_types
@@ -646,7 +669,8 @@ _CARRIED_BODY_KEYS = {"query", "size", "sort", "aggs", "aggregations", "track_to
 
 # The options of a terms aggregation that are carried over; any other (include, exclude, missing, order, min_doc_count, ...)
 # changes the buckets and leaves the operation out in strict mode.
-_CARRIED_TERMS_OPTIONS = {"field", "size"}
+_CARRIED_TERMS_OPTIONS = {"field", "size", "collect_mode", "execution_hint"}
+_EXECUTION_HINT_METHOD = {"global_ordinals": "dv", "map": "dvhash"}
 
 
 def _translate_to_solr_json_dsl(body: dict) -> dict:
@@ -695,6 +719,23 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
     if post_filter is not None:
         # a post_filter narrows the hits and not the aggregations: a tagged filter query that the facets exclude
         result["filter"] = list(result.get("filter", [])) + ["{!tag=pf}" + _translate_query_node(post_filter)]
+    top_level = ([name for name, d in aggs.items() if isinstance(d, dict) and ("top_hits" in d or "top_metrics" in d)]
+                 if isinstance(aggs, dict) else [])
+    if top_level:
+        # a top_hits or top_metrics that is not inside a bucket is the first documents of the whole request: a limit, a sort and the fields
+        if len(top_level) != 1 or body.get("size") or body.get("sort"):
+            raise UntranslatableError("top_hits or top_metrics next to another aggregation, or to hits or a sort of the request, "
+                                      "is not translated")
+        _kind, _size, sort_field, order, values = _top_hit_spec(top_level[0], aggs[top_level[0]])
+        aggs = {name: d for name, d in aggs.items() if name != top_level[0]}
+        result["limit"] = _size
+        result["sort"] = "%s %s" % (sort_field, order)
+        result["fields"] = ",".join(["id", sort_field] + values)
+        _TRANSLATION_NOTES.add(
+            "a top_hits or top_metrics that is not inside a bucket is written as the request's first documents by the sort field "
+            "(limit = size, sort, fields; the metrics are the returned fields): of the documents that share the sort value one is "
+            "returned, the one with the lowest internal id in each engine, so which one depends on how each was loaded and the two "
+            "need not agree; compare the sort value, not the document")
     if aggs and isinstance(aggs, dict):
         zones = _date_histogram_zones(aggs)
         if len(zones) > 1:
@@ -960,8 +1001,18 @@ def _range_bounds_for_field(query, field: str, usable):
 
 # A date histogram whose query names no date range has the data itself as its range in OpenSearch; Solr needs both
 # ends, and only the workload's author knows them. Left unset they stay as the visible placeholder and the request fails.
-_DATE_RANGE_START_PARAM = "{{ date_range_start | default('REPLACE_WITH_START') }}"
-_DATE_RANGE_END_PARAM = "{{ date_range_end | default('REPLACE_WITH_END') }}"
+# The defaults of the bounds a date_histogram or a histogram has no query to take from, for the workload being converted: its data's range,
+# which the workload does not state either. Keys: date_range_start, date_range_end, <field>_histogram_start, <field>_histogram_end.
+_bound_defaults: dict = {}
+
+
+def set_bound_defaults(defaults) -> None:
+    _bound_defaults.clear()
+    _bound_defaults.update(defaults or {})
+
+
+def _bound_param(name: str, marker: str) -> str:
+    return "{{ %s | default('%s') }}" % (name, _bound_defaults.get(name, marker))
 
 
 def _date_bounds_for_field(query, field: str):
@@ -1245,6 +1296,17 @@ def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
                 for key, value in named.items():
                     put(key, value)
                 continue
+        if "geotile_grid" in agg_def or "geohash_grid" in agg_def:
+            try:
+                grid = _grid_facets(agg_name, agg_def, aggs)
+            except UntranslatableError as exc:
+                if _strict.get():
+                    raise
+                logger.warning("%s — skipping", exc)
+                continue
+            for key, value in grid.items():
+                put(key, value)
+            continue
         if "adjacency_matrix" in agg_def:
             named = _adjacency_facets(agg_name, agg_def, aggs, query)
             if named is not None:
@@ -1295,7 +1357,9 @@ def _significant_text_facet(agg_name: str, agg_def: dict, kind: str = "significa
     compared, so it is refused rather than dropped; sub-aggregations are carried.
     """
     conf = agg_def[kind]
-    unsupported = sorted(set(conf) - {"field", "size", "min_doc_count"})
+    unsupported = sorted(set(conf) - {"field", "size", "min_doc_count", "execution_hint"})
+    if conf.get("execution_hint") not in (None, *_EXECUTION_HINT_METHOD):
+        unsupported.append("execution_hint")
     if unsupported:
         raise ValueError("%s aggregation '%s' not translated: %s" % (kind, agg_name, ", ".join(unsupported)))
     field = normalize_field_name(conf.get("field", ""))
@@ -1306,6 +1370,8 @@ def _significant_text_facet(agg_name: str, agg_def: dict, kind: str = "significa
         facet_def["limit"] = conf["size"]
     if "min_doc_count" in conf:
         facet_def["mincount"] = conf["min_doc_count"]
+    if "execution_hint" in conf:
+        facet_def["method"] = _EXECUTION_HINT_METHOD[conf["execution_hint"]]
     facet_def["sort"] = "relatedness desc"
     facet_def["facet"] = {"relatedness": _RELATEDNESS}
     nested = agg_def.get("aggs") or agg_def.get("aggregations")
@@ -1437,6 +1503,178 @@ def _adjacency_facets(agg_name: str, agg_def: dict, aggs: dict, query=None):
     return out
 
 
+def _top_hit_spec(agg_name: str, agg_def: dict):
+    """
+    What a ``top_hits`` (size 1) or ``top_metrics`` aggregation asks, for the two translations that need it:
+    (kind, size, sort field, "asc" or "desc", [the fields it returns]). Only a single sort field is translated.
+    """
+    kind = "top_hits" if "top_hits" in agg_def else "top_metrics"
+    conf = agg_def[kind] or {}
+    allowed = {"size", "sort", "stored_fields", "docvalue_fields", "_source"} if kind == "top_hits" else {"size", "sort", "metrics"}
+    if set(agg_def) - {kind} or set(conf) - allowed:
+        raise UntranslatableError("%s aggregation '%s' has a setting (%s) that is not translated"
+                                  % (kind, agg_name, sorted((set(conf) - allowed) | (set(agg_def) - {kind}))))
+    size = conf.get("size", 1)
+    sort = conf.get("sort")
+    entries = sort if isinstance(sort, list) else [sort]
+    if len(entries) != 1 or not isinstance(entries[0], dict) or len(entries[0]) != 1:
+        raise UntranslatableError("%s aggregation '%s' needs one sort field" % (kind, agg_name))
+    (sort_field, order), = entries[0].items()
+    if isinstance(order, dict):
+        if set(order) - {"order"}:
+            raise UntranslatableError("%s aggregation '%s' sorts with a setting (%s) that is not translated" % (kind, agg_name, sorted(set(order) - {"order"})))
+        order = order.get("order", "asc")
+    if order not in ("asc", "desc") or not isinstance(size, int) or size < 1 or (kind == "top_hits" and size != 1):
+        raise UntranslatableError("%s aggregation '%s' has a size or an order that is not translated" % (kind, agg_name))
+    sort_field = normalize_field_name(sort_field)
+    if kind == "top_hits":
+        values = conf.get("docvalue_fields") or []
+        values = [v if isinstance(v, str) else (v or {}).get("field") for v in values]
+    else:
+        metrics = conf.get("metrics")
+        metrics = metrics if isinstance(metrics, list) else [metrics]
+        values = [(m or {}).get("field") if isinstance(m, dict) else None for m in metrics]
+    if not all(isinstance(v, str) and v for v in values):
+        raise UntranslatableError("%s aggregation '%s' returns something other than named fields" % (kind, agg_name))
+    values = [normalize_field_name(v) for v in values]
+    if len(set(values)) != len(values):
+        raise UntranslatableError("%s aggregation '%s' names a field twice" % (kind, agg_name))
+    return kind, size, sort_field, order, values
+
+
+def _last_document_facet(agg_name: str, agg_def: dict) -> dict:
+    """
+    A ``top_hits`` or ``top_metrics`` aggregation inside a ``terms`` bucket: the value(s) of the document that sorts first by one field.
+
+    ``top_hits`` of size 1 is a terms facet on the unique key with ``limit`` 1, sorted by the sort field's ``max`` (``min`` for an
+    ascending sort); the fields it returns become ``max`` facets of that one document. ``top_metrics`` of size n is a terms facet
+    on the sort field itself, n buckets long, sorted by the index, with the metric fields as ``max`` facets: a row per distinct
+    sort value, not per document.
+    """
+    kind, size, sort_field, order, values = _top_hit_spec(agg_name, agg_def)
+    pick, direction = ("max", "desc") if order == "desc" else ("min", "asc")
+    if kind == "top_hits":
+        _TRANSLATION_NOTES.add(
+            "top_hits of size 1 is a terms facet on the unique key, limit 1, ordered by the sort field's max (min when ascending), "
+            "method dvhash: when several documents of a bucket share the sort value Solr returns the lowest id and OpenSearch the first in "
+            "segment order, and Solr reads no _source, so the stored-field variants are the same request")
+        inner = {"d": "%s(%s)" % (pick, sort_field)}
+        inner.update({v: "max(%s)" % v for v in values})
+        return {"type": "terms", "field": "id", "method": "dvhash", "limit": 1, "sort": {"d": direction}, "facet": inner}
+    _TRANSLATION_NOTES.add(
+        "top_metrics is not an aggregation of OpenSearch 3.10.0 (HTTP 400, opensearch-project/OpenSearch#15025); it is written as a terms facet "
+        "on the sort field, size buckets long, ordered by the index, with the metric fields as max: a row per distinct sort value, "
+        "not per document, and when several documents share it the maxima may come from different documents")
+    return {"type": "terms", "field": sort_field, "limit": size, "sort": "index %s" % direction,
+            "facet": {v: "max(%s)" % v for v in values}}
+
+
+_GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
+GEO_POINT_LATLON_SUFFIX = "_ll"
+
+
+def _geohash_cell(geohash: str):
+    """(min_lat, max_lat, min_lon, max_lon) of a geohash cell."""
+    lat, lon = [-90.0, 90.0], [-180.0, 180.0]
+    even = True
+    for char in geohash:
+        bits = _GEOHASH_ALPHABET.find(char)
+        if bits < 0:
+            raise ValueError("%r is not a geohash" % geohash)
+        for mask in (16, 8, 4, 2, 1):
+            span = lon if even else lat
+            middle = (span[0] + span[1]) / 2
+            span[0 if bits & mask else 1] = middle
+            even = not even
+    return lat[0], lat[1], lon[0], lon[1]
+
+
+def _corner(value, which: str):
+    """(lat, lon) of a corner of a geo_bounding_box: a geohash cell contributes the corner named, a point itself."""
+    if isinstance(value, str) and "," not in value:
+        min_lat, max_lat, min_lon, max_lon = _geohash_cell(value)
+        return (max_lat, min_lon) if which == "top_left" else (min_lat, max_lon)
+    if isinstance(value, str):
+        lat, lon = (float(part) for part in value.split(","))
+        return lat, lon
+    if isinstance(value, dict) and set(value) == {"lat", "lon"}:
+        return float(value["lat"]), float(value["lon"])
+    if isinstance(value, list) and len(value) == 2:
+        return float(value[1]), float(value[0])
+    raise UntranslatableError("a geo_bounding_box corner %r is not a geohash, 'lat,lon', {lat, lon} or [lon, lat]" % (value,))
+
+
+def _geo_bounding_box_query(conf) -> str:
+    """
+    A geo_bounding_box as a range on the point field (``f:[south,west TO north,east]``). It reads the companion field of type
+    LatLonPointSpatialField, which Lucene queries as OpenSearch does: the id sets were equal in 66 of 66 boxes, two of them across the
+    antimeridian; the RPT field of the shipped schemas returns 1.2 % more documents for the box of noaa.
+    """
+    if not isinstance(conf, dict) or len(conf) != 1:
+        raise UntranslatableError("a geo_bounding_box with a setting (validation_method, type, ignore_unmapped) is not translated")
+    (field, box), = conf.items()
+    if not isinstance(box, dict):
+        raise UntranslatableError("a geo_bounding_box without corners is not translated")
+    if set(box) == {"top_left", "bottom_right"}:
+        north, west = _corner(box["top_left"], "top_left")
+        south, east = _corner(box["bottom_right"], "bottom_right")
+    elif set(box) == {"top", "left", "bottom", "right"}:
+        north, west, south, east = (float(box[k]) for k in ("top", "left", "bottom", "right"))
+    else:
+        raise UntranslatableError("a geo_bounding_box with the corners %s is not translated" % sorted(box))
+    _TRANSLATION_NOTES.add(
+        "geo_bounding_box reads the field %s%s, a LatLonPointSpatialField that the converter adds beside the point field: its box "
+        "matches the same documents as OpenSearch's, while the point field's own type (location_rpt) matches 1.2 %% more near the edge"
+        % ("<field>", GEO_POINT_LATLON_SUFFIX))
+    return "%s%s:[%s,%s TO %s,%s]" % (normalize_field_name(field), GEO_POINT_LATLON_SUFFIX,
+                                       "%.12g" % south, "%.12g" % west, "%.12g" % north, "%.12g" % east)
+
+
+def _tile_edges(zoom: int, x: int, y: int):
+    """(west, east, north, south) of a Web-Mercator tile, the edges of OpenSearch's geotile_grid cell."""
+    n = 2 ** zoom
+    def lat(row):
+        return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * row / n))))
+    return x / n * 360 - 180, (x + 1) / n * 360 - 180, lat(y), lat(y + 1)
+
+
+def _grid_facets(agg_name: str, agg_def: dict, aggs: dict) -> dict:
+    """
+    ``geohash_grid`` as a ``heatmap`` facet on the point field (RPT) with gridLevel = the precision, and ``geotile_grid`` as one
+    ``query`` facet per Web-Mercator tile (``<name>_<zoom>/<x>/<y>``) on the LatLonPointSpatialField companion, each tile half-open as
+    OpenSearch's are: Solr has no facet that groups by tile. Measured on the noaa sample: tiles equal to OpenSearch's in every
+    (week, tile) pair at zoom 2, 3 and 4; geohash cells equal except where a point sits on the edge of a cell (OpenSearch puts it in the
+    upper cell, Solr's heatmap in the lower one: 259 of 426,264 documents at precision 2), and the heatmap is a matrix, not buckets.
+    """
+    kind = "geotile_grid" if "geotile_grid" in agg_def else "geohash_grid"
+    conf = agg_def[kind] or {}
+    precision = conf.get("precision")
+    limit = 4 if kind == "geotile_grid" else 3
+    if (set(agg_def) - {kind} or set(conf) - {"field", "precision"} or not conf.get("field") or not isinstance(precision, int)
+            or not 1 <= precision <= limit):
+        raise UntranslatableError("%s aggregation '%s' has a setting, or a precision outside 1..%d, that is not translated"
+                                  % (kind, agg_name, limit))
+    field = normalize_field_name(conf["field"])
+    if kind == "geohash_grid":
+        _TRANSLATION_NOTES.add(
+            "geohash_grid is written as a heatmap facet (a 2-D matrix of counts, not a list of cells) with gridLevel equal to the precision: "
+            "a point on the edge of a cell lands in the lower cell where OpenSearch puts it in the upper one, and Solr walks a prefix tree "
+            "where OpenSearch aggregates doc values, so the work is of a different kind")
+        return {agg_name: {"type": "heatmap", "field": field, "gridLevel": precision, "format": "ints2D"}}
+    _TRANSLATION_NOTES.add(
+        "geotile_grid is written as one query facet per tile of the zoom, 4^zoom of them, on the LatLonPointSpatialField companion")
+    out = {}
+    for x in range(2 ** precision):
+        for y in range(2 ** precision):
+            west, east, north, south = _tile_edges(precision, x, y)
+            e = east - (1e-9 if x < 2 ** precision - 1 else 0)
+            s = south + (1e-9 if y < 2 ** precision - 1 else 0)
+            out["%s_%d/%d/%d" % (agg_name, precision, x, y)] = {
+                "type": "query",
+                "q": "{!field f=%s%s}Intersects(ENVELOPE(%.12g,%.12g,%.12g,%.12g))" % (field, GEO_POINT_LATLON_SUFFIX, west, e, north, s)}
+    return out
+
+
 def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
     """Convert a single named OpenSearch aggregation to a Solr facet entry."""
     # --- bucket aggregations ---
@@ -1451,13 +1689,36 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
                 raise UntranslatableError("terms aggregation '%s' has no field" % agg_name)
             logger.warning("terms agg '%s' has no field — skipping", agg_name)
             return None
+        hint = terms_conf.get("execution_hint")
+        if hint is not None and hint not in _EXECUTION_HINT_METHOD:
+            raise UntranslatableError("terms aggregation '%s' has execution_hint %r, which has no Solr method" % (agg_name, hint))
         facet_def = {"type": "terms", "field": field}
         # Solr's default limit is OpenSearch's default size (10), so only a stated size is carried over
         if "size" in terms_conf:
             facet_def["limit"] = terms_conf["size"]
+        if hint is not None:
+            facet_def["method"] = _EXECUTION_HINT_METHOD[hint]
+            _TRANSLATION_NOTES.add(
+                "terms execution_hint global_ordinals is written as method dv and map as method dvhash: both hints leave the buckets "
+                "unchanged, and Solr's dvhash is keyed by global ordinal, not by value as OpenSearch's map is, so the two names "
+                "select the same kind of work only in part")
+        if "collect_mode" in terms_conf:
+            _TRANSLATION_NOTES.add(
+                "terms collect_mode is not carried: it changes how much work OpenSearch does per bucket and never the buckets, "
+                "and Solr has no switch for it, so the operation is the same request as the one without it")
         nested = agg_def.get("aggs") or agg_def.get("aggregations")
         if nested:
-            sub = _convert_aggregations_to_facets(nested, query)
+            nested = dict(nested)
+            last = {}
+            for sub_name in [n for n, d in nested.items() if isinstance(d, dict) and ("top_hits" in d or "top_metrics" in d)]:
+                try:
+                    last[sub_name] = _last_document_facet(sub_name, nested.pop(sub_name))
+                except UntranslatableError as exc:
+                    if _strict.get():
+                        raise
+                    logger.warning("%s — skipping", exc)
+            sub = _convert_aggregations_to_facets(nested, query) if nested else {}
+            sub.update(last)
             if sub:
                 facet_def["facet"] = sub
         return facet_def
@@ -1551,7 +1812,7 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
                 "are the workload parameters date_range_start and date_range_end, to be set to the data's range "
                 "before the operation runs.",
                 agg_name, field)
-            start, end = _DATE_RANGE_START_PARAM, _DATE_RANGE_END_PARAM
+            start, end = _bound_param("date_range_start", "REPLACE_WITH_START"), _bound_param("date_range_end", "REPLACE_WITH_END")
         ranges, in_zone = None, False
         if zone and bounds:
             if "fixed_interval" in dh_conf:
@@ -1609,6 +1870,8 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
                 "histogram agg '%s' has no numeric range on '%s' in its query: start and end are "
                 "placeholders that must be set to the data's range before the operation runs.", agg_name, field)
             start, end = "REPLACE_WITH_START", "REPLACE_WITH_END"
+            if "%s_histogram_start" % field in _bound_defaults and "%s_histogram_end" % field in _bound_defaults:
+                start, end = _bound_param("%s_histogram_start" % field, start), _bound_param("%s_histogram_end" % field, end)
         return {
             "type": "range",
             "field": field,

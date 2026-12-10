@@ -101,6 +101,31 @@ NEST_PATH_FIELD = "_nest_path_"
 IGNORED_TYPE = "ignored"
 
 
+# A range field holds two bounds, which Solr has no single type for: a document's ``{"gte": a, "lte": b}`` is flattened by the
+# document handler into ``<field>_gte`` and ``<field>_lte``, and the schema declares those two as numbers.
+RANGE_FIELD_TYPES = {
+    "integer_range": "pint",
+    "long_range": "plong",
+    "float_range": "pfloat",
+    "double_range": "pdouble",
+    "date_range": "pdate",
+}
+
+
+def range_field_names(properties: Dict[str, Any], _path_prefix: str = "") -> list[str]:
+    """The names, as the schema spells them, of the range fields of a mapping (an object's leaves are named by their path)."""
+    found = []
+    for field_name, field_config in properties.items():
+        if not isinstance(field_config, dict):
+            continue
+        name = f"{_path_prefix}{str(field_name).replace('.', '_')}"
+        if field_config.get("type") in RANGE_FIELD_TYPES:
+            found.append(name)
+        elif isinstance(field_config.get("properties"), dict):
+            found.extend(range_field_names(field_config["properties"], f"{name}_"))
+    return found
+
+
 def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str = "",
                                  multi_valued=()) -> tuple[Dict[str, Dict[str, Any]], list[tuple[str, str]]]:
     """
@@ -164,6 +189,11 @@ def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str =
 
         if not os_type:
             logger.warning(f"Field '{field_name}' has no type, skipping")
+            continue
+
+        if os_type in RANGE_FIELD_TYPES:
+            for bound in ("gte", "lte"):
+                solr_fields[f"{field_name}_{bound}"] = {"type": RANGE_FIELD_TYPES[os_type], "indexed": True, "stored": True}
             continue
 
         # Translate main field

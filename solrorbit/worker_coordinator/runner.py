@@ -851,17 +851,24 @@ _ZONELESS_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9}
 def _write_lat_lon_into_geo_points(value, fields):
     """Write a geo point the way ``location_rpt`` reads it, at any depth of a document. OpenSearch takes a point as the array
     ``[lon, lat]``; Solr reads that array as two values of a single-valued field and refuses the document, and it reads the
-    string ``"lat,lon"``. A value that is not a pair of numbers (a string, an object, an array of points) is left."""
+    string ``"lat,lon"``. A value that is not a pair or an object of two numbers (a string, an array of points) is left."""
     if isinstance(value, dict):
         for key, item in value.items():
             if key in fields and _is_lon_lat_pair(item):
                 value[key] = "%s,%s" % (item[1], item[0])
+            elif key in fields and _is_lat_lon_object(item):
+                value[key] = "%s,%s" % (item["lat"], item["lon"])
             else:
                 _write_lat_lon_into_geo_points(item, fields)
     elif isinstance(value, list):
         for item in value:
             _write_lat_lon_into_geo_points(item, fields)
     return value
+
+
+def _is_lat_lon_object(item):
+    return isinstance(item, dict) and set(item) == {"lat", "lon"} and all(
+        isinstance(n, (int, float)) and not isinstance(n, bool) for n in item.values())
 
 
 def _is_lon_lat_pair(item):
@@ -1091,7 +1098,7 @@ class SolrBulkIndex(SolrRunner):
       - ``update-handler``: the handler the batches are posted to (default ``update``); ``update/json/docs`` flattens a
         document that holds objects into one document
       - ``zoneless-date-fields``: names of fields whose dates carry no zone; the zone (UTC) is written into them at any depth
-      - ``geo-point-fields``: names of the fields that hold a geo point; a ``[lon, lat]`` array in one is sent as ``"lat,lon"``, at any depth
+      - ``geo-point-fields``: names of the fields that hold a geo point; a ``[lon, lat]`` array or a ``{"lon", "lat"}`` object in one is sent as ``"lat,lon"``, at any depth
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
       - ``epoch-date-fields`` — optional ``{field: "epoch_second" | "epoch_millis"}``: a number in one of
         these fields is sent as an ISO-8601 instant, the only form a ``pdate`` field takes

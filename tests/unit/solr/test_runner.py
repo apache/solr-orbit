@@ -408,9 +408,19 @@ class TestSolrBulkIndexGeoPointFields(unittest.TestCase):
         doc = self._sent('{"geoip": {"country_name": "US", "location": [-2.0, 54.0]}}', ["location"])
         self.assertEqual({"country_name": "US", "location": "54.0,-2.0"}, doc["geoip"])
 
-    def test_a_string_point_and_an_object_point_are_left(self):
+    def test_a_string_point_is_left(self):
         self.assertEqual("54.0,-2.0", self._sent('{"location": "54.0,-2.0"}', ["location"])["location"])
-        self.assertEqual({"lat": 54.0, "lon": -2.0}, self._sent('{"location": {"lat": 54.0, "lon": -2.0}}', ["location"])["location"])
+
+    def test_a_lat_lon_object_becomes_a_lat_lon_string(self):
+        # the noaa corpus writes {"station": {"location": {"lon": -95.0867, "lat": 30.3106}}}
+        self.assertEqual("30.3106,-95.0867",
+                         self._sent('{"location": {"lon": -95.0867, "lat": 30.3106}}', ["location"])["location"])
+        doc = self._sent('{"station": {"id": "A", "location": {"lat": 54.0, "lon": -2.0}}}', ["location"])
+        self.assertEqual({"id": "A", "location": "54.0,-2.0"}, doc["station"])
+
+    def test_an_object_that_is_not_just_a_lat_and_a_lon_is_left(self):
+        for point in ('{"lat": 54.0, "lon": -2.0, "alt": 3}', '{"lat": "54.0", "lon": "-2.0"}', '{"lat": 54.0}'):
+            self.assertEqual(__import__("json").loads(point), self._sent('{"location": %s}' % point, ["location"])["location"], point)
 
     def test_an_array_of_other_than_two_numbers_is_left(self):
         self.assertEqual([1, 2, 3], self._sent('{"location": [1, 2, 3]}', ["location"])["location"])

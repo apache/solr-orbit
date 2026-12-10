@@ -759,11 +759,11 @@ class TestConvertAggregationsToFacets(unittest.TestCase):
         self.assertEqual(5, result["fare_hist"]["gap"])
 
     def test_unsupported_agg_skipped_with_warning(self):
-        aggs = {"my_geohash": {"geohash_grid": {"field": "location", "precision": 3}}}
+        aggs = {"my_bounds": {"geo_bounds": {"field": "location"}}}
         with self.assertLogs("solrorbit.conversion.query", level="WARNING") as log:
             result = _convert_aggregations_to_facets(aggs)
         self.assertEqual({}, result)
-        self.assertTrue(any("geohash_grid" in msg for msg in log.output))
+        self.assertTrue(any("geo_bounds" in msg for msg in log.output))
 
     def test_a_range_aggregation_keeps_its_bounds_and_its_sub_aggregations(self):
         aggs = {"tmax": {"range": {"field": "metrics.size", "ranges": [{"to": -10}, {"from": -10, "to": 10}, {"from": 2000}]},
@@ -3703,6 +3703,85 @@ class TestGeoPointFields(unittest.TestCase):
         self.assertNotIn("geo-point-fields", self._bulk_op({"host": {"type": "keyword"}}))
 
 
+class TestRangeFields(unittest.TestCase):
+    """A `double_range` field is two bounds. OpenSearch's range query on it asks for the stored range to INTERSECT the query's."""
+
+    MAPPING = {"TRANGE": {"type": "double_range"}, "TMAX": {"type": "float"}, "station": {"properties": {"id": {"type": "keyword"}}}}
+    OPERATIONS = [{"name": "narrow", "operation-type": "search", "index": "w",
+                   "body": {"query": {"range": {"TRANGE": {"gte": -20, "lte": -10}}}}},
+                  {"name": "open", "operation-type": "search", "index": "w",
+                   "body": {"query": {"range": {"TRANGE": {"gt": 0}}}}},
+                  {"name": "plain", "operation-type": "search", "index": "w",
+                   "body": {"query": {"range": {"TMAX": {"gte": 0, "lt": 30}}}}}]
+
+    def _convert(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "w.json"), "w") as f:
+            json.dump({"mappings": {"properties": self.MAPPING}}, f)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "w", "body": "w.json"}], "operations": self.OPERATIONS,
+                       "test_procedures": [{"name": "d", "schedule": [{"operation": o["name"]} for o in self.OPERATIONS]}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            ops = {op["name"]: op for op in json.load(f)["operations"]}
+        with open(os.path.join(dst, "configsets", "w", "schema.xml")) as f:
+            return ops, f.read()
+
+    def test_the_schema_has_the_two_bounds_and_no_field_of_the_range_itself(self):
+        _ops, schema = self._convert()
+        self.assertIn('<field name="TRANGE_gte" type="pdouble"', schema)
+        self.assertIn('<field name="TRANGE_lte" type="pdouble"', schema)
+        self.assertNotIn('name="TRANGE"', schema)
+
+    def test_a_query_on_a_range_field_asks_for_the_stored_range_to_intersect(self):
+        ops, _schema = self._convert()
+        self.assertEqual("(TRANGE_gte:[* TO -10] AND TRANGE_lte:[-20 TO *])", ops["narrow"]["body"]["query"])
+
+    def test_a_bound_written_gt_is_strict_on_the_other_side_of_the_stored_range(self):
+        ops, _schema = self._convert()
+        self.assertEqual("(TRANGE_gte:[* TO *] AND TRANGE_lte:{0 TO *])", ops["open"]["body"]["query"])
+
+    def test_a_range_on_an_ordinary_field_is_unchanged(self):
+        ops, _schema = self._convert()
+        self.assertEqual("TMAX:[0 TO 30}", ops["plain"]["body"]["query"])
+
+    def test_a_workload_without_a_range_field_does_not_inherit_the_names_of_the_one_before(self):
+        self._convert()
+        self.MAPPING = {"TRANGE": {"type": "float"}}
+        ops, _schema = self._convert()
+        self.assertEqual("TRANGE:[-20 TO -10]", ops["narrow"]["body"]["query"])
+
+
+class TestZonelessDateFields(unittest.TestCase):
+    """A bulk operation names the date fields whose values may carry no zone: a Solr date field refuses `2014-06-21T00:00:00`."""
+
+    def _bulk_op(self, properties):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "w.json"), "w") as f:
+            json.dump({"mappings": {"properties": properties}}, f)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({
+                "indices": [{"name": "w", "body": "w.json"}],
+                "operations": [{"name": "index-append", "operation-type": "bulk", "bulk-size": 5000}],
+                "test_procedures": [{"name": "default", "schedule": [{"operation": "index-append"}]}],
+            }, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            return {op["name"]: op for op in json.load(f)["operations"]}["index-append"]
+
+    def test_a_date_with_no_format_is_named_whatever_the_workload(self):
+        op = self._bulk_op({"date": {"type": "date"}, "station": {"properties": {"since": {"type": "date"}, "id": {"type": "keyword"}}}})
+        self.assertEqual(["date", "since"], op["zoneless-date-fields"])
+
+    def test_a_date_with_a_format_of_its_own_is_left_to_it(self):
+        op = self._bulk_op({"a": {"type": "date", "format": "epoch_second"}, "b": {"type": "date", "format": "yyyy-MM-dd HH:mm:ss"},
+                            "c": {"type": "date", "format": "strict_date_optional_time"}})
+        self.assertEqual(["c"], op["zoneless-date-fields"])
+
+    def test_a_mapping_without_a_date_adds_nothing(self):
+        self.assertNotIn("zoneless-date-fields", self._bulk_op({"host": {"type": "keyword"}}))
+
+
 class TestEpochDateFields(unittest.TestCase):
     """A bulk operation names the date fields whose corpus values are epoch numbers: `pdate` takes ISO-8601 only."""
 
@@ -4330,3 +4409,173 @@ class TestElasticsearchStylePivot(unittest.TestCase):
         tasks, issues = self._convert(self.TERMS, extra={"sync": {"time": {"field": "@timestamp"}}})
         self.assertEqual({}, tasks)
         self.assertTrue(any("continuous" in issue for issue in issues), issues)
+
+
+class TestLastDocumentOfABucket(unittest.TestCase):
+    """`top_hits` and `top_metrics` inside a `terms` bucket: the value(s) of the document that sorts last by a field."""
+
+    MAPPING = {"TMAX": {"type": "float"}, "date": {"type": "date"}, "station": {"properties": {"id": {"type": "keyword"}, "country": {"type": "keyword"}}}}
+
+    def _facets(self, last, terms_extra=None):
+        terms = dict({"field": "station.id", "size": 10}, **(terms_extra or {}))
+        op = {"name": "o", "operation-type": "search", "index": "w",
+              "body": {"size": 0, "aggs": {"station": {"terms": terms, "aggs": {"last": last}}}}}
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "w.json"), "w") as f:
+            json.dump({"mappings": {"properties": self.MAPPING}}, f)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "w", "body": "w.json"}], "operations": [op],
+                       "test_procedures": [{"name": "d", "schedule": [{"operation": "o"}]}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            ops = {o["name"]: o for o in json.load(f)["operations"]}
+        return ops["o"]["body"]["facet"]["station"] if "o" in ops else None
+
+    def test_top_hits_of_one_is_a_terms_facet_on_the_unique_key_ordered_by_the_sort_field(self):
+        facet = self._facets({"top_hits": {"size": 1, "sort": {"date": "desc"}, "docvalue_fields": ["TMAX"]}}, {"execution_hint": "map"})
+        self.assertEqual({"type": "terms", "field": "id", "method": "dvhash", "limit": 1, "sort": {"d": "desc"},
+                          "facet": {"d": "max(date)", "TMAX": "max(TMAX)"}}, facet["facet"]["last"])
+        self.assertEqual("dvhash", facet["method"])
+
+    def test_an_ascending_top_hits_orders_by_the_minimum(self):
+        facet = self._facets({"top_hits": {"sort": [{"date": {"order": "asc"}}]}})
+        self.assertEqual({"d": "min(date)"}, facet["facet"]["last"]["facet"])
+        self.assertEqual({"d": "asc"}, facet["facet"]["last"]["sort"])
+
+    def test_top_metrics_is_a_terms_facet_on_the_sort_field_with_the_metrics_as_maxima(self):
+        facet = self._facets({"top_metrics": {"size": 5, "sort": {"date": "desc"}, "metrics": [{"field": "TMAX"}, {"field": "station.country"}]}})
+        self.assertEqual({"type": "terms", "field": "date", "limit": 5, "sort": "index desc",
+                          "facet": {"TMAX": "max(TMAX)", "station_country": "max(station_country)"}}, facet["facet"]["last"])
+
+    def test_two_sort_fields_or_a_top_hits_of_more_than_one_are_left_out(self):
+        self.assertIsNone(self._facets({"top_hits": {"size": 1, "sort": [{"date": "desc"}, {"TMAX": "desc"}]}}))
+        self.assertIsNone(self._facets({"top_hits": {"size": 3, "sort": {"date": "desc"}}}))
+
+    def test_a_terms_ordered_by_a_sub_aggregation_is_left_out(self):
+        self.assertIsNone(self._facets({"top_metrics": {"sort": {"date": "desc"}, "metrics": {"field": "TMAX"}}},
+                                       {"order": {"last.TMAX": "desc"}}))
+
+    def test_collect_mode_is_dropped_and_an_unknown_execution_hint_is_left_out(self):
+        facet = self._facets({"max": {"field": "TMAX"}}, {"collect_mode": "depth_first"})
+        self.assertNotIn("collect_mode", facet)
+        self.assertIsNone(self._facets({"max": {"field": "TMAX"}}, {"execution_hint": "bogus"}))
+
+
+class TestExecutionHintOnSignificantTerms(unittest.TestCase):
+    def test_the_hint_becomes_the_facet_method_and_an_unknown_one_is_refused(self):
+        facets = _convert_aggregations_to_facets({"c": {"significant_terms": {"field": "station.country", "execution_hint": "map"}}})
+        self.assertEqual("dvhash", facets["c"]["method"])
+        facets = _convert_aggregations_to_facets({"c": {"significant_terms": {"field": "station.country", "execution_hint": "global_ordinals"}}})
+        self.assertEqual("dv", facets["c"]["method"])
+        with self.assertRaises(ValueError):
+            _convert_aggregations_to_facets({"c": {"significant_terms": {"field": "station.country", "execution_hint": "bogus"}}})
+
+
+class TestBoundDefaults(unittest.TestCase):
+    AGGS = {"w": {"date_histogram": {"field": "date", "calendar_interval": "1w"}}, "t": {"histogram": {"field": "TAVG", "interval": 10}}}
+
+    def tearDown(self):
+        from solrorbit.conversion.query import set_bound_defaults
+        set_bound_defaults({})
+
+    def test_without_defaults_the_bounds_are_markers(self):
+        facets = _convert_aggregations_to_facets(self.AGGS)
+        self.assertEqual("{{ date_range_start | default('REPLACE_WITH_START') }}", facets["w"]["start"])
+        self.assertEqual("REPLACE_WITH_START", facets["t"]["start"])
+
+    def test_a_workload_with_defaults_gets_its_data_range_as_the_default_of_each_parameter(self):
+        from solrorbit.conversion.query import set_bound_defaults
+        set_bound_defaults({"date_range_start": "1997-05-19T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z",
+                            "TAVG_histogram_start": "-100", "TAVG_histogram_end": "2730"})
+        facets = _convert_aggregations_to_facets(self.AGGS)
+        self.assertEqual("{{ date_range_start | default('1997-05-19T00:00:00Z') }}", facets["w"]["start"])
+        self.assertEqual("{{ TAVG_histogram_end | default('2730') }}", facets["t"]["end"])
+
+
+class TestTopHitsOfTheWholeRequest(unittest.TestCase):
+    BODY = {"size": 0, "query": {"range": {"station.elevation": {"gt": 1000}}},
+            "aggs": {"last_temp": {"top_hits": {"size": 1, "sort": {"date": "desc"}, "stored_fields": "_none_", "docvalue_fields": ["TMAX"]}}}}
+
+    def test_a_top_hits_outside_any_bucket_is_the_first_document_by_its_sort(self):
+        from solrorbit.conversion.query import translate_to_solr_json_dsl
+        result = translate_to_solr_json_dsl(self.BODY)
+        self.assertEqual((1, "date desc", "id,date,TMAX"), (result["limit"], result["sort"], result["fields"]))
+        self.assertNotIn("facet", result)
+
+    def test_a_top_hits_beside_hits_or_another_aggregation_is_refused(self):
+        from solrorbit.conversion.query import _translate_to_solr_json_dsl
+        with self.assertRaises(Exception):
+            _translate_to_solr_json_dsl(dict(self.BODY, size=10))
+        with self.assertRaises(Exception):
+            _translate_to_solr_json_dsl(dict(self.BODY, aggs=dict(self.BODY["aggs"], m={"max": {"field": "TMAX"}}, **{"x": {"top_hits": {"size": 1, "sort": {"date": "asc"}}}})))
+
+
+class TestTopMetricsOfTheWholeRequest(unittest.TestCase):
+    def test_a_top_metrics_outside_any_bucket_is_the_first_documents_by_its_sort(self):
+        from solrorbit.conversion.query import translate_to_solr_json_dsl
+        body = {"size": 0, "aggs": {"last": {"top_metrics": {"size": 3, "sort": {"date": "desc"}, "metrics": [{"field": "TMAX"}]}}}}
+        result = translate_to_solr_json_dsl(body)
+        self.assertEqual((3, "date desc", "id,date,TMAX"), (result["limit"], result["sort"], result["fields"]))
+
+
+class TestGeoBoundingBoxAndGrids(unittest.TestCase):
+    """A box and the two grids of noaa: the box reads a LatLonPointSpatialField that the converter adds beside the point field."""
+
+    MAPPING = {"date": {"type": "date"}, "station": {"properties": {"location": {"type": "geo_point"}}}}
+    BOX = {"geo_bounding_box": {"station.location": {"top_left": "c", "bottom_right": "9"}}}
+    OPERATIONS = [
+        {"name": "box", "operation-type": "search", "index": "w", "body": {"size": 0, "query": BOX}},
+        {"name": "tiles", "operation-type": "search", "index": "w", "body": {"size": 0, "query": BOX, "aggs": {"date": {
+            "date_histogram": {"field": "date", "calendar_interval": "1w"},
+            "aggs": {"location": {"geotile_grid": {"field": "station.location", "precision": 2}}}}}}},
+        {"name": "cells", "operation-type": "search", "index": "w", "body": {"size": 0, "aggs": {"location": {
+            "geohash_grid": {"field": "station.location", "precision": 2}}}}},
+        {"name": "deep", "operation-type": "search", "index": "w", "body": {"size": 0, "aggs": {"location": {
+            "geotile_grid": {"field": "station.location", "precision": 9}}}}},
+    ]
+
+    def _convert(self, operations=None):
+        operations = operations or self.OPERATIONS
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "w.json"), "w") as f:
+            json.dump({"mappings": {"properties": self.MAPPING}}, f)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "w", "body": "w.json"}], "operations": operations,
+                       "test_procedures": [{"name": "d", "schedule": [{"operation": o["name"]} for o in operations]}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            ops = {op["name"]: op for op in json.load(f)["operations"]}
+        with open(os.path.join(dst, "configsets", "w", "schema.xml")) as f:
+            return ops, f.read()
+
+    def test_a_box_given_by_two_geohash_cells_is_the_range_between_their_corners(self):
+        ops, _schema = self._convert()
+        self.assertEqual("station_location_ll:[0,-135 TO 90,-90]", ops["box"]["body"]["query"])
+
+    def test_the_schema_has_a_lat_lon_field_filled_from_the_point_field(self):
+        _ops, schema = self._convert()
+        self.assertIn('<fieldType name="location_ll" class="solr.LatLonPointSpatialField" docValues="true" />', schema)
+        self.assertIn('<field name="station_location_ll" type="location_ll"', schema)
+        self.assertIn('<copyField source="station_location" dest="station_location_ll" />', schema)
+        self.assertIn('<field name="station_location" type="location_rpt"', schema)
+
+    def test_a_workload_with_no_box_or_tiles_gets_no_lat_lon_field(self):
+        _ops, schema = self._convert([{"name": "plain", "operation-type": "search", "index": "w", "body": {"query": {"match_all": {}}}}])
+        self.assertNotIn("location_ll", schema)
+
+    def test_a_tile_grid_is_one_query_facet_per_tile_of_the_zoom(self):
+        ops, _schema = self._convert()
+        tiles = {k: v for k, v in ops["tiles"]["body"]["facet"]["date"]["facet"].items() if k.startswith("location_")}
+        self.assertEqual(16, len(tiles))
+        self.assertEqual("{!field f=station_location_ll}Intersects(ENVELOPE(-180,-90.000000001,85.0511287798,66.5132604441))", tiles["location_2/0/0"]["q"])
+        # half-open as OpenSearch's tiles are (west included, east not; south not, north included), but the last column and row keep their edge
+        self.assertEqual("{!field f=station_location_ll}Intersects(ENVELOPE(90,180,-66.5132604431,-85.0511287798))", tiles["location_2/3/3"]["q"])
+
+    def test_a_geohash_grid_is_a_heatmap_at_the_precision_as_its_grid_level(self):
+        ops, _schema = self._convert()
+        self.assertEqual({"type": "heatmap", "field": "station_location", "gridLevel": 2, "format": "ints2D"},
+                         ops["cells"]["body"]["facet"]["location"])
+
+    def test_a_tile_grid_deeper_than_four_zooms_is_left_out(self):
+        ops, _schema = self._convert()
+        self.assertNotIn("deep", ops)
