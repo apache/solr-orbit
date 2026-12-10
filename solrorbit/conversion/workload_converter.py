@@ -181,6 +181,7 @@ _OP_MAP = {
     "index": "bulk-index",
     "search": "search",
     "force-merge": "optimize",
+    "refresh": "commit",
     "create-index": "create-collection",
     "delete-index": "delete-collection",
     "raw-request": "raw-request",
@@ -214,6 +215,15 @@ _UNSUPPORTED_OPS = {
 _METRICS_OPERATIONS = {"index-stats": "collection-metrics", "node-stats": "node-metrics"}
 
 _AGG_TOKEN = re.compile(r"(?<![A-Za-z0-9])agg(?![A-Za-z0-9])")
+
+# Words of an upstream operation name that name an OpenSearch feature, and what Solr calls the same thing:
+# a scroll is paging with a cursor, a date histogram is a range facet over dates, and a function_score is a
+# function query. Renamed like the operations named after agg, with their ``<name>_*`` parameters.
+_SOLR_TERMS = (
+    (re.compile(r"(?<![A-Za-z0-9])scroll(?![A-Za-z0-9])"), "cursor_pagination"),
+    (re.compile(r"(?<![A-Za-z0-9])date_histogram(?![A-Za-z0-9])"), "date_range"),
+    (re.compile(r"(?<![A-Za-z0-9])function_score(?![A-Za-z0-9])"), "function_query"),
+)
 _renamed_operations = {}
 
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
@@ -253,6 +263,16 @@ def _setup_operation(op_type: str):
     return None
 
 
+def _commit_task_name(name):
+    """Upstream names the task that follows a bulk load or a force merge refresh-after-*; the step is a Solr commit."""
+    return "commit-" + name[len("refresh-"):] if isinstance(name, str) and name.startswith("refresh-after-") else name
+
+
+def _is_refresh(op) -> bool:
+    """An upstream refresh step, written as a bare operation name or as an object with the operation type."""
+    return op == "refresh" or (isinstance(op, dict) and op.get("operation-type") == "refresh")
+
+
 def _setup_text(text: str) -> str:
     """Text form of _setup_in_place, for a fragment Jinja2 keeps from being parsed: a bare refresh or delete-index."""
     for name in ("refresh", "delete-index"):
@@ -260,7 +280,11 @@ def _setup_text(text: str) -> str:
         if setup:
             text = re.sub(rf'"operation"(\s*):(\s*)"{name}"',
                           lambda m, setup=setup: '"operation"' + m.group(1) + ":" + m.group(2) + json.dumps(setup), text)
-    return text
+    # the task named after a refresh, when the operation that follows its name is a refresh (or already a commit)
+    text = re.sub(r'("name"\s*:\s*)"refresh-(after-[^"]*)"(\s*,\s*"operation"\s*:\s*(?:"(?:refresh|commit)"|\{[^{}]*?"operation-type"\s*:\s*"(?:refresh|commit)"))',
+                  r'\1"commit-\2"\3', text)
+    text = re.sub(r'("operation"\s*:\s*)"refresh"', r'\1"commit"', text)
+    return re.sub(r'("operation-type"\s*:\s*)"refresh"', r'\1"commit"', text)
 
 
 def _setup_in_place(node):
@@ -270,10 +294,22 @@ def _setup_in_place(node):
             _setup_in_place(item)
     elif isinstance(node, dict):
         op = node.get("operation")
+        was_refresh = _is_refresh(op)
         if isinstance(op, str):
             replacement = _setup_operation(op)
             if replacement:
                 node["operation"] = replacement
+            elif op == "refresh":
+                node["operation"] = "commit"
+        elif was_refresh:
+            op["operation-type"] = "commit"
+        if was_refresh:
+            # the step names its target as a collection, whether the index sits on the task or on the operation
+            for holder in (node, op if isinstance(op, dict) else {}):
+                if "index" in holder and "collection" not in holder:
+                    holder["collection"] = holder.pop("index")
+        if was_refresh and "name" in node:
+            node["name"] = _commit_task_name(node["name"])
         for value in node.values():
             if isinstance(value, (list, dict)):
                 _setup_in_place(value)
@@ -415,6 +451,10 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
     _rename_operation_references(output_dir, _renamed_operations)
+    _write_workloads_parts(output_dir, issues)
+    _write_workloads_tasks(output_dir, issues)
+    _drop_inert_keys(output_dir)
+    _name_solr_in_descriptions(output_dir)
 
     # --- Write CONVERTED.md marker ---
     _write_converted_marker(output_dir, source_dir, skipped, issues)
@@ -645,13 +685,19 @@ def _convert_task(task, workload, source_dir, output_dir, issues, skipped):
 def _rename_operation_references(output_dir: str, renames: dict):
     """Rewrite references to renamed operations: schedules, `<name>_*` parameters, `workload.py` keys.
 
-    A parameter spells a hyphenated name with underscores, so both spellings are rewritten. Textual,
-    because a test procedure whose Jinja2 cannot be parsed is copied as text; longest name first.
+    Only the places that name an operation are rewritten, never a field, a term or a corpus that happens to spell the same:
+    the value of an ``"operation"``, ``"name"`` or ``"operation-type"`` key, a name or a ``<name>_*`` parameter inside a Jinja2 tag, and a string
+    literal of ``workload.py`` that is the name or starts with ``<name>_``. A parameter spells a hyphenated name with
+    underscores, so both spellings are rewritten. Textual, because a test procedure whose Jinja2 cannot be parsed is copied as
+    text; longest name first.
     """
     spellings = dict(renames)
     spellings.update({old.replace("-", "_"): new.replace("-", "_") for old, new in renames.items()})
-    patterns = [(re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(old)}(?![A-Za-z0-9])"), spellings[old])
-                for old in sorted(spellings, key=len, reverse=True)]
+    names = "|".join(re.escape(old) for old in sorted(spellings, key=len, reverse=True))
+    value = re.compile(rf'("(?:operation|name|operation-type)"\s*:\s*")({names})(")')
+    tag = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
+    in_tag = re.compile(rf"(?<![A-Za-z0-9_'\".-])({names})(?=_[A-Za-z0-9_]*|(?![A-Za-z0-9_-]))")
+    literal = re.compile(rf"""(["'])({names})((?:_[A-Za-z0-9_]*)?)\1""")
     for root, dirs, files in os.walk(output_dir):
         dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
         for entry in files:
@@ -659,9 +705,11 @@ def _rename_operation_references(output_dir: str, renames: dict):
                 path = os.path.join(root, entry)
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
-                new_text = text
-                for pattern, new in patterns:
-                    new_text = pattern.sub(new, new_text)
+                if entry.endswith(".py"):
+                    new_text = literal.sub(lambda m: m.group(1) + spellings[m.group(2)] + m.group(3) + m.group(1), text)
+                else:
+                    new_text = value.sub(lambda m: m.group(1) + spellings[m.group(2)] + m.group(3), text)
+                    new_text = tag.sub(lambda m: in_tag.sub(lambda n: spellings[n.group(1)], m.group(0)), new_text)
                 if new_text != text:
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(new_text)
@@ -673,6 +721,163 @@ def _find_operation(workload, op_name):
         if isinstance(op, dict) and op.get("name") == op_name:
             return op
     return None
+
+
+_DESCRIPTION = re.compile(r'("description"\s*:\s*")((?:[^"\\]|\\.)*)(")')
+
+
+def _name_solr_in_descriptions(output_dir: str):
+    """Say Solr where a workload's or a procedure's description says OpenSearch (the wording is otherwise upstream's)."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _DESCRIPTION.sub(lambda m: m.group(1) + re.sub(r"\bOpenSearch\b", "Solr", m.group(2)) + m.group(3), text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+
+
+_INERT_KEY = re.compile(r'"(?:#COMMENT|data-url)"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*|,\s*"(?:#COMMENT|data-url)"\s*:\s*"(?:[^"\\]|\\.)*"')
+
+
+def _drop_inert_keys(output_dir: str):
+    """Remove the keys upstream writes that nothing in solr-orbit reads: ``"#COMMENT"`` in tasks and corpora, and ``"data-url"``
+    at the top of a workload (the corpora carry their own ``base-url``)."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                new_text = _INERT_KEY.sub("", text)
+                if new_text != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+
+
+# The two shared parts of a converted workload in Solr's terms: the cluster state read for a health check, and an optimize alone
+_CHECK_CLUSTER_HEALTH_PART = """{
+  "name": "check-cluster-health",
+  "operation": {
+    "operation-type": "raw-request",
+    "method": "GET",
+    "path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"
+  }
+}
+"""
+_OPTIMIZE_PART = """{
+  "operation": {
+    "operation-type": "optimize",
+    "request-timeout": {{ request_timeout | default(60) | tojson }}{% if max_segments is defined %},
+    "max-segments": {{ max_segments }}{% endif %}
+  }
+}
+"""
+
+
+def _write_workloads_parts(output_dir: str, issues: list):
+    """
+    Write the cluster-health and force-merge parts of a converted workload for Solr.
+
+    Upstream waits for the cluster to be green, which a Solr collection creation already is when it returns, and after a
+    force-merge refreshes and waits for merges, which Solr's synchronous optimize has finished. A part that is not the
+    converted upstream one is left as it is.
+    """
+    parts = os.path.join(output_dir, "common_operations")
+    for filename, marker, text, said in (
+        ("check_cluster_health.json", '"operation-type": "cluster-health"', _CHECK_CLUSTER_HEALTH_PART,
+         "check-cluster-health reads the cluster state and does not wait for a status: a Solr collection creation has returned when it is read"),
+        ("force_merge.json", '"operation-type": "wait-for-merges"', _OPTIMIZE_PART,
+         "the force-merge part is an optimize alone: Solr's optimize returns when the merge is done, "
+         "so the refresh and the wait for merges that follow it upstream are left out"),
+    ):
+        path = os.path.join(parts, filename)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                if marker not in f.read():
+                    continue
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            issues.append(f"{filename}: {said}")
+
+
+_CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"operation-type": "raw-request", "method": "GET", '
+                              '"path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"}}')
+# the request timeout the shared force-merge part gives, for a force-merge that upstream names by its type and gives none
+_RAW_REQUEST_TIMEOUT = "{{ request_timeout | default(60) | tojson }}"
+
+
+def _optimize_operation(collection, timeout):
+    """The force-merge a procedure spells out, as Solr runs it. ``timeout`` is the request timeout upstream gave it (a number or a
+    Jinja2 expression), which an optimize that rewrites a large index needs: the answer comes when the merge is done."""
+    named = f', "collection": {collection}' if collection else ""
+    limit = f', "request-timeout": {timeout}' if timeout else ""
+    return f'{{"operation-type": "optimize"{named}{limit}{{% if max_segments is defined %}}, "max-segments": {{{{ max_segments }}}}{{% endif %}}}}'
+
+
+# the task after a force merge is named after a commit by the time this runs: the rename of refresh-after-* comes first
+_AFTER_FORCE_MERGE_TASKS = ("commit-after-force-merge", "refresh-after-force-merge", "wait-until-merges-finish")
+
+
+def _write_workloads_tasks(output_dir: str, issues: list):
+    """
+    The same forms as ``_write_workloads_parts`` for the tasks a test procedure writes inline.
+
+    The cluster-health task, the force-merge operation (it keeps the request timeout upstream gives it, a parameter of its own
+    is the segment count) and the refresh and the wait for merges after it. Textual, like the exclusions, because Jinja2 keeps the file from being parsed.
+    """
+    folder = os.path.join(output_dir, "test_procedures")
+    if not os.path.isdir(folder):
+        return
+    for entry in sorted(os.listdir(folder)):
+        if not entry.endswith(".json"):
+            continue
+        path = os.path.join(folder, entry)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        spans = _object_spans(text)
+        edits = []   # (start, end, replacement or None to remove the task)
+        for start, end in spans.items():
+            body = text[start:end]
+            head = body[:body.find("{", 1)] if "{" in body[1:] else body
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+            inner = any(start < s2 and e2 <= end for s2, e2 in spans.items())
+            if name and name.group(1) == "check-cluster-health" and '"operation-type": "cluster-health"' in body:
+                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK, "the check-cluster-health task"))
+            elif name and name.group(1) in _AFTER_FORCE_MERGE_TASKS and ('"operation-type": "wait-for-merges"' in body
+                                                                         or '"operation-type": "commit"' in body):
+                edits.append((start, end, None, f"the {name.group(1)} task"))
+            elif re.match(r'\{\s*"operation-type"\s*:\s*"optimize"', body) and not inner and "request-timeout" in body:
+                collection = re.search(r'"collection"\s*:\s*("(?:[^"\\]|\\.)*")', body)
+                timeout = re.search(r'"request-timeout"\s*:\s*(\d+|\{\{.*?\}\})', body)
+                edits.append((start, end, _optimize_operation(collection and collection.group(1), timeout and timeout.group(1)),
+                              "the optimize operation"))
+            elif not inner and (bare := re.match(r'\{[^{}]*?("operation"\s*:\s*)"force-merge"', body)):
+                # a task that names the operation by its type, which no workload defines: it has no request timeout of its own
+                end_of_name = bare.end()
+                edits.append((start + bare.start(1), start + end_of_name,
+                              '"operation": ' + _optimize_operation(None, _RAW_REQUEST_TIMEOUT), "the force-merge task named by its type"))
+        if not edits:
+            continue
+        for start, end, new, _what in sorted(edits, reverse=True):
+            if new is None:
+                after = re.match(r"\s*,", text[end:])
+                if after:
+                    end += after.end()
+                else:
+                    before = re.search(r",\s*$", text[:start])
+                    start = before.start() if before else start
+                text = text[:start] + text[end:]
+            else:
+                text = text[:start] + new + text[end:]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        issues.extend(f"{entry}: {what} written as in the shared parts" for *_rest, what in sorted(edits))
 
 
 def _has_auto_date_histogram(aggs: dict) -> bool:
@@ -877,8 +1082,13 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """
     op_type = op.get("operation-type") or op.get("type", "")
     op_name = op.get("name", op_type)
-    if "name" in op and _AGG_TOKEN.search(op["name"]):
-        op["name"] = _renamed_operations.setdefault(op["name"], _AGG_TOKEN.sub("facet", op["name"]))
+    if "name" in op:
+        upstream_name = solr_name = op["name"]
+        solr_name = _AGG_TOKEN.sub("facet", solr_name)
+        for token, replacement in _SOLR_TERMS:
+            solr_name = token.sub(replacement, solr_name)
+        if solr_name != upstream_name:
+            op["name"] = _renamed_operations.setdefault(upstream_name, solr_name)
 
     if op_type == "index-stats" and _is_merge_wait(op):
         _convert_merge_wait(op)
@@ -1083,6 +1293,7 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
                 if not isinstance(item, dict):
                     continue
                 op = item.get("operation")
+                was_refresh = _is_refresh(op)
                 if isinstance(op, str):
                     setup = _setup_operation(op)
                     if setup:
@@ -1093,6 +1304,8 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
                             item["operation"] = new_op
                 elif isinstance(op, dict):
                     _convert_operation(op, issues, skipped, "", "")
+                if was_refresh and "name" in item:
+                    item["name"] = _commit_task_name(item["name"])
             return _serialise_jinja_fragment(ops_list, tokens, wrap_array=True)
         except ValueError:
             # Complex Jinja2 — fall back to text substitution for known op-type strings

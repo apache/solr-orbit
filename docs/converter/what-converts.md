@@ -25,9 +25,13 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `avg` / `sum` / `min` / `max` aggregations | Converted to Solr function query stats |
 | `stats` aggregations | Converted to four function facets, `<name>_min`, `<name>_max`, `<name>_sum` and `<name>_avg` |
 | Operation names with the token `agg` | Renamed to `facet` (`country_agg_cached` → `country_facet_cached`), along with the test procedures that schedule them, their `<name>_*` parameters and the keys `workload.py` registers value sources under; test procedure names are kept |
+| Operation names with the words `scroll`, `date_histogram` or `function_score` | Renamed `cursor_pagination`, `date_range` and `function_query`, what Solr calls them (`date_histogram_fixed_interval` → `date_range_fixed_interval`), with their `<name>_*` parameters like the ones named after agg |
+| `data-url` at the top of a workload, `#COMMENT` keys in tasks and corpora | Removed: solr-orbit reads each corpus's own `base-url` and nothing reads these keys |
+| The word OpenSearch in a workload's or procedure's `description` | Replaced with Solr; other fields are left as they are |
 | `index-stats` and `node-stats` | Renamed `collection-metrics` and `node-metrics`, together with their `<name>_*` parameters (`index_stats_iterations` becomes `collection_metrics_iterations`) |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
-| `cluster-health` | Kept, with `index` renamed to `collection`; Solr Orbit's runner waits for the collection's health in CLUSTERSTATUS |
+| `cluster-health` | Written as a read of the cluster state (`CLUSTERSTATUS`): a collection whose creation has returned is up, so the step waits for no status |
+| `force-merge` | Written as an `optimize`, which returns when the merge is done and keeps its request timeout; the commit and the wait for merges that follow it upstream are left out |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |
 
 ## Requires manual review
