@@ -404,7 +404,7 @@ class SolrAdminClient:
     # ------------------------------------------------------------------
 
     def raw_request(self, method: str, path: str,
-                    body=None, headers: dict = None) -> requests.Response:
+                    body=None, headers: dict = None, timeout=None) -> requests.Response:
         """
         Send an arbitrary HTTP request to a Solr endpoint.
 
@@ -413,10 +413,11 @@ class SolrAdminClient:
             path:    URL path relative to http://{host}:{port}/ (e.g. "/api/cluster")
             body:    Request body (dict → serialized as JSON, str → sent as-is)
             headers: Additional request headers
+            timeout: Seconds to wait for the response; the client's own timeout when it is not given
         """
         url = f"{self.base_url}{path}"
         req_headers = dict(headers or {})
-        kwargs = {"timeout": self.timeout, "headers": req_headers}
+        kwargs = {"timeout": self.timeout if timeout is None else timeout, "headers": req_headers}
         if isinstance(body, dict):
             kwargs["json"] = body
         elif isinstance(body, str):
@@ -550,8 +551,8 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
     def is_cloud_mode(self) -> bool:
         return self._admin.is_cloud_mode()
 
-    def raw_request(self, method, path, body=None, headers=None):
-        return self._admin.raw_request(method, path, body=body, headers=headers)
+    def raw_request(self, method, path, body=None, headers=None, timeout=None):
+        return self._admin.raw_request(method, path, body=body, headers=headers, timeout=timeout)
 
     def count_documents(self, collection):
         return self._admin.count_documents(collection)
