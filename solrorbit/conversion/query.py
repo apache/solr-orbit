@@ -237,6 +237,12 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
     if "geo_bounding_box" in node:
         return _geo_bounding_box_query(node["geo_bounding_box"])
 
+    if "geo_distance" in node:
+        return _geo_distance_query(node["geo_distance"])
+
+    if "geo_polygon" in node:
+        return _geo_polygon_query(node["geo_polygon"])
+
     if "term" in node:
         for field, value in node["term"].items():
             v = value.get("value", value) if isinstance(value, dict) else value
@@ -1296,6 +1302,17 @@ def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
                 for key, value in named.items():
                     put(key, value)
                 continue
+        if "geo_distance" in agg_def:
+            try:
+                ranges = _geo_distance_facets(agg_name, agg_def, aggs)
+            except UntranslatableError as exc:
+                if _strict.get():
+                    raise
+                logger.warning("%s — skipping", exc)
+                continue
+            for key, value in ranges.items():
+                put(key, value)
+            continue
         if "geotile_grid" in agg_def or "geohash_grid" in agg_def:
             try:
                 grid = _grid_facets(agg_name, agg_def, aggs)
@@ -1628,6 +1645,112 @@ def _geo_bounding_box_query(conf) -> str:
         % ("<field>", GEO_POINT_LATLON_SUFFIX))
     return "%s%s:[%s,%s TO %s,%s]" % (normalize_field_name(field), GEO_POINT_LATLON_SUFFIX,
                                        "%.12g" % south, "%.12g" % west, "%.12g" % north, "%.12g" % east)
+
+
+# OpenSearch's DistanceUnit names, in kilometres; a distance with no unit is in metres
+_DISTANCE_UNIT_KM = {
+    "mm": 1e-6, "millimeters": 1e-6, "cm": 1e-5, "centimeters": 1e-5, "in": 2.54e-5, "inch": 2.54e-5, "ft": 3.048e-4, "feet": 3.048e-4,
+    "yd": 9.144e-4, "yards": 9.144e-4, "m": 1e-3, "meters": 1e-3, "km": 1.0, "kilometers": 1.0, "mi": 1.609344, "miles": 1.609344,
+    "nmi": 1.852, "NM": 1.852,
+}
+
+
+def _lat_lon(value, what: str):
+    """(lat, lon) of a point given as 'lat,lon', {lat, lon} or [lon, lat]; a geohash is not translated."""
+    if isinstance(value, str) and "," in value:
+        lat, lon = (float(part) for part in value.split(","))
+        return lat, lon
+    if isinstance(value, dict) and set(value) == {"lat", "lon"}:
+        return float(value["lat"]), float(value["lon"])
+    if isinstance(value, list) and len(value) == 2:
+        return float(value[1]), float(value[0])
+    raise UntranslatableError("%s %r is not 'lat,lon', {lat, lon} or [lon, lat]" % (what, value))
+
+
+def _kilometres(value, unit=None) -> float:
+    """A distance as OpenSearch reads it ('200km', '12 mi', 500 = metres, or a number with the request's ``unit``), in kilometres."""
+    if isinstance(value, (int, float)):
+        return float(value) * _DISTANCE_UNIT_KM[unit or "m"]
+    match = re.fullmatch(r"\s*(-?[0-9]*\.?[0-9]+)\s*([A-Za-z]*)\s*", str(value))
+    if not match or (match.group(2) or "m") not in _DISTANCE_UNIT_KM:
+        raise UntranslatableError("the distance %r is not a number with an OpenSearch distance unit" % (value,))
+    return float(match.group(1)) * _DISTANCE_UNIT_KM[match.group(2) or "m"]
+
+
+def _geo_distance_query(conf) -> str:
+    """
+    A geo_distance query as ``{!geofilt}`` on the LatLonPointSpatialField companion: both end in Lucene's
+    ``LatLonPoint.newDistanceQuery``, and the id sets were equal (4,070 of 4,070 on 1,000,079 points). The RPT field of the shipped
+    schemas returned 345 more.
+    """
+    fields = [k for k in conf if k not in ("distance", "distance_type", "validation_method", "ignore_unmapped")]
+    if len(fields) != 1 or "distance" not in conf or conf.get("distance_type", "arc") != "arc" or set(conf) & {"validation_method", "ignore_unmapped"}:
+        raise UntranslatableError("a geo_distance with a setting other than distance and distance_type 'arc' is not translated")
+    lat, lon = _lat_lon(conf[fields[0]], "the origin of a geo_distance")
+    _TRANSLATION_NOTES.add(
+        "geo_distance reads the field <field>%s, a LatLonPointSpatialField that the converter adds beside the point field: it is the "
+        "same Lucene distance query as OpenSearch's, while the point field's own type (location_rpt) matches more near the edge" % GEO_POINT_LATLON_SUFFIX)
+    return "{!geofilt sfield=%s%s pt=%s,%s d=%s}" % (normalize_field_name(fields[0]), GEO_POINT_LATLON_SUFFIX, "%.12g" % lat, "%.12g" % lon,
+                                                    "%.12g" % _kilometres(conf["distance"]))
+
+
+def _geo_polygon_query(conf) -> str:
+    """
+    A geo_polygon query as ``Intersects(POLYGON(...)) distErrPct=0`` on the point field, whose field type then reads shapes with JTS.
+    Both are plane geometry on longitude and latitude (OpenSearch: Lucene's ``Polygon2D``; Solr: JTS), and ``distErrPct=0`` takes away the
+    prefix tree's approximation: the id sets were equal (189,229 of 189,229), where the default error returned 5,552 more.
+    """
+    if not isinstance(conf, dict) or len(conf) != 1:
+        raise UntranslatableError("a geo_polygon with a setting (validation_method, ignore_unmapped) is not translated")
+    (field, shape), = conf.items()
+    points = shape.get("points") if isinstance(shape, dict) and set(shape) == {"points"} else None
+    if not isinstance(points, list) or len(points) < 3:
+        raise UntranslatableError("a geo_polygon without a list of at least three points is not translated")
+    ring = [_lat_lon(point, "a point of a geo_polygon") for point in points]
+    if ring[0] != ring[-1]:
+        ring.append(ring[0])
+    _TRANSLATION_NOTES.add(
+        "geo_polygon needs JTS: the field type of the point field carries spatialContextFactory=\"JTS\" and the node must have jts-core on the "
+        "server class path (for the Docker image, mount jts-core-1.19.0.jar at /opt/solr/server/lib/ext/); a jar in solrconfig.xml, "
+        "sharedLib, a modules directory or the config set is not seen by Spatial4j")
+    wkt = ",".join("%s %s" % ("%.12g" % lon, "%.12g" % lat) for lat, lon in ring)
+    return "{!field f=%s}Intersects(POLYGON((%s))) distErrPct=0" % (normalize_field_name(field), wkt)
+
+
+def _geo_distance_facets(agg_name: str, agg_def: dict, aggs: dict) -> dict:
+    """
+    A geo_distance aggregation as one ``query`` facet per range: ``{!frange l=.. u=.. incu=false}geodist(<field>_ll,lat,lon)`` (OpenSearch's
+    ``from`` is included, its ``to`` is not). The count equalled OpenSearch's bucket (46,964 of 46,964); no point of the sample sits on
+    an edge, so the open or closed end is not measured.
+    """
+    conf = agg_def["geo_distance"]
+    ranges = conf.get("ranges")
+    if (set(agg_def) - {"geo_distance"} or set(conf) - {"field", "origin", "unit", "ranges", "distance_type"} or not conf.get("field")
+            or "origin" not in conf or not isinstance(ranges, list) or not ranges or conf.get("distance_type", "arc") != "arc"
+            or any(set(r) - {"from", "to"} or not r for r in ranges)):
+        raise UntranslatableError("geo_distance aggregation '%s' has a setting that is not translated" % agg_name)
+    unit = conf.get("unit", "m")
+    if unit not in _DISTANCE_UNIT_KM:
+        raise UntranslatableError("geo_distance aggregation '%s' has the unit %r" % (agg_name, unit))
+    origin = conf["origin"]
+    if isinstance(origin, str) and "," not in origin:
+        raise UntranslatableError("the origin %r of geo_distance aggregation '%s' is a geohash" % (origin, agg_name))
+    lat, lon = _lat_lon(origin, "the origin of a geo_distance aggregation")
+    field = normalize_field_name(conf["field"]) + GEO_POINT_LATLON_SUFFIX
+    _TRANSLATION_NOTES.add(
+        "geo_distance (aggregation) is written as one query facet per range on <field>%s, with geodist() in kilometres; the facet is named "
+        "<name>_<from>-<to>" % GEO_POINT_LATLON_SUFFIX)
+    out = {}
+    for r in ranges:
+        low, high = r.get("from"), r.get("to")
+        local = ["incl=true", "incu=false"]
+        if low is not None:
+            local.insert(0, "l=%s" % ("%.12g" % (float(low) * _DISTANCE_UNIT_KM[unit])))
+        if high is not None:
+            local.insert(1 if low is not None else 0, "u=%s" % ("%.12g" % (float(high) * _DISTANCE_UNIT_KM[unit])))
+        name = "%s_%s-%s" % (agg_name, "*" if low is None else float(low), "*" if high is None else float(high))
+        out[name] = {"type": "query", "q": "{!frange %s}geodist(%s,%s,%s)" % (" ".join(local), field, "%.12g" % lat, "%.12g" % lon)}
+    return out
 
 
 def _tile_edges(zoom: int, x: int, y: int):

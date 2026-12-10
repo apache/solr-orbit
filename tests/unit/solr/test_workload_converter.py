@@ -4579,3 +4579,92 @@ class TestGeoBoundingBoxAndGrids(unittest.TestCase):
     def test_a_tile_grid_deeper_than_four_zooms_is_left_out(self):
         ops, _schema = self._convert()
         self.assertNotIn("deep", ops)
+
+
+class TestGeoDistanceAndPolygon(unittest.TestCase):
+    """geo_distance (query and aggregation) and geo_polygon of geopoint: the first two read the lat/lon companion, the third needs JTS."""
+
+    MAPPING = {"location": {"type": "geo_point"}}
+    POLYGON = {"geo_polygon": {"location": {"points": [[-0.1, 49.0], [5.0, 48.0], [15.0, 49.0], [-0.1, 49.0]]}}}
+    DISTANCE = {"geo_distance": {"distance": "200km", "location": [7.0, 55.0]}}
+    RANGES = {"geo_distance": {"field": "location", "origin": "55.0, 7.0", "unit": "km", "ranges": [{"from": 200, "to": 400}]}}
+
+    def _convert(self, operations):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "w.json"), "w") as f:
+            json.dump({"mappings": {"properties": self.MAPPING}}, f)
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "w", "body": "w.json"}],
+                       "operations": [{"name": n, "operation-type": "search", "index": "w", "body": b} for n, b in operations.items()],
+                       "test_procedures": [{"name": "d", "schedule": [{"operation": n} for n in operations]}]}, f)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            ops = {op["name"]: op for op in json.load(f)["operations"]}
+        with open(os.path.join(dst, "configsets", "w", "schema.xml")) as f:
+            self.schema = f.read()
+        with open(os.path.join(dst, "CONVERTED.md")) as f:
+            self.converted_md = f.read()
+        return ops, self.schema
+
+    def test_a_distance_is_a_geofilt_in_kilometres_on_the_lat_lon_field(self):
+        ops, schema = self._convert({"near": {"query": self.DISTANCE}})
+        self.assertEqual("{!geofilt sfield=location_ll pt=55,7 d=200}", ops["near"]["body"]["query"])
+        self.assertIn('<field name="location_ll" type="location_ll"', schema)
+
+    def test_a_distance_is_read_in_the_unit_opensearch_reads_it(self):
+        from solrorbit.conversion.query import _kilometres
+        self.assertEqual(200.0, _kilometres("200km"))
+        self.assertEqual(0.5, _kilometres(500))            # no unit: metres
+        self.assertAlmostEqual(16.09344, _kilometres("10mi"))
+        self.assertAlmostEqual(1.852, _kilometres("1 NM"))
+        with self.assertRaises(UntranslatableError):
+            _kilometres("5 parsecs")
+
+    def test_an_origin_may_be_a_string_an_object_or_an_array(self):
+        from solrorbit.conversion.query import _lat_lon
+        self.assertEqual((55.0, 7.0), _lat_lon("55.0, 7.0", "o"))
+        self.assertEqual((55.0, 7.0), _lat_lon({"lat": 55, "lon": 7}, "o"))
+        self.assertEqual((55.0, 7.0), _lat_lon([7.0, 55.0], "o"))     # an array is [lon, lat]
+        with self.assertRaises(UntranslatableError):
+            _lat_lon("u1h", "o")                                       # a geohash
+
+    def test_a_distance_with_a_setting_that_is_not_translated_is_left_out(self):
+        ops, _schema = self._convert({"plain": {"query": {"match_all": {}}},
+                                      "planar": {"query": {"geo_distance": dict(self.DISTANCE["geo_distance"], distance_type="plane")}}})
+        self.assertNotIn("planar", ops)
+
+    def test_a_polygon_is_intersects_with_no_error_allowed_and_a_closed_ring(self):
+        ops, _schema = self._convert({"poly": {"query": self.POLYGON}})
+        self.assertEqual("{!field f=location}Intersects(POLYGON((-0.1 49,5 48,15 49,-0.1 49))) distErrPct=0", ops["poly"]["body"]["query"])
+        open_ring = {"geo_polygon": {"location": {"points": [[0, 0], [10, 0], [10, 10]]}}}
+        ops, _schema = self._convert({"poly": {"query": open_ring}})
+        self.assertEqual("{!field f=location}Intersects(POLYGON((0 0,10 0,10 10,0 0))) distErrPct=0", ops["poly"]["body"]["query"])
+
+    def test_only_a_workload_with_a_polygon_reads_shapes_with_jts(self):
+        _ops, with_polygon = self._convert({"poly": {"query": self.POLYGON}})
+        _ops, without = self._convert({"near": {"query": self.DISTANCE}})
+        self.assertIn('spatialContextFactory="JTS"', with_polygon)
+        self.assertNotIn("JTS", without)
+
+    def test_a_polygon_says_where_the_jar_goes(self):
+        self._convert({"poly": {"query": self.POLYGON}})
+        self.assertIn("/opt/solr/server/lib/ext/", self.converted_md)
+
+    def test_a_distance_range_is_one_query_facet_that_includes_from_and_leaves_out_to(self):
+        ops, schema = self._convert({"ring": {"size": 0, "query": {"match_all": {}}, "aggs": {"g": self.RANGES}}})
+        self.assertEqual({"type": "query", "q": "{!frange l=200 u=400 incl=true incu=false}geodist(location_ll,55,7)"},
+                         ops["ring"]["body"]["facet"]["g_200.0-400.0"])
+        self.assertIn('<field name="location_ll" type="location_ll"', schema)
+
+    def test_a_distance_range_in_miles_is_written_in_kilometres_and_may_have_no_end(self):
+        miles = {"geo_distance": {"field": "location", "origin": [7.0, 55.0], "unit": "mi", "ranges": [{"to": 10}, {"from": 10}]}}
+        ops, _schema = self._convert({"ring": {"size": 0, "query": {"match_all": {}}, "aggs": {"g": miles}}})
+        facets = ops["ring"]["body"]["facet"]
+        self.assertEqual("{!frange u=16.09344 incl=true incu=false}geodist(location_ll,55,7)", facets["g_*-10.0"]["q"])
+        self.assertEqual("{!frange l=16.09344 incl=true incu=false}geodist(location_ll,55,7)", facets["g_10.0-*"]["q"])
+
+    def test_a_distance_range_from_a_geohash_origin_is_left_out(self):
+        bad = {"geo_distance": dict(self.RANGES["geo_distance"], origin="u1h")}
+        ops, _schema = self._convert({"plain": {"query": {"match_all": {}}}, "ring": {"size": 0, "query": {"match_all": {}}, "aggs": {"g": bad}}})
+        self.assertNotIn("ring", ops)
+        self.assertIn("plain", ops)

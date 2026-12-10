@@ -368,6 +368,8 @@ _epoch_date_fields = {}
 _geo_point_fields = set()
 # geo_point fields that a geo_bounding_box or a geotile_grid reads: they get a LatLonPointSpatialField companion
 _geo_ll_fields = set()
+# True when a geo_polygon query is in the workload: the point field's type then reads shapes with JTS
+_has_geo_polygon = False
 _zoneless_date_fields = set()
 _EPOCH_UNITS = ("epoch_second", "epoch_millis")
 
@@ -655,6 +657,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _epoch_date_fields.clear()
     _geo_point_fields.clear()
     _geo_ll_fields.clear()
+    global _has_geo_polygon
+    _has_geo_polygon = False
     _zoneless_date_fields.clear()
     _declared_collections.clear()
     issues = []
@@ -673,6 +677,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _epoch_date_fields.update(_collect_epoch_date_fields(rendered_workload, source_dir, issues))
     _geo_point_fields.update(_collect_geo_point_fields(rendered_workload, source_dir))
     _geo_ll_fields.update(_collect_geo_ll_fields(rendered_workload))
+    _has_geo_polygon = _contains_key(rendered_workload, "geo_polygon")
     _zoneless_date_fields.update(_collect_zoneless_date_fields(rendered_workload, source_dir))
 
     workload_name = os.path.basename(os.path.abspath(source_dir))
@@ -869,8 +874,17 @@ def _collect_zoneless_date_fields(rendered_workload: dict, source_dir: str) -> s
     return found
 
 
+def _contains_key(node, key) -> bool:
+    """Whether a dict with this key is anywhere inside the rendered workload."""
+    if isinstance(node, dict):
+        return key in node or any(_contains_key(value, key) for value in node.values())
+    if isinstance(node, list):
+        return any(_contains_key(value, key) for value in node)
+    return False
+
+
 def _collect_geo_ll_fields(rendered_workload) -> set:
-    """Flattened names of the fields a ``geo_bounding_box`` query or a ``geotile_grid`` aggregation reads, anywhere in the workload."""
+    """Flattened names of the fields a ``geo_bounding_box`` or ``geo_distance`` query, or a ``geotile_grid`` or ``geo_distance`` aggregation, reads, anywhere in the workload."""
     found = set()
 
     def walk(node):
@@ -881,6 +895,13 @@ def _collect_geo_ll_fields(rendered_workload) -> set:
             grid = node.get("geotile_grid")
             if isinstance(grid, dict) and isinstance(grid.get("field"), str):
                 found.add(normalize_field_name(grid["field"]))
+            distance = node.get("geo_distance")
+            if isinstance(distance, dict):
+                if isinstance(distance.get("field"), str):
+                    found.add(normalize_field_name(distance["field"]))
+                else:
+                    found.update(normalize_field_name(name) for name in distance
+                                 if name not in ("distance", "distance_type", "validation_method", "ignore_unmapped"))
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -1110,6 +1131,9 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
         from . import query as _query
         set_range_fields(_query._range_fields | set(range_field_names(properties)))
     schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields, unique_key="id", name=collection_name)
+    if _has_geo_polygon:
+        schema_xml = schema_xml.replace('class="solr.SpatialRecursivePrefixTreeFieldType"',
+                                        'class="solr.SpatialRecursivePrefixTreeFieldType" spatialContextFactory="JTS"')
     if companions:
         schema_xml = schema_xml.replace(
             "  <!-- Fields -->",
