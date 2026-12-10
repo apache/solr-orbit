@@ -1613,7 +1613,8 @@ _CHECK_CLUSTER_HEALTH_PART = """{
 """
 _OPTIMIZE_PART = """{
   "operation": {
-    "operation-type": "optimize"{% if max_segments is defined %},
+    "operation-type": "optimize",
+    "request-timeout": {{ request_timeout | default(60) | tojson }}{% if max_segments is defined %},
     "max-segments": {{ max_segments }}{% endif %}
   }
 }
@@ -1648,7 +1649,18 @@ def _write_workloads_parts(output_dir: str, issues: list):
 
 _CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"operation-type": "raw-request", "method": "GET", '
                               '"path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"}}')
-_OPTIMIZE_OPERATION = '{"operation-type": "optimize"{% if max_segments is defined %}, "max-segments": {{ max_segments }}{% endif %}}'
+# the request timeout the shared force-merge part gives, for a force-merge that upstream names by its type and gives none
+_RAW_REQUEST_TIMEOUT = "{{ request_timeout | default(60) | tojson }}"
+
+
+def _optimize_operation(collection, timeout):
+    """The force-merge a procedure spells out, as Solr runs it. ``timeout`` is the request timeout upstream gave it (a number or a
+    Jinja2 expression), which an optimize that rewrites a large index needs: the answer comes when the merge is done."""
+    named = f', "collection": {collection}' if collection else ""
+    limit = f', "request-timeout": {timeout}' if timeout else ""
+    return f'{{"operation-type": "optimize"{named}{limit}{{% if max_segments is defined %}}, "max-segments": {{{{ max_segments }}}}{{% endif %}}}}'
+
+
 # the task after a force merge is named after a commit by the time this runs: the rename of refresh-after-* comes first
 _AFTER_FORCE_MERGE_TASKS = ("commit-after-force-merge", "refresh-after-force-merge", "wait-until-merges-finish")
 
@@ -1657,8 +1669,8 @@ def _write_workloads_tasks(output_dir: str, issues: list):
     """
     The same forms as ``_write_workloads_parts`` for the tasks a test procedure writes inline.
 
-    The cluster-health task, the force-merge operation (upstream gives it a request timeout and a parameter of its own) and
-    the refresh and the wait for merges after it. Textual, like the exclusions, because Jinja2 keeps the file from being parsed.
+    The cluster-health task, the force-merge operation (it keeps the request timeout upstream gives it, a parameter of its own
+    is the segment count) and the refresh and the wait for merges after it. Textual, like the exclusions, because Jinja2 keeps the file from being parsed.
     """
     folder = os.path.join(output_dir, "test_procedures")
     if not os.path.isdir(folder):
@@ -1683,9 +1695,14 @@ def _write_workloads_tasks(output_dir: str, issues: list):
                 edits.append((start, end, None, f"the {name.group(1)} task"))
             elif re.match(r'\{\s*"operation-type"\s*:\s*"optimize"', body) and not inner and "request-timeout" in body:
                 collection = re.search(r'"collection"\s*:\s*("(?:[^"\\]|\\.)*")', body)
-                replacement = _OPTIMIZE_OPERATION if not collection else _OPTIMIZE_OPERATION.replace(
-                    '"optimize"', '"optimize", "collection": ' + collection.group(1), 1)
-                edits.append((start, end, replacement, "the optimize operation"))
+                timeout = re.search(r'"request-timeout"\s*:\s*(\d+|\{\{.*?\}\})', body)
+                edits.append((start, end, _optimize_operation(collection and collection.group(1), timeout and timeout.group(1)),
+                              "the optimize operation"))
+            elif not inner and (bare := re.match(r'\{[^{}]*?("operation"\s*:\s*)"force-merge"', body)):
+                # a task that names the operation by its type, which no workload defines: it has no request timeout of its own
+                end_of_name = bare.end()
+                edits.append((start + bare.start(1), start + end_of_name,
+                              '"operation": ' + _optimize_operation(None, _RAW_REQUEST_TIMEOUT), "the force-merge task named by its type"))
         if not edits:
             continue
         for start, end, new, _what in sorted(edits, reverse=True):

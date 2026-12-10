@@ -617,6 +617,18 @@ class TestSolrOptimize(unittest.TestCase):
         _args, kwargs = client.optimize.call_args
         assert "maxSegments" not in kwargs
 
+    def test_a_request_timeout_reaches_the_client(self):
+        client = MagicMock()
+        _run(SolrOptimize()(client, {"collection": "c", "request-timeout": 7200}))
+        _args, kwargs = client.optimize.call_args
+        assert kwargs["timeout"] == 7200
+
+    def test_without_a_request_timeout_the_client_keeps_its_own(self):
+        client = MagicMock()
+        _run(SolrOptimize()(client, {"collection": "c"}))
+        _args, kwargs = client.optimize.call_args
+        assert "timeout" not in kwargs
+
     def test_it_reports_how_long_the_merge_took(self):
         client = MagicMock()
         result = _run(SolrOptimize()(client, {"collection": "c"}))

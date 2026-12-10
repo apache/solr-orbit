@@ -54,7 +54,7 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `index.sort.field` and `index.sort.order` in a procedure's index settings | A config set named `<collection>_sorted` whose `SortingMergePolicyFactory` sorts the index the same way, passed to that procedure; a sort over a field without doc values is not applied and is reported |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
 | `cluster-health` | Written as a read of the cluster state (`CLUSTERSTATUS`): a collection whose creation has returned is up, so the step waits for no status |
-| `force-merge` | Written as an `optimize`, which returns when the merge is done; the commit and the wait for merges that follow it upstream are left out |
+| `force-merge` | Written as an `optimize`, which returns when the merge is done and keeps its request timeout; the commit and the wait for merges that follow it upstream are left out |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |
 
 ## Requires manual review

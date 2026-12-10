@@ -2456,6 +2456,8 @@ class TestWorkloadsParts(unittest.TestCase):
         self.assertNotIn("cluster-health", read["check_cluster_health.json"].replace("check-cluster-health", ""))
         self.assertNotIn("wait-for-merges", read["force_merge.json"])
         self.assertIn("{% if max_segments is defined %}", read["force_merge.json"])
+        # the part upstream gives the force-merge a request timeout of its own
+        self.assertIn('"request-timeout": {{ request_timeout | default(60) | tojson }}', read["force_merge.json"])
         self.assertEqual(2, len(issues))
 
     def test_a_conversion_writes_them(self):
@@ -2524,8 +2526,8 @@ class TestWorkloadsTasks(unittest.TestCase):
         text, issues = self._convert(self.PROCEDURE)
         self.assertIn("action=CLUSTERSTATUS", text)
         self.assertNotIn('"cluster-health"', text.replace("check-cluster-health", ""))
-        self.assertIn('{"operation-type": "optimize"{% if max_segments is defined %}', text)
-        self.assertNotIn("request-timeout", text)
+        self.assertIn('{"operation-type": "optimize", "request-timeout": {{ request_timeout | default(60) | tojson }}'
+                      '{% if max_segments is defined %}', text)
         self.assertNotIn("refresh-after-force-merge", text)
         self.assertNotIn("wait-until-merges-finish", text)
         self.assertIn('"name": "keep"', text)
@@ -2534,7 +2536,26 @@ class TestWorkloadsTasks(unittest.TestCase):
     def test_the_collection_an_inline_force_merge_names_is_kept(self):
         text, _ = self._convert(self.PROCEDURE.replace(
             '{"operation-type": "optimize", "request-timeout"', '{"operation-type": "optimize", "collection": "osm", "request-timeout"'))
-        self.assertIn('{"operation-type": "optimize", "collection": "osm"{% if max_segments is defined %}', text)
+        self.assertIn('{"operation-type": "optimize", "collection": "osm", "request-timeout"', text)
+
+    def test_the_request_timeout_of_a_force_merge_is_kept_as_it_is_written(self):
+        text, _ = self._convert(self.PROCEDURE.replace('{{ request_timeout | default(60) | tojson }}', "7200"))
+        self.assertIn('{"operation-type": "optimize", "request-timeout": 7200{% if max_segments is defined %}', text)
+
+    def test_a_force_merge_named_by_its_type_is_an_optimize_with_the_request_timeout_of_the_shared_part(self):
+        # noaa and vectorsearch write {"operation": "force-merge"} and define no operation of that name: solr-orbit has no runner for it
+        text, issues = self._convert('[{"name": "p", "schedule": [\n  {"operation": "force-merge", "clients": 1},\n'
+                                     '  {"operation": "match_all", "clients": 1}\n]}]')
+        self.assertIn('"operation": {"operation-type": "optimize", "request-timeout": {{ request_timeout | default(60) | tojson }}'
+                      '{% if max_segments is defined %}, "max-segments": {{ max_segments }}{% endif %}},\n    "clients": 1'.replace("\n    ", " "), text)
+        self.assertNotIn('"force-merge"', text)
+        self.assertIn('"operation": "match_all"', text)
+        self.assertEqual(1, len(issues))
+
+    def test_an_optimize_a_workload_wrote_itself_without_a_request_timeout_is_left_as_it_is(self):
+        text, _ = self._convert(self.PROCEDURE.replace(', "request-timeout": {{ request_timeout | default(60) | tojson }}', ""))
+        self.assertIn('{"operation-type": "optimize"}', text)
+        self.assertNotIn("request-timeout", text)
 
     def test_the_task_after_a_force_merge_is_left_out_under_the_name_the_rename_gives_it(self):
         text, issues = self._convert(self.PROCEDURE.replace("refresh-after-force-merge", "commit-after-force-merge"))
