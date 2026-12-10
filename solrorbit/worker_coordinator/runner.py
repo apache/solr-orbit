@@ -1243,6 +1243,8 @@ class SolrOptimize(SolrRunner):
     Params:
       - ``collection``
       - ``max-segments`` (int, optional). Omitted by default.
+      - ``request-timeout`` (seconds, optional): how long to wait for the merge. The answer comes when the merge is done, so a
+        large index needs more than the client's own timeout.
 
     **The default is Solr's own, which is no longer "one segment".** Modern
     Solr honours the merge policy's ``maxSegmentSizeMB`` when ``maxSegments``
@@ -1266,6 +1268,9 @@ class SolrOptimize(SolrRunner):
         # pysolr sends a bare `<optimize />` when it is absent, which is what
         # lets Solr apply maxSegmentSizeMB.
         kwargs = {} if max_segments in (None, "") else {"maxSegments": int(max_segments)}
+        timeout = params.get("request-timeout")
+        if timeout not in (None, ""):
+            kwargs["timeout"] = float(timeout)
 
         start = time.perf_counter()
         await _run_in_executor(sc.optimize, collection, **kwargs)

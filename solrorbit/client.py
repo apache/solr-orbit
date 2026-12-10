@@ -591,8 +591,16 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
     def commit(self, collection, **kwargs):
         return self._get_pysolr(collection).commit(**kwargs)
 
-    def optimize(self, collection, **kwargs):
-        return self._get_pysolr(collection).optimize(**kwargs)
+    def optimize(self, collection, timeout=None, **kwargs):
+        """Optimize ``collection``. The answer comes when the merge is done, so ``timeout`` (seconds) can be longer than the client's."""
+        solr = self._get_pysolr(collection)
+        if timeout is None:
+            return solr.optimize(**kwargs)
+        previous, solr.timeout = solr.timeout, timeout
+        try:
+            return solr.optimize(**kwargs)
+        finally:
+            solr.timeout = previous
 
 
 class ClientFactory:
