@@ -488,15 +488,10 @@ class OperationType(Enum):
     Search = (3, AdminStatus.No)
     Bulk = (4, AdminStatus.No)
     RawRequest = (5, AdminStatus.No)
-    WaitForBackupCreate = (7, AdminStatus.No)
     Composite = (8, AdminStatus.No)
 
     # administrative actions
     Sleep = (32, AdminStatus.Yes)
-    DeleteBackupRepository = (33, AdminStatus.Yes)
-    CreateBackupRepository = (34, AdminStatus.Yes)
-    CreateBackup = (35, AdminStatus.Yes)
-    RestoreBackup = (36, AdminStatus.Yes)
 
     def __init__(self, op_id: int, admin_status: AdminStatus):
         self.op_id = op_id
@@ -526,16 +521,6 @@ class OperationType(Enum):
             return OperationType.RawRequest
         elif v == "sleep":
             return OperationType.Sleep
-        elif v == "delete-backup-repository":
-            return OperationType.DeleteBackupRepository
-        elif v == "create-backup-repository":
-            return OperationType.CreateBackupRepository
-        elif v == "create-backup":
-            return OperationType.CreateBackup
-        elif v == "wait-for-backup-create":
-            return OperationType.WaitForBackupCreate
-        elif v == "restore-backup":
-            return OperationType.RestoreBackup
         elif v == "composite":
             return OperationType.Composite
         else:
