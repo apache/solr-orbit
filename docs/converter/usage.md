@@ -46,7 +46,7 @@ Summary:
   - operations/default.json: translated 4 aggregations to facets
 
 Items requiring manual review (see CONVERTED.md):
-  - 1 script_score query (not auto-translated)
+  - 1 multi_match query (partially converted)
   - 2 complex nested aggregations
 ```
 
