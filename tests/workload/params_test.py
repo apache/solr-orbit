@@ -1209,7 +1209,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "test-idx",
+            "collection": "test-idx",
             "type": "test-type",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1220,7 +1220,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["6", "7", "8"],
             "bulk-size": 3,
             "unit": "docs",
-            "index": "test-idx",
+            "collection": "test-idx",
             "type": "test-type",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1267,7 +1267,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "logs-2018-01",
+            "collection": "logs-2018-01",
             "type": "docs",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1278,7 +1278,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "logs-2018-02",
+            "collection": "logs-2018-02",
             "type": "docs",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1289,7 +1289,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3", "4", "5"],
             "bulk-size": 5,
             "unit": "docs",
-            "index": "logs-2017-01",
+            "collection": "logs-2017-01",
             "type": "docs",
             "my-custom-parameter": "foo",
             "my-custom-parameter-2": True
@@ -1321,7 +1321,7 @@ class BulkDataGeneratorTests(TestCase):
             "body": ["1", "2", "3"],
             "bulk-size": 3,
             "unit": "docs",
-            "index": "test-idx",
+            "collection": "test-idx",
             "type": "test-type",
             "custom-param": "bar"
         }, all_bulks[0])
@@ -1527,7 +1527,7 @@ class SearchParamSourceTests(TestCase):
         col1 = workload.Collection(name="index1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "index1",
+            "collection": "index1",
             "body": {
                 "query": {
                     "match_all": {}
@@ -1542,7 +1542,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("index1", p["index"])
+        self.assertEqual("index1", p["collection"])
         self.assertIsNone(p["type"])
         self.assertIsNone(p["request-timeout"])
         self.assertIsNone(p["opaque-id"])
@@ -1578,7 +1578,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("collection-1", p["index"])
+        self.assertEqual("collection-1", p["collection"])
         self.assertIsNone(p["type"])
         self.assertEqual(1.0, p["request-timeout"])
         self.assertDictEqual({
@@ -1607,13 +1607,13 @@ class SearchParamSourceTests(TestCase):
                 }
             }, operation_name="test_operation")
 
-        self.assertEqual("'index' or 'data-stream' is mandatory and is missing for operation 'test_operation'", ctx.exception.args[0])
+        self.assertEqual("'collection' or 'data-stream' is mandatory and is missing for operation 'test_operation'", ctx.exception.args[0])
 
     def test_passes_request_parameters(self):
         col1 = workload.Collection(name="index1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "index1",
+            "collection": "index1",
             "request-params": {
                 "_source_include": "some_field"
             },
@@ -1627,7 +1627,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("index1", p["index"])
+        self.assertEqual("index1", p["collection"])
         self.assertIsNone(p["type"])
         self.assertIsNone(p["request-timeout"])
         self.assertIsNone(p["headers"])
@@ -1648,7 +1648,7 @@ class SearchParamSourceTests(TestCase):
         col1 = workload.Collection(name="index1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "_all",
+            "collection": "_all",
             "type": "type1",
             "cache": False,
             "response-compression-enabled": False,
@@ -1664,7 +1664,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("_all", p["index"])
+        self.assertEqual("_all", p["collection"])
         self.assertEqual("type1", p["type"])
         self.assertDictEqual({}, p["request-params"])
         self.assertIsNone(p["request-timeout"])
@@ -1684,7 +1684,7 @@ class SearchParamSourceTests(TestCase):
         col1 = workload.Collection(name="collection-1")
 
         source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-            "index": "collection-2",
+            "collection": "collection-2",
             "cache": False,
             "response-compression-enabled": False,
             "request-timeout": 1.0,
@@ -1698,7 +1698,7 @@ class SearchParamSourceTests(TestCase):
 
         self.assertEqual(11, len(p))
         self.assertEqual(True, p["calculate-recall"])
-        self.assertEqual("collection-2", p["index"])
+        self.assertEqual("collection-2", p["collection"])
         self.assertIsNone(p["type"])
         self.assertEqual(1.0, p["request-timeout"])
         self.assertIsNone(p["headers"])
@@ -1719,7 +1719,7 @@ class SearchParamSourceTests(TestCase):
         with self.assertRaisesRegex(exceptions.InvalidSyntax,
                                     r"The property \[detailed-results\] must be \[true\] if assertions are defined"):
             params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
-                "index": "_all",
+                "collection": "_all",
                 # unset!
                 #"detailed-results": True,
                 "assertions": [{
@@ -1788,6 +1788,21 @@ class CreateCollectionParamSourceTests(TestCase):
         p = ps.params()
         self.assertEqual("/abs/workload/configsets/my-col", p["configset-path"])
 
+    def test_an_absolute_configset_path_on_the_operation_wins(self):
+        # a procedure that sorts the index names its own config set; the loader has made the path absolute
+        col = workload.Collection(name="my-col", configset="my-col",
+                                  configset_path="/abs/workload/configsets/my-col")
+        wl = workload.Workload(name="unit-test", collections=[col])
+        ps = params.CreateCollectionParamSource(
+            workload=wl,
+            params={"collection": "my-col", "configset-path": "/abs/workload/configsets/my-col_sorted"})
+        self.assertEqual("/abs/workload/configsets/my-col_sorted", ps.params()["configset-path"])
+        self.assertEqual("my-col", ps.params()["configset"])
+        ps = params.CreateCollectionParamSource(
+            workload=wl,
+            params={"collection": "my-col", "configset": "my-col_sorted", "configset-path": "/abs/workload/configsets/my-col_sorted"})
+        self.assertEqual("my-col_sorted", ps.params()["configset"])
+
     def test_registered_by_op_type_string(self):
         col = workload.Collection(name="my-col")
         wl = workload.Workload(name="unit-test", collections=[col])
@@ -1796,11 +1811,10 @@ class CreateCollectionParamSourceTests(TestCase):
 
 
 class CommitParamSourceTests(TestCase):
-    def test_bare_refresh_and_commit_target_the_workload_collection(self):
+    def test_bare_commit_targets_the_workload_collection(self):
         wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
-        for op_type in ("refresh", "commit"):
-            p = params.param_source_for_operation(op_type, wl, {}, op_type).params()
-            self.assertEqual("my-col", p["collection"], op_type)
+        p = params.param_source_for_operation("commit", wl, {}, "commit").params()
+        self.assertEqual("my-col", p["collection"])
 
     def test_a_paginated_search_without_a_collection_targets_the_workload_collection(self):
         wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
@@ -1809,12 +1823,17 @@ class CommitParamSourceTests(TestCase):
             self.assertEqual("my-col", p["collection"], op_type)
             self.assertEqual(2, p["pages"], op_type)
 
+    def test_collection_metrics_without_a_collection_targets_the_workload_collection(self):
+        wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
+        p = params.param_source_for_operation("collection-metrics", wl, {}, "collection-metrics").params()
+        self.assertEqual("my-col", p["collection"])
+
     def test_a_stated_collection_is_kept(self):
         wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="my-col")])
-        p = params.param_source_for_operation("refresh", wl, {"collection": "other"}, "refresh").params()
+        p = params.param_source_for_operation("commit", wl, {"collection": "other"}, "commit").params()
         self.assertEqual("other", p["collection"])
 
     def test_no_default_with_several_collections(self):
         wl = workload.Workload(name="unit-test", collections=[workload.Collection(name="a"), workload.Collection(name="b")])
-        p = params.param_source_for_operation("refresh", wl, {}, "refresh").params()
+        p = params.param_source_for_operation("commit", wl, {}, "commit").params()
         self.assertNotIn("collection", p)
