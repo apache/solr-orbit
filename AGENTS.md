@@ -105,6 +105,10 @@ or from a git workload repository (`--workload-repository`).
 
 `solrorbit/conversion/` and `convert-workload` may know OpenSearch Benchmark. The runners, the loader, the parameter sources and the shipped workloads speak Solr only: nothing translates an OpenSearch request while a benchmark runs. Name a new operation in Solr terms, and put the comparison with OpenSearch in the pull request description, not in a code comment.
 
+### Skills
+
+- [finish-converted-workload](.agents/skills/finish-converted-workload/SKILL.md) — take a workload written by `convert-workload` to one that runs and answers like the original
+
 ### Pipeline Execution Flow
 
 1. **Prepare** — Load workload, configure metrics store
