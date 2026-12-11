@@ -50,6 +50,25 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         field_defs, _copy_fields = translate_opensearch_mapping({"location": {"type": "geo_point"}})
         self.assertEqual("location_rpt", field_defs["location"]["type"])
 
+    def test_geo_shape_is_the_point_type_by_default_and_the_geometry_type_when_asked(self):
+        from solrorbit.conversion.schema import generate_schema_xml, set_shape_field_type
+        mapping = {"shape": {"type": "geo_shape"}, "location": {"type": "geo_point"}}
+        try:
+            field_defs, _ = translate_opensearch_mapping(mapping)
+            self.assertEqual("location_rpt", field_defs["shape"]["type"])
+            self.assertNotIn("location_rptg", generate_schema_xml(field_defs))
+            set_shape_field_type("rptg")
+            field_defs, _ = translate_opensearch_mapping(mapping)
+            self.assertEqual("location_rptg", field_defs["shape"]["type"])
+            self.assertEqual("location_rpt", field_defs["location"]["type"])  # a point keeps the prefix-tree type
+            xml = generate_schema_xml(field_defs)
+            self.assertIn('<fieldType name="location_rptg" class="solr.RptWithGeometrySpatialField" spatialContextFactory="JTS"', xml)
+            self.assertIn('<field name="shape" type="location_rptg"', xml)
+            with self.assertRaises(ValueError):
+                set_shape_field_type("geo3d")
+        finally:
+            set_shape_field_type("rpt")
+
     def test_half_float_becomes_pdouble(self):
         field_defs, _copy_fields = translate_opensearch_mapping({"tip_amount": {"type": "half_float"}})
         self.assertEqual("pdouble", field_defs["tip_amount"]["type"])

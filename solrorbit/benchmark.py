@@ -289,6 +289,14 @@ def create_arg_parser():
         default=False,
         help="Overwrite an existing converted workload directory."
     )
+    convert_workload_parser.add_argument(
+        "--shape-field-type",
+        choices=["rpt", "rptg"],
+        default="rpt",
+        help="Solr field type of a geo_shape field. rpt (default): the prefix-tree type a geo_point uses; a line or a polygon may "
+             "match slightly more documents than in OpenSearch. rptg: RptWithGeometrySpatialField, exact, but it needs "
+             "jts-core 1.18.0 or older on the server class path with Spatial4j 0.8 (Solr 10)."
+    )
 
     compare_parser = subparsers.add_parser("compare", help="Compare two test_runs")
     compare_parser.add_argument(
@@ -1311,7 +1319,7 @@ def dispatch_sub_command(arg_parser, args, cfg):
                 return True
 
             console.info(f"Converting workload: {source_dir} → {output_dir}")
-            result = workload_converter.convert_opensearch_workload(source_dir, output_dir)
+            result = workload_converter.convert_opensearch_workload(source_dir, output_dir, shape_field_type=args.shape_field_type)
 
             console.println(f"\nConversion complete: {result['output_dir']}")
             if result["skipped"]:

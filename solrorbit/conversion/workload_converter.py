@@ -618,7 +618,7 @@ def is_already_converted(output_dir: str) -> bool:
     return os.path.isfile(os.path.join(output_dir, CONVERTED_MARKER))
 
 
-def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
+def convert_opensearch_workload(source_dir: str, output_dir: str, shape_field_type: str = "rpt") -> dict:
     """
     Convert an OpenSearch Benchmark workload to a Solr-native workload.
 
@@ -634,6 +634,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     Args:
         source_dir: Path to the source OpenSearch workload directory
         output_dir: Path where the Solr workload will be written (created if absent)
+        shape_field_type: ``rpt`` (default) or ``rptg``, the Solr type of a ``geo_shape`` field (see ``schema.SHAPE_FIELD_TYPES``)
 
     Returns:
         Dict with:
@@ -641,6 +642,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
           - ``issues``: list of warning strings about approximations or limitations
           - ``skipped``: list of operation names that were removed (unsupported ops)
     """
+    from .schema import set_shape_field_type
+    set_shape_field_type(shape_field_type)
     _renamed_operations.clear()
     _renamed_operations.update(_METRICS_OPERATIONS)
     _excluded_operations.clear()

@@ -1697,10 +1697,18 @@ def _geo_distance_query(conf) -> str:
                                                     "%.12g" % _kilometres(conf["distance"]))
 
 
-_JTS_NOTE = (
-    "a polygon query needs JTS: the field type of the point or shape field carries spatialContextFactory=\"JTS\" and the node must have "
-    "jts-core on the server class path (for the Docker image, mount jts-core-1.19.0.jar at /opt/solr/server/lib/ext/); a jar in "
-    "solrconfig.xml, sharedLib, a modules directory or the config set is not seen by Spatial4j")
+def _jts_note() -> str:
+    """The note on the jar a polygon query needs; the version depends on the type a ``geo_shape`` field is written as."""
+    from .schema import SHAPE_FIELD_TYPES, _shape_field_type
+    if _shape_field_type == SHAPE_FIELD_TYPES["rptg"]:
+        jar = ("the jar must be jts-core 1.18.0 or older, because RptWithGeometrySpatialField reads its stored geometry through "
+               "Spatial4j 0.8, which a newer JTS does not match (1.17.1 was run; 1.19.0 and 1.20.0 fail at query time with an "
+               "AbstractMethodError); for the Docker image, mount it at /opt/solr/server/lib/ext/")
+    else:
+        jar = "for the Docker image, mount jts-core-1.19.0.jar at /opt/solr/server/lib/ext/"
+    return ("a polygon query needs JTS: the field type of the point or shape field carries spatialContextFactory=\"JTS\" and the node "
+            "must have jts-core on the server class path (%s); a jar in solrconfig.xml, sharedLib, a modules directory or the config "
+            "set is not seen by Spatial4j" % jar)
 
 
 def _geo_shape_query(conf) -> str:
@@ -1724,7 +1732,7 @@ def _geo_shape_query(conf) -> str:
         if ring[0] != ring[-1]:
             ring.append(ring[0])
         text = "POLYGON((%s))" % ",".join("%s %s" % ("%.12g" % lon, "%.12g" % lat) for lon, lat in ring)
-        _TRANSLATION_NOTES.add(_JTS_NOTE)
+        _TRANSLATION_NOTES.add(_jts_note())
     else:
         raise UntranslatableError("a geo_shape of the type %r, or a polygon with holes, is not translated" % kind)
     return "{!field f=%s}Intersects(%s) distErrPct=0" % (normalize_field_name(field), text)
@@ -1745,7 +1753,7 @@ def _geo_polygon_query(conf) -> str:
     ring = [_lat_lon(point, "a point of a geo_polygon") for point in points]
     if ring[0] != ring[-1]:
         ring.append(ring[0])
-    _TRANSLATION_NOTES.add(_JTS_NOTE)
+    _TRANSLATION_NOTES.add(_jts_note())
     wkt = ",".join("%s %s" % ("%.12g" % lon, "%.12g" % lat) for lat, lon in ring)
     return "{!field f=%s}Intersects(POLYGON((%s))) distErrPct=0" % (normalize_field_name(field), wkt)
 
