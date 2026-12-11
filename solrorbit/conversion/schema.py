@@ -60,6 +60,7 @@ import os
 import tempfile
 import shutil
 from typing import Dict, Any, Optional
+from xml.sax.saxutils import quoteattr
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,9 @@ OPENSEARCH_TO_SOLR_TYPES = {
     # String types
     "keyword": "string",            # Exact match, no analysis
     "text": "text_general",         # Analyzed text
+    # match_only_text is analysed text like text, kept without the data scoring needs; as a string the
+    # whole value would be one term and a search for a word in it would find nothing
+    "match_only_text": "text_general",
 
     # Other types
     "boolean": "boolean",
@@ -88,15 +92,72 @@ OPENSEARCH_TO_SOLR_TYPES = {
 
     # Spatial
     "geo_point": "location_rpt",    # LatLonPointSpatialField with docValues filters exactly like OpenSearch's geo_point
+    "geo_shape": "location_rpt",    # a shape given as WKT; the query side reads polygons with JTS when the workload has one
+}
+
+# The field type a ``geo_shape`` field is written as. ``rpt``: the prefix-tree type of a point, whose grid cells answer with a
+# superset for a line or a polygon (detail follows ``distErrPct`` x the shape's own size). ``rptg``: the same grid, with the geometry
+# kept in doc values and checked, so the answer is exact; it reads that geometry through Spatial4j's JTS codec, which a JTS newer
+# than 1.18.0 does not match (Spatial4j 0.8, the version Solr 10 ships, implements ``InStream.read`` as ``void``).
+SHAPE_FIELD_TYPES = {"rpt": "location_rpt", "rptg": "location_rptg"}
+_shape_field_type = SHAPE_FIELD_TYPES["rpt"]
+
+
+def set_shape_field_type(name: str) -> None:
+    """Choose the field type of every ``geo_shape`` field: a key of ``SHAPE_FIELD_TYPES``."""
+    global _shape_field_type
+    if name not in SHAPE_FIELD_TYPES:
+        raise ValueError(f"shape field type must be one of {sorted(SHAPE_FIELD_TYPES)}, not {name!r}")
+    _shape_field_type = SHAPE_FIELD_TYPES[name]
+
+
+# The field Solr fills with the path of a child document (`/answers#0`), and the type that does it.
+NEST_PATH_FIELD = "_nest_path_"
+# The type of a field that holds nothing: the name of a nested field, whose objects are children.
+IGNORED_TYPE = "ignored"
+
+
+# A range field holds two bounds, which Solr has no single type for: a document's ``{"gte": a, "lte": b}`` is flattened by the
+# document handler into ``<field>_gte`` and ``<field>_lte``, and the schema declares those two as numbers.
+RANGE_FIELD_TYPES = {
+    "integer_range": "pint",
+    "long_range": "plong",
+    "float_range": "pfloat",
+    "double_range": "pdouble",
+    "date_range": "pdate",
 }
 
 
-def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, Dict[str, Any]], list[tuple[str, str]]]:
+def range_field_names(properties: Dict[str, Any], _path_prefix: str = "") -> list[str]:
+    """The names, as the schema spells them, of the range fields of a mapping (an object's leaves are named by their path)."""
+    found = []
+    for field_name, field_config in properties.items():
+        if not isinstance(field_config, dict):
+            continue
+        name = f"{_path_prefix}{str(field_name).replace('.', '_')}"
+        if field_config.get("type") in RANGE_FIELD_TYPES:
+            found.append(name)
+        elif isinstance(field_config.get("properties"), dict):
+            found.extend(range_field_names(field_config["properties"], f"{name}_"))
+    return found
+
+
+def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str = "",
+                                 multi_valued=()) -> tuple[Dict[str, Dict[str, Any]], list[tuple[str, str]]]:
     """
     Translate OpenSearch field mappings to Solr field definitions.
 
+    An object (an entry with its own ``properties``) is not a field: its leaves are, named by their path with
+    underscores (``aws`` > ``cloudwatch`` > ``log_stream`` is ``aws_cloudwatch_log_stream``), as a document flattened
+    the same way names them. An object with no ``properties`` takes any sub-field in OpenSearch; Solr needs a
+    declaration, so one dynamic field (``host_*``) stands for it.
+
     Args:
         properties: The "properties" dict from OpenSearch index.json mappings
+        _path_prefix: The path of the object being translated, for the recursion
+        multi_valued: Names (flattened, as they appear in the schema) of fields whose documents carry arrays. A mapping
+            never says so, since every OpenSearch field may hold several values; Solr refuses a second value in a
+            field that is not ``multiValued``, and cannot sort on one that is, so only a named field is declared.
 
     Returns:
         Tuple of (field_defs, copy_fields) where:
@@ -111,13 +172,50 @@ def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, 
 
     for field_name, field_config in properties.items():
         os_type = field_config.get("type")
+        field_name = f"{_path_prefix}{str(field_name).replace('.', '_')}"
+
+        if os_type in ("object", None) and isinstance(field_config.get("properties"), dict):
+            leaf_fields, leaf_copies = translate_opensearch_mapping(field_config["properties"], f"{field_name}_", multi_valued)
+            solr_fields.update(leaf_fields)
+            copy_fields.extend(leaf_copies)
+            continue
+
+        if os_type == "nested" and isinstance(field_config.get("properties"), dict):
+            # A nested field's objects are child documents, and Solr names a child's field by its leaf (`date`, not
+            # `answers.date`) in the one namespace of the collection, so the leaves are declared under their own
+            # names and `_nest_path_` marks which documents are children. Two fields of that name with different
+            # definitions cannot share a Solr field, and the schema would be wrong for one of them.
+            leaf_fields, leaf_copies = translate_opensearch_mapping(field_config["properties"], "", multi_valued)
+            for leaf, leaf_def in leaf_fields.items():
+                if leaf in solr_fields and solr_fields[leaf] != leaf_def:
+                    raise ValueError(f"Nested field '{field_name}' has a leaf '{leaf}' that the document declares "
+                                     f"differently: both would be one Solr field")
+            solr_fields.update(leaf_fields)
+            copy_fields.extend(leaf_copies)
+            solr_fields[NEST_PATH_FIELD] = {"type": NEST_PATH_FIELD, "indexed": True, "stored": True}
+            # A question with no answers carries `"answers": []`, which Solr reads as a field of that name with no value and refuses
+            # when the schema has none. Its objects are children, so the field itself holds nothing.
+            solr_fields[field_name] = {"type": IGNORED_TYPE, "indexed": False, "stored": False, "multiValued": True}
+            continue
+
+        if os_type == "object":
+            solr_fields[f"{field_name}_*"] = {"type": "string", "indexed": True, "stored": True, "docValues": True,
+                                              "dynamic": True}
+            continue
 
         if not os_type:
             logger.warning(f"Field '{field_name}' has no type, skipping")
             continue
 
+        if os_type in RANGE_FIELD_TYPES:
+            for bound in ("gte", "lte"):
+                solr_fields[f"{field_name}_{bound}"] = {"type": RANGE_FIELD_TYPES[os_type], "indexed": True, "stored": True}
+            continue
+
         # Translate main field
         solr_type = OPENSEARCH_TO_SOLR_TYPES.get(os_type)
+        if os_type == "geo_shape":
+            solr_type = _shape_field_type
         if not solr_type:
             logger.warning(
                 f"Field '{field_name}' has unsupported type '{os_type}', "
@@ -146,6 +244,9 @@ def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, 
                     f"Field '{field_name}' has custom date format '{os_format}'. "
                     f"Solr will use ISO8601 format. Manual schema adjustment may be needed."
                 )
+
+        if field_name in multi_valued:
+            solr_field["multiValued"] = True
 
         solr_fields[field_name] = solr_field
 
@@ -190,7 +291,8 @@ def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, 
 
 def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
                         copy_fields: Optional[list[tuple[str, str]]] = None,
-                        unique_key: str = "id") -> str:
+                        unique_key: str = "id",
+                        name: str = "auto-generated") -> str:
     """
     Generate a Solr schema.xml from field definitions.
 
@@ -198,6 +300,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         field_defs: Field definitions from translate_opensearch_mapping()
         copy_fields: List of (source, dest) tuples for copyField directives
         unique_key: Name of the unique key field (default: "id")
+        name: Name of the schema (the collection's name, as a hand-written schema names it)
 
     Returns:
         Complete schema.xml content as string
@@ -238,7 +341,11 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         if doc_values is not None:
             attrs.append(f'docValues="{str(doc_values).lower()}"')
 
-        fields_xml.append(f'  <field {" ".join(attrs)} />')
+        if field_config.get("multiValued"):
+            attrs.append('multiValued="true"')
+
+        element = "dynamicField" if field_config.get("dynamic") else "field"
+        fields_xml.append(f'  <{element} {" ".join(attrs)} />')
 
     # Build copyField directives XML
     copy_fields_xml = []
@@ -248,7 +355,25 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         for source, dest in copy_fields:
             copy_fields_xml.append(f'  <copyField source="{source}" dest="{dest}" />')
 
+    # The type of the field Solr writes a child document's path into, only when a mapping has a nested field
+    nest_path_type_xml = ""
+    if NEST_PATH_FIELD in field_defs:
+        nest_path_type_xml = (f'  <!-- Path of a child document: marks a nested field\'s objects, which Solr indexes as documents -->\n'
+                              f'  <fieldType name="{NEST_PATH_FIELD}" class="solr.NestPathField" />\n\n')
+
+    if any(config.get("type") == IGNORED_TYPE for config in field_defs.values()):
+        nest_path_type_xml += (f'  <!-- A field that keeps nothing: the name of a nested field, whose objects are children -->\n'
+                               f'  <fieldType name="{IGNORED_TYPE}" class="solr.StrField" indexed="false" stored="false" '
+                               f'docValues="false" multiValued="true" />\n\n')
+
     # Complete schema XML
+    rptg_xml = ""
+    if any(config["type"] == SHAPE_FIELD_TYPES["rptg"] for config in field_defs.values()):
+        # The geometry is kept in doc values and checked, so the grid is only for speed: the type's own default distErrPct is 0.15.
+        rptg_xml = ('\n  <!-- Spatial: a shape, checked against its stored geometry; needs JTS 1.18.0 or older with Spatial4j 0.8 -->\n'
+                    '  <fieldType name="location_rptg" class="solr.RptWithGeometrySpatialField" spatialContextFactory="JTS" validationRule="repairBuffer0"\n'
+                    '             geo="true" maxDistErr="0.001" distanceUnits="kilometers" />\n')
+
     schema_xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
 <!--
   AUTO-GENERATED SCHEMA (OpenSearch → Solr translation)
@@ -259,7 +384,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
 
   Generated by: solrorbit.conversion.schema
 -->
-<schema name="auto-generated" version="1.6">
+<schema name={quoteattr(name)} version="1.6">
   <!-- Field Types -->
 
   <!-- String: exact match, no tokenization -->
@@ -268,15 +393,16 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
   <!-- Boolean -->
   <fieldType name="boolean" class="solr.BoolField" sortMissingLast="true" />
 
-  <!-- Binary -->
+{nest_path_type_xml}  <!-- Binary -->
   <fieldType name="binary" class="solr.BinaryField" />
 
-  <!-- Point-based numeric types (for range queries, sorting) -->
-  <fieldType name="pint" class="solr.IntPointField" docValues="true" />
-  <fieldType name="plong" class="solr.LongPointField" docValues="true" />
-  <fieldType name="pfloat" class="solr.FloatPointField" docValues="true" />
-  <fieldType name="pdouble" class="solr.DoublePointField" docValues="true" />
-  <fieldType name="pdate" class="solr.DatePointField" docValues="true" />
+  <!-- Point-based numeric types (for range queries, sorting). A document without a value sorts last in both directions, as OpenSearch
+       sorts it by default (missing: _last); without sortMissingLast Solr treats it as 0 and puts it first in an ascending sort -->
+  <fieldType name="pint" class="solr.IntPointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="plong" class="solr.LongPointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pfloat" class="solr.FloatPointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pdouble" class="solr.DoublePointField" sortMissingLast="true" docValues="true" />
+  <fieldType name="pdate" class="solr.DatePointField" sortMissingLast="true" docValues="true" />
 
   <!-- Text: analyzed for full-text search -->
   <fieldType name="text_general" class="solr.TextField" positionIncrementGap="100" multiValued="true">
@@ -296,7 +422,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
   <!-- Spatial: lat/lon point -->
   <fieldType name="location_rpt" class="solr.SpatialRecursivePrefixTreeFieldType"
              geo="true" distErrPct="0.025" maxDistErr="0.001" distanceUnits="kilometers" />
-
+{rptg_xml}
   <!-- Fields -->
 {chr(10).join(fields_xml)}
 

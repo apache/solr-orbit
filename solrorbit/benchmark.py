@@ -289,6 +289,14 @@ def create_arg_parser():
         default=False,
         help="Overwrite an existing converted workload directory."
     )
+    convert_workload_parser.add_argument(
+        "--shape-field-type",
+        choices=["rpt", "rptg"],
+        default="rpt",
+        help="Solr field type of a geo_shape field. rpt (default): the prefix-tree type a geo_point uses; a line or a polygon may "
+             "match slightly more documents than in OpenSearch. rptg: RptWithGeometrySpatialField, exact, but it needs "
+             "jts-core 1.18.0 or older on the server class path with Spatial4j 0.8 (Solr 10)."
+    )
 
     compare_parser = subparsers.add_parser("compare", help="Compare two test_runs")
     compare_parser.add_argument(
@@ -366,7 +374,7 @@ def create_arg_parser():
         default=None)
     download_parser.add_argument(
         "--cluster-config-path",
-        help="Define the path to the cluster-config and plugin configurations to use.")
+        help="Define the path to the cluster-config configurations to use.")
     download_parser.add_argument(
         "--distribution-version",
         type=supported_os_version,
@@ -413,7 +421,7 @@ def create_arg_parser():
         default=None)
     install_parser.add_argument(
         "--cluster-config-path",
-        help="Define the path to the cluster-config and plugin configurations to use.")
+        help="Define the path to the cluster-config configurations to use.")
     install_parser.add_argument(
         "--runtime-jdk",
         type=runtime_jdk,
@@ -445,11 +453,6 @@ def create_arg_parser():
         help="Comma-separated list of Solr modules to enable (sets SOLR_MODULES). "
              "Example: --solr-modules=analytics,extraction",
         default="")
-    install_parser.add_argument(
-        "--plugin-params",
-        help="Define a comma-separated list of key:value pairs that are injected verbatim to all plugins as variables.",
-        default=""
-    )
     install_parser.add_argument(
         "--network-host",
         help="The IP address to bind to and publish",
@@ -530,7 +533,7 @@ def create_arg_parser():
             default="")
         p.add_argument(
             "--cluster-config-path",
-            help="Define the path to the cluster-config and plugin configurations to use.")
+            help="Define the path to the cluster-config configurations to use.")
         p.add_argument(
             "--cluster-config-repository",
             help="Define repository from where solr-orbit will load cluster-configs (default: default).",
@@ -602,11 +605,6 @@ def create_arg_parser():
              "(docker, from-distribution, from-sources). Useful when the default is "
              "already taken (default: 8983).",
         default=None)
-    test_run_parser.add_argument(
-        "--plugin-params",
-        help="Define a comma-separated list of key:value pairs that are injected verbatim to all plugins as variables.",
-        default=""
-    )
     test_run_parser.add_argument(
         "--target-hosts",
         "-t",
@@ -1197,10 +1195,6 @@ def configure_test(arg_parser, args, cfg):
     configure_builder_params(args, cfg)
     cfg.add(config.Scope.applicationOverride, "builder", "runtime.jdk", args.runtime_jdk)
     cfg.add(config.Scope.applicationOverride, "builder", "source.revision", args.revision)
-#     cfg.add(config.Scope.applicationOverride, "builder",
-#     "cluster_config_instance.plugins", opts.csv_to_list(
-#         args.opensearch_plugins))
-    cfg.add(config.Scope.applicationOverride, "builder", "plugin.params", opts.to_dict(args.plugin_params))
     cfg.add(config.Scope.applicationOverride, "builder", "preserve.install", convert.to_bool(args.preserve_install))
     cfg.add(config.Scope.applicationOverride, "builder", "skip.rest.api.check", convert.to_bool(args.skip_rest_api_check))
 
@@ -1244,10 +1238,6 @@ def dispatch_sub_command(arg_parser, args, cfg):
             cfg.add(config.Scope.applicationOverride, "builder", "node.name", args.node_name)
             cfg.add(config.Scope.applicationOverride, "builder", "master.nodes", opts.csv_to_list(args.master_nodes))
             cfg.add(config.Scope.applicationOverride, "builder", "seed.hosts", opts.csv_to_list(args.seed_hosts))
-#             cfg.add(config.Scope.applicationOverride, "builder",
-#             "cluster_config.plugins", opts.csv_to_list(
-#                 args.opensearch_plugins))
-            cfg.add(config.Scope.applicationOverride, "builder", "plugin.params", opts.to_dict(args.plugin_params))
             configure_builder_params(args, cfg)
             builder.install(cfg)
         elif sub_command == "start":
@@ -1329,7 +1319,7 @@ def dispatch_sub_command(arg_parser, args, cfg):
                 return True
 
             console.info(f"Converting workload: {source_dir} → {output_dir}")
-            result = workload_converter.convert_opensearch_workload(source_dir, output_dir)
+            result = workload_converter.convert_opensearch_workload(source_dir, output_dir, shape_field_type=args.shape_field_type)
 
             console.println(f"\nConversion complete: {result['output_dir']}")
             if result["skipped"]:
