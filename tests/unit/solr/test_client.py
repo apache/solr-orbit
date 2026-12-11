@@ -43,6 +43,53 @@ def _make_response(status_code=200, json_data=None, text="", headers=None):
     return resp
 
 
+class TestSolrAdminClientRawRequestTimeout(unittest.TestCase):
+    def _sent_timeout(self, **kwargs):
+        client = SolrAdminClient("localhost", timeout=30)
+        client._session = MagicMock()
+        client.raw_request("POST", "/solr/c/stream", **kwargs)
+        return client._session.request.call_args.kwargs["timeout"]
+
+    def test_the_timeout_of_the_client_is_used_when_the_request_names_none(self):
+        self.assertEqual(30, self._sent_timeout())
+
+    def test_a_request_can_wait_longer_than_the_client_does(self):
+        self.assertEqual(1800, self._sent_timeout(timeout=1800))
+
+
+class TestOptimizeTimeout(unittest.TestCase):
+    def _client(self):
+        from unittest.mock import patch
+        from solrorbit.client import SolrClient
+        client = SolrClient.__new__(SolrClient)
+        client._pysolr_clients = {}
+        solr = MagicMock()
+        solr.timeout = 30
+        seen = []
+        solr.optimize.side_effect = lambda **kw: seen.append(solr.timeout)
+        patch.object(SolrClient, "_get_pysolr", return_value=solr).start()
+        self.addCleanup(patch.stopall)
+        return client, solr, seen
+
+    def test_the_merge_may_take_longer_than_the_client_waits_and_the_client_goes_back_to_its_own(self):
+        client, solr, seen = self._client()
+        client.optimize("c", timeout=7200)
+        self.assertEqual([7200], seen)
+        self.assertEqual(30, solr.timeout)
+
+    def test_the_timeout_is_given_back_when_the_merge_fails(self):
+        client, solr, _ = self._client()
+        solr.optimize.side_effect = RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            client.optimize("c", timeout=7200)
+        self.assertEqual(30, solr.timeout)
+
+    def test_without_a_timeout_the_client_keeps_its_own(self):
+        client, _solr, seen = self._client()
+        client.optimize("c")
+        self.assertEqual([30], seen)
+
+
 class TestSolrAdminClientGetVersion(unittest.TestCase):
     def _make_client_with_mock_session(self):
         client = SolrAdminClient("localhost")
