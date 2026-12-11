@@ -1295,51 +1295,19 @@ class GlobalStatsCalculator:
                             {name: self.single_latency(task_name, op_type, metric_name=name) for name in profile_metrics}
                         )
 
-        self.logger.debug("Gathering indexing metrics.")
-        result.total_time = self.sum("indexing_total_time")
-        result.total_time_per_shard = self.shard_stats("indexing_total_time")
-        result.indexing_throttle_time = self.sum("indexing_throttle_time")
-        result.indexing_throttle_time_per_shard = self.shard_stats("indexing_throttle_time")
-        result.merge_time = self.sum("merges_total_time")
-        result.merge_time_per_shard = self.shard_stats("merges_total_time")
-        result.merge_count = self.sum("merges_total_count")
-        result.refresh_time = self.sum("refresh_total_time")
-        result.refresh_time_per_shard = self.shard_stats("refresh_total_time")
-        result.refresh_count = self.sum("refresh_total_count")
-        result.flush_time = self.sum("flush_total_time")
-        result.flush_time_per_shard = self.shard_stats("flush_total_time")
-        result.flush_count = self.sum("flush_total_count")
-        result.merge_throttle_time = self.sum("merges_total_throttled_time")
-        result.merge_throttle_time_per_shard = self.shard_stats("merges_total_throttled_time")
-
-        self.logger.debug("Gathering ML max processing times.")
-        result.ml_processing_time = self.ml_processing_time_stats()
-
-        self.logger.debug("Gathering garbage collection metrics.")
-        result.young_gc_time = self.sum("node_total_young_gen_gc_time")
-        result.young_gc_count = self.sum("node_total_young_gen_gc_count")
-        result.old_gc_time = self.sum("node_total_old_gen_gc_time")
-        result.old_gc_count = self.sum("node_total_old_gen_gc_count")
-
-        self.logger.debug("Gathering segment memory metrics.")
-        result.memory_segments = self.median("segments_memory_in_bytes")
-        result.memory_doc_values = self.median("segments_doc_values_memory_in_bytes")
-        result.memory_terms = self.median("segments_terms_memory_in_bytes")
-        result.memory_norms = self.median("segments_norms_memory_in_bytes")
-        result.memory_points = self.median("segments_points_memory_in_bytes")
-        result.memory_stored_fields = self.median("segments_stored_fields_memory_in_bytes")
-        result.store_size = self.sum("store_size_in_bytes")
-        result.translog_size = self.sum("translog_size_in_bytes")
-
-        # convert to int, fraction counts are senseless
-        median_segment_count = self.median("segments_count")
-        result.segment_count = int(median_segment_count) if median_segment_count is not None else median_segment_count
-
-        self.logger.debug("Gathering transform processing times.")
-        result.total_transform_processing_times = self.total_transform_metric("total_transform_processing_time")
-        result.total_transform_index_times = self.total_transform_metric("total_transform_index_time")
-        result.total_transform_search_times = self.total_transform_metric("total_transform_search_time")
-        result.total_transform_throughput = self.total_transform_metric("total_transform_throughput")
+        self.logger.debug("Gathering Solr node and index metrics.")
+        collections = self._workload_collection_names()
+        result.heap_used_median = self.median("jvm_heap_used_bytes")
+        result.heap_used_max = self.max("jvm_heap_used_bytes")
+        result.young_gc_time = self.counter_increase("jvm_gc_young_time_ms")
+        result.young_gc_count = self.counter_increase("jvm_gc_young_count")
+        result.old_gc_time = self.counter_increase("jvm_gc_old_time_ms")
+        result.old_gc_count = self.counter_increase("jvm_gc_old_count")
+        result.store_size = self.last_per_collection("index_size_bytes", collections)
+        result.translog_size = self.last_per_collection("tlog_size_bytes", collections)
+        result.segment_count = self.last_per_collection("segment_count", collections)
+        result.num_docs = self.last_per_collection("num_docs", collections)
+        result.num_deleted_docs = self.last_per_collection("num_deleted_docs", collections)
 
         return result
 
@@ -1399,48 +1367,39 @@ class GlobalStatsCalculator:
                 result[encode_float_key(k)] = v
         return result
 
-    def shard_stats(self, metric_name):
-        values = self.store.get_raw(metric_name, mapper=lambda doc: doc["per-shard"])
-        unit = self.store.get_unit(metric_name)
-        if values:
-            flat_values = [w for v in values for w in v]
-            return {
-                "min": min(flat_values),
-                "median": statistics.median(flat_values),
-                "max": max(flat_values),
-                "unit": unit
-            }
-        else:
-            return {}
+    def max(self, metric_name):
+        values = self.store.get(metric_name)
+        return max(values) if values else None
 
-    def ml_processing_time_stats(self):
-        values = self.store.get_raw("ml_processing_time")
-        result = []
-        if values:
-            for v in values:
-                result.append({
-                    "job": v["job"],
-                    "min": v["min"],
-                    "mean": v["mean"],
-                    "median": v["median"],
-                    "max": v["max"],
-                    "unit": v["unit"]
-                })
-        return result
+    def counter_increase(self, metric_name):
+        """
+        How much a counter that Solr reports since the start of its process grew while the benchmark ran.
 
-    def total_transform_metric(self, metric_name):
-        values = self.store.get_raw(metric_name)
-        result = []
-        if values:
-            for v in values:
-                transform_id = v.get("meta", {}).get("transform_id")
-                if transform_id is not None:
-                    result.append({
-                        "id": transform_id,
-                        "mean": v["value"],
-                        "unit": v["unit"]
-                    })
-        return result
+        A value below its predecessor is a restart of the counter (a collection that was deleted and created again),
+        so the whole new value counts as growth. None when fewer than two samples were taken.
+        """
+        values = self.store.get(metric_name)
+        if not values or len(values) < 2:
+            return None
+        increase = 0
+        for previous, current in zip(values, values[1:]):
+            increase += current - previous if current >= previous else current
+        return increase
+
+    def last_per_collection(self, metric_name, collections):
+        """
+        The last sample of each collection, summed. Only the collections of the workload when it names any,
+        because the node also reports collections that this benchmark did not touch.
+        """
+        samples = self.store.get_raw(metric_name, mapper=lambda doc: (doc.get("meta", {}).get("collection"), doc["value"]))
+        last = {}
+        for collection, value in samples:
+            if collection is not None and (not collections or collection in collections):
+                last[collection] = value
+        return sum(last.values()) if last else None
+
+    def _workload_collection_names(self):
+        return {c.name for c in getattr(self.workload, "collections", None) or []}
 
     def error_rate(self, task_name, operation_type):
         return self.store.get_error_rate(task=task_name, operation_type=operation_type, sample_type=SampleType.Normal)
@@ -1491,42 +1450,19 @@ class GlobalStats:
         self.op_metrics = self.v(d, "op_metrics", default=[])
         self.correctness_metrics = self.v(d, "correctness_metrics", default=[])
         self.profile_metrics = self.v(d, "profile_metrics", default=[])
-        self.total_time = self.v(d, "total_time")
-        self.total_time_per_shard = self.v(d, "total_time_per_shard", default={})
-        self.indexing_throttle_time = self.v(d, "indexing_throttle_time")
-        self.indexing_throttle_time_per_shard = self.v(d, "indexing_throttle_time_per_shard", default={})
-        self.merge_time = self.v(d, "merge_time")
-        self.merge_time_per_shard = self.v(d, "merge_time_per_shard", default={})
-        self.merge_count = self.v(d, "merge_count")
-        self.refresh_time = self.v(d, "refresh_time")
-        self.refresh_time_per_shard = self.v(d, "refresh_time_per_shard", default={})
-        self.refresh_count = self.v(d, "refresh_count")
-        self.flush_time = self.v(d, "flush_time")
-        self.flush_time_per_shard = self.v(d, "flush_time_per_shard", default={})
-        self.flush_count = self.v(d, "flush_count")
-        self.merge_throttle_time = self.v(d, "merge_throttle_time")
-        self.merge_throttle_time_per_shard = self.v(d, "merge_throttle_time_per_shard", default={})
-        self.ml_processing_time = self.v(d, "ml_processing_time", default=[])
+        self.heap_used_median = self.v(d, "heap_used_median")
+        self.heap_used_max = self.v(d, "heap_used_max")
 
         self.young_gc_time = self.v(d, "young_gc_time")
         self.young_gc_count = self.v(d, "young_gc_count")
         self.old_gc_time = self.v(d, "old_gc_time")
         self.old_gc_count = self.v(d, "old_gc_count")
 
-        self.memory_segments = self.v(d, "memory_segments")
-        self.memory_doc_values = self.v(d, "memory_doc_values")
-        self.memory_terms = self.v(d, "memory_terms")
-        self.memory_norms = self.v(d, "memory_norms")
-        self.memory_points = self.v(d, "memory_points")
-        self.memory_stored_fields = self.v(d, "memory_stored_fields")
+        self.num_docs = self.v(d, "num_docs")
+        self.num_deleted_docs = self.v(d, "num_deleted_docs")
         self.store_size = self.v(d, "store_size")
         self.translog_size = self.v(d, "translog_size")
         self.segment_count = self.v(d, "segment_count")
-
-        self.total_transform_search_times = self.v(d, "total_transform_search_times")
-        self.total_transform_index_times = self.v(d, "total_transform_index_times")
-        self.total_transform_processing_times = self.v(d, "total_transform_processing_times")
-        self.total_transform_throughput = self.v(d, "total_transform_throughput")
 
     def as_dict(self):
         return self.__dict__
@@ -1564,18 +1500,6 @@ class GlobalStats:
                         all_results.append(op_metrics(item, "error_rate", single_value=True))
                     if "duration" in item:
                         all_results.append(op_metrics(item, "duration", single_value=True))
-            elif metric == "ml_processing_time":
-                for item in value:
-                    all_results.append({
-                        "job": item["job"],
-                        "name": "ml_processing_time",
-                        "value": {
-                            "min": item["min"],
-                            "mean": item["mean"],
-                            "median": item["median"],
-                            "max": item["max"]
-                        }
-                    })
             elif metric == "correctness_metrics":
                 for item in value:
                     for knn_metric in ["recall@k", "recall@1"]:
@@ -1596,18 +1520,6 @@ class GlobalStats:
                                 "name": metric_name,
                                 "value": item[metric_name]
                             })
-            elif metric.startswith("total_transform_") and value is not None:
-                for item in value:
-                    all_results.append({
-                        "id": item["id"],
-                        "name": metric,
-                        "value": {
-                            "single": item["mean"]
-                        }
-                    })
-            elif metric.endswith("_time_per_shard"):
-                if value:
-                    all_results.append({"name": metric, "value": value})
             elif value is not None:
                 result = {
                     "name": metric,

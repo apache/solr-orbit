@@ -1,0 +1,105 @@
+jvm_buffer_memory_used_bytes{jvm_buffer_pool_name="direct",} 2514949.0
+jvm_buffer_memory_used_bytes{jvm_buffer_pool_name="mapped",} 978512.0
+jvm_buffer_memory_used_bytes{jvm_buffer_pool_name="mapped - 'non-volatile memory'",} 0.0
+jvm_gc_duration_seconds_count{jvm_gc_action="end of concurrent GC pause",jvm_gc_name="G1 Concurrent GC",} 3126
+jvm_gc_duration_seconds_sum{jvm_gc_action="end of concurrent GC pause",jvm_gc_name="G1 Concurrent GC",} 10.95999999999994
+jvm_gc_duration_seconds_count{jvm_gc_action="end of major GC",jvm_gc_name="G1 Old Generation",} 55
+jvm_gc_duration_seconds_sum{jvm_gc_action="end of major GC",jvm_gc_name="G1 Old Generation",} 2.9410000000000003
+jvm_gc_duration_seconds_count{jvm_gc_action="end of minor GC",jvm_gc_name="G1 Young Generation",} 6237
+jvm_gc_duration_seconds_sum{jvm_gc_action="end of minor GC",jvm_gc_name="G1 Young Generation",} 29.399000000000513
+jvm_memory_limit_bytes{jvm_memory_pool_name="CodeHeap 'non-nmethods'",jvm_memory_type="non_heap",} 5840896.0
+jvm_memory_limit_bytes{jvm_memory_pool_name="CodeHeap 'non-profiled nmethods'",jvm_memory_type="non_heap",} 1.22912768E8
+jvm_memory_limit_bytes{jvm_memory_pool_name="CodeHeap 'profiled nmethods'",jvm_memory_type="non_heap",} 1.22912768E8
+jvm_memory_limit_bytes{jvm_memory_pool_name="Compressed Class Space",jvm_memory_type="non_heap",} 1.073741824E9
+jvm_memory_limit_bytes{jvm_memory_pool_name="G1 Old Gen",jvm_memory_type="heap",} 5.36870912E8
+jvm_memory_used_bytes{jvm_memory_pool_name="CodeHeap 'non-nmethods'",jvm_memory_type="non_heap",} 1862272.0
+jvm_memory_used_bytes{jvm_memory_pool_name="CodeHeap 'non-profiled nmethods'",jvm_memory_type="non_heap",} 2.3914496E7
+jvm_memory_used_bytes{jvm_memory_pool_name="CodeHeap 'profiled nmethods'",jvm_memory_type="non_heap",} 1.907456E7
+jvm_memory_used_bytes{jvm_memory_pool_name="Compressed Class Space",jvm_memory_type="non_heap",} 1.1399552E7
+jvm_memory_used_bytes{jvm_memory_pool_name="G1 Eden Space",jvm_memory_type="heap",} 2.50609664E8
+jvm_memory_used_bytes{jvm_memory_pool_name="G1 Old Gen",jvm_memory_type="heap",} 1.24659608E8
+jvm_memory_used_bytes{jvm_memory_pool_name="G1 Survivor Space",jvm_memory_type="heap",} 7157552.0
+jvm_memory_used_bytes{jvm_memory_pool_name="Metaspace",jvm_memory_type="non_heap",} 9.836908E7
+jvm_thread_count{jvm_thread_daemon="false",jvm_thread_state="runnable",} 17.0
+jvm_thread_count{jvm_thread_daemon="false",jvm_thread_state="timed_waiting",} 13.0
+jvm_thread_count{jvm_thread_daemon="false",jvm_thread_state="waiting",} 12.0
+jvm_thread_count{jvm_thread_daemon="true",jvm_thread_state="runnable",} 9.0
+jvm_thread_count{jvm_thread_daemon="true",jvm_thread_state="timed_waiting",} 11.0
+jvm_thread_count{jvm_thread_daemon="true",jvm_thread_state="waiting",} 31.0
+solr_core_index_size_megabytes{category="CORE",collection="geonames",core="geonames_shard1_replica_n1",replica_type="NRT",shard="shard1"} 0.5033702850341797
+solr_core_index_size_megabytes{category="CORE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",replica_type="NRT",shard="shard1"} 0.5013933181762695
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="documentCache",replica_type="NRT",result="hit",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="documentCache",replica_type="NRT",result="miss",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="fieldValueCache",replica_type="NRT",result="hit",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="fieldValueCache",replica_type="NRT",result="miss",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="filterCache",replica_type="NRT",result="hit",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="filterCache",replica_type="NRT",result="miss",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="queryResultCache",replica_type="NRT",result="hit",shard="shard1"} 1.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="queryResultCache",replica_type="NRT",result="miss",shard="shard1"} 1.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="documentCache",replica_type="NRT",result="hit",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="documentCache",replica_type="NRT",result="miss",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="fieldValueCache",replica_type="NRT",result="hit",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="fieldValueCache",replica_type="NRT",result="miss",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="filterCache",replica_type="NRT",result="hit",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="filterCache",replica_type="NRT",result="miss",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="queryResultCache",replica_type="NRT",result="hit",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_lookups_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="queryResultCache",replica_type="NRT",result="miss",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="documentCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="documentCache",ops="inserts",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="fieldValueCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="fieldValueCache",ops="inserts",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="filterCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="filterCache",ops="inserts",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="queryResultCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="queryResultCache",ops="inserts",replica_type="NRT",shard="shard1"} 1.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="documentCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="documentCache",ops="inserts",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="fieldValueCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="fieldValueCache",ops="inserts",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="filterCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="filterCache",ops="inserts",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="queryResultCache",ops="evictions",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ops_total{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="queryResultCache",ops="inserts",replica_type="NRT",shard="shard1"} 0.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="documentCache",replica_type="NRT",shard="shard1"} 440.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="fieldValueCache",replica_type="NRT",shard="shard1"} 448.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="filterCache",replica_type="NRT",shard="shard1"} 440.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="geonames",core="geonames_shard1_replica_n1",name="queryResultCache",replica_type="NRT",shard="shard1"} 1656.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="documentCache",replica_type="NRT",shard="shard1"} 440.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="fieldValueCache",replica_type="NRT",shard="shard1"} 448.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="filterCache",replica_type="NRT",shard="shard1"} 440.0
+solr_core_indexsearcher_cache_ram_used_bytes{category="CACHE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",name="queryResultCache",replica_type="NRT",shard="shard1"} 440.0
+solr_core_indexsearcher_index_num_docs{category="SEARCHER",collection="geonames",core="geonames_shard1_replica_n1",replica_type="NRT",shard="shard1"} 1000.0
+solr_core_indexsearcher_index_num_docs{category="SEARCHER",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",replica_type="NRT",shard="shard1"} 1000.0
+solr_core_indexwriter_flushes_total{category="INDEX",collection="geonames",core="geonames_shard1_replica_n1",replica_type="NRT",shard="shard1"} 9.0
+solr_core_indexwriter_flushes_total{category="INDEX",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",replica_type="NRT",shard="shard1"} 10.0
+solr_core_requests_total{category="QUERY",collection="geonames",core="geonames_shard1_replica_n1",handler="/select",internal="false",replica_type="NRT",shard="shard1"} 2.0
+solr_core_requests_total{category="ADMIN",collection="geonames",core="geonames_shard1_replica_n1",handler="/admin/luke",replica_type="NRT",shard="shard1"} 380.0
+solr_core_requests_total{category="ADMIN",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",handler="/admin/luke",replica_type="NRT",shard="shard1"} 104.0
+solr_core_requests_total{category="UPDATE",collection="geonames",core="geonames_shard1_replica_n1",handler="/update",replica_type="NRT",shard="shard1"} 10.0
+solr_core_requests_total{category="UPDATE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",handler="/update",replica_type="NRT",shard="shard1"} 10.0
+solr_core_requests_times_milliseconds_count{category="QUERY",collection="geonames",core="geonames_shard1_replica_n1",handler="/select",internal="false",replica_type="NRT",shard="shard1"} 2
+solr_core_requests_times_milliseconds_sum{category="QUERY",collection="geonames",core="geonames_shard1_replica_n1",handler="/select",internal="false",replica_type="NRT",shard="shard1"} 0.0
+solr_core_requests_times_milliseconds_count{category="ADMIN",collection="geonames",core="geonames_shard1_replica_n1",handler="/admin/luke",replica_type="NRT",shard="shard1"} 380
+solr_core_requests_times_milliseconds_sum{category="ADMIN",collection="geonames",core="geonames_shard1_replica_n1",handler="/admin/luke",replica_type="NRT",shard="shard1"} 676.0
+solr_core_requests_times_milliseconds_count{category="ADMIN",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",handler="/admin/luke",replica_type="NRT",shard="shard1"} 104
+solr_core_requests_times_milliseconds_sum{category="ADMIN",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",handler="/admin/luke",replica_type="NRT",shard="shard1"} 23.0
+solr_core_requests_times_milliseconds_count{category="UPDATE",collection="geonames",core="geonames_shard1_replica_n1",handler="/update",replica_type="NRT",shard="shard1"} 10
+solr_core_requests_times_milliseconds_sum{category="UPDATE",collection="geonames",core="geonames_shard1_replica_n1",handler="/update",replica_type="NRT",shard="shard1"} 218.0
+solr_core_requests_times_milliseconds_count{category="UPDATE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",handler="/update",replica_type="NRT",shard="shard1"} 10
+solr_core_requests_times_milliseconds_sum{category="UPDATE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",handler="/update",replica_type="NRT",shard="shard1"} 184.0
+solr_core_segments{category="CORE",collection="geonames",core="geonames_shard1_replica_n1",replica_type="NRT",shard="shard1"} 3.0
+solr_core_segments{category="CORE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",replica_type="NRT",shard="shard1"} 4.0
+solr_core_update_cumulative_ops{category="UPDATE",collection="geonames",core="geonames_shard1_replica_n1",ops="adds",replica_type="NRT",shard="shard1"} 1000.0
+solr_core_update_cumulative_ops{category="UPDATE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",ops="adds",replica_type="NRT",shard="shard1"} 1000.0
+solr_core_update_docs_pending_commit{category="UPDATE",collection="geonames",core="geonames_shard1_replica_n1",ops="docs_pending",replica_type="NRT",shard="shard1"} 0.0
+solr_core_update_docs_pending_commit{category="UPDATE",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",ops="docs_pending",replica_type="NRT",shard="shard1"} 0.0
+solr_core_update_log_size_remaining_bytes{category="TLOG",collection="geonames",core="geonames_shard1_replica_n1",replica_type="NRT",shard="shard1"} 200945.0
+solr_core_update_log_size_remaining_bytes{category="TLOG",collection="nyc_taxis",core="nyc_taxis_shard1_replica_n1",replica_type="NRT",shard="shard1"} 292933.0
+solr_node_requests_errors_total{category="ADMIN",handler="/admin/collections",source="client"} 11.0
+solr_node_requests_errors_total{category="ADMIN",handler="/admin/configs",source="client"} 5.0
+solr_node_requests_errors_total{category="ADMIN",handler="/admin/metrics",source="client"} 1.0
+solr_node_requests_times_milliseconds_count{category="ADMIN",handler="/admin/collections",} 70702
+solr_node_requests_times_milliseconds_count{category="ADMIN",handler="/admin/configs",} 881
+solr_node_requests_times_milliseconds_count{category="ADMIN",handler="/admin/cores",} 876
+solr_node_requests_times_milliseconds_count{category="ADMIN",handler="/admin/info",} 50262
+solr_node_requests_times_milliseconds_count{category="ADMIN",handler="/admin/metrics",} 249151
