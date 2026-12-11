@@ -21,6 +21,7 @@ solr-orbit convert-workload \
 | `--workload-path` | Path to the source OpenSearch Benchmark workload directory |
 | `--output-path` | Destination directory for the converted workload |
 | `--force` | Overwrite the output directory if it already exists |
+| `--shape-field-type` | `rpt` (default) or `rptg`: the Solr type of a `geo_shape` field. `rpt` is the prefix-tree type a `geo_point` uses; a line or a polygon can match a few documents that OpenSearch does not. `rptg` (`RptWithGeometrySpatialField`) checks the stored geometry and matched the same documents as OpenSearch; it needs `jts-core` 1.18.0 or older on the server class path with Spatial4j 0.8, the version Solr 10 ships |
 
 ## Output
 
