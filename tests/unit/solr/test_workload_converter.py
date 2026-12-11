@@ -1735,6 +1735,25 @@ class TestSnapshotBranch(unittest.TestCase):
         self.assertEqual(4, len(skipped))
         self.assertTrue(all(wc._excluded_operations[n].startswith("snapshots need a repository") for n in skipped))
 
+    def test_converted_md_gives_each_reason_once_with_the_operations_it_covers(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._excluded_operations.clear()
+        wc._skip_reasons.clear()
+        skipped = []
+        for name in ("a", "b", "c", "d"):
+            _convert_operation({"name": name, "operation-type": "create-data-stream"}, [], skipped, "", "")
+        for _ in range(2):
+            _convert_operation({"operation-type": "delete-data-stream"}, [], skipped, "", "")
+        _convert_operation({"name": "x", "operation-type": "create-snapshot"}, [], skipped, "", "")
+        out = tempfile.mkdtemp()
+        wc._write_converted_marker(out, "src", skipped, [])
+        with open(os.path.join(out, "CONVERTED.md")) as f:
+            why = f.read().split("### Why they were left out")[1]
+        self.assertEqual(1, why.count("operation type 'create-data-stream' has no Solr counterpart"))
+        self.assertIn("`a`, `b`, `c` and 1 more", why)
+        self.assertIn("operation type 'delete-data-stream' has no Solr counterpart: `delete-data-stream`\n", why)
+        self.assertIn("snapshots need a repository", why)
+
     def test_an_operations_file_left_empty_is_deleted_and_one_with_operations_is_kept(self):
         from solrorbit.conversion import workload_converter as wc
         out = tempfile.mkdtemp()
