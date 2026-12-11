@@ -60,6 +60,7 @@ import os
 import tempfile
 import shutil
 from typing import Dict, Any, Optional
+from xml.sax.saxutils import quoteattr
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,9 @@ OPENSEARCH_TO_SOLR_TYPES = {
     # String types
     "keyword": "string",            # Exact match, no analysis
     "text": "text_general",         # Analyzed text
+    # match_only_text is analysed text like text, kept without the data scoring needs; as a string the
+    # whole value would be one term and a search for a word in it would find nothing
+    "match_only_text": "text_general",
 
     # Other types
     "boolean": "boolean",
@@ -91,12 +95,22 @@ OPENSEARCH_TO_SOLR_TYPES = {
 }
 
 
-def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, Dict[str, Any]], list[tuple[str, str]]]:
+def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str = "",
+                                 multi_valued=()) -> tuple[Dict[str, Dict[str, Any]], list[tuple[str, str]]]:
     """
     Translate OpenSearch field mappings to Solr field definitions.
 
+    An object (an entry with its own ``properties``) is not a field: its leaves are, named by their path with
+    underscores (``aws`` > ``cloudwatch`` > ``log_stream`` is ``aws_cloudwatch_log_stream``), as a document flattened
+    the same way names them. An object with no ``properties`` takes any sub-field in OpenSearch; Solr needs a
+    declaration, so one dynamic field (``host_*``) stands for it.
+
     Args:
         properties: The "properties" dict from OpenSearch index.json mappings
+        _path_prefix: The path of the object being translated, for the recursion
+        multi_valued: Names (flattened, as they appear in the schema) of fields whose documents carry arrays. A mapping
+            never says so, since every OpenSearch field may hold several values; Solr refuses a second value in a
+            field that is not ``multiValued``, and cannot sort on one that is, so only a named field is declared.
 
     Returns:
         Tuple of (field_defs, copy_fields) where:
@@ -111,6 +125,18 @@ def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, 
 
     for field_name, field_config in properties.items():
         os_type = field_config.get("type")
+        field_name = f"{_path_prefix}{str(field_name).replace('.', '_')}"
+
+        if os_type in ("object", None) and isinstance(field_config.get("properties"), dict):
+            leaf_fields, leaf_copies = translate_opensearch_mapping(field_config["properties"], f"{field_name}_", multi_valued)
+            solr_fields.update(leaf_fields)
+            copy_fields.extend(leaf_copies)
+            continue
+
+        if os_type == "object":
+            solr_fields[f"{field_name}_*"] = {"type": "string", "indexed": True, "stored": True, "docValues": True,
+                                              "dynamic": True}
+            continue
 
         if not os_type:
             logger.warning(f"Field '{field_name}' has no type, skipping")
@@ -146,6 +172,9 @@ def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, 
                     f"Field '{field_name}' has custom date format '{os_format}'. "
                     f"Solr will use ISO8601 format. Manual schema adjustment may be needed."
                 )
+
+        if field_name in multi_valued:
+            solr_field["multiValued"] = True
 
         solr_fields[field_name] = solr_field
 
@@ -190,7 +219,8 @@ def translate_opensearch_mapping(properties: Dict[str, Any]) -> tuple[Dict[str, 
 
 def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
                         copy_fields: Optional[list[tuple[str, str]]] = None,
-                        unique_key: str = "id") -> str:
+                        unique_key: str = "id",
+                        name: str = "auto-generated") -> str:
     """
     Generate a Solr schema.xml from field definitions.
 
@@ -198,6 +228,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         field_defs: Field definitions from translate_opensearch_mapping()
         copy_fields: List of (source, dest) tuples for copyField directives
         unique_key: Name of the unique key field (default: "id")
+        name: Name of the schema (the collection's name, as a hand-written schema names it)
 
     Returns:
         Complete schema.xml content as string
@@ -238,7 +269,11 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         if doc_values is not None:
             attrs.append(f'docValues="{str(doc_values).lower()}"')
 
-        fields_xml.append(f'  <field {" ".join(attrs)} />')
+        if field_config.get("multiValued"):
+            attrs.append('multiValued="true"')
+
+        element = "dynamicField" if field_config.get("dynamic") else "field"
+        fields_xml.append(f'  <{element} {" ".join(attrs)} />')
 
     # Build copyField directives XML
     copy_fields_xml = []
@@ -259,7 +294,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
 
   Generated by: solrorbit.conversion.schema
 -->
-<schema name="auto-generated" version="1.6">
+<schema name={quoteattr(name)} version="1.6">
   <!-- Field Types -->
 
   <!-- String: exact match, no tokenization -->
