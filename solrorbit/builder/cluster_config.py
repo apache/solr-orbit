@@ -74,7 +74,7 @@ def load_cluster_config(repo, name, cluster_config_params=None):
     all_cluster_config_vars = {}
 
     for n in name:
-        descriptor = ClusterConfigInstanceLoader(repo).load_cluster_config(n, cluster_config_params)
+        descriptor = ClusterConfigInstanceLoader(repo).load_cluster_config(n)
         for p in descriptor.config_paths:
             if p not in all_config_paths:
                 all_config_paths.append(p)
@@ -88,14 +88,21 @@ def load_cluster_config(repo, name, cluster_config_params=None):
                     raise exceptions.SystemSetupError(
                         "Invalid cluster_config: {}. Multiple bootstrap hooks are forbidden.".format(name))
         all_config_base_vars.update(descriptor.config_base_variables)
-        all_cluster_config_vars.update(descriptor.variables)
+        variables_of_this_config = dict(descriptor.variables)
+        # JVM flags of several mixins add up (ea + fp); every other variable is overridden by the later config
+        if "solr_opts" in variables_of_this_config and "solr_opts" in all_cluster_config_vars:
+            variables_of_this_config["solr_opts"] = all_cluster_config_vars["solr_opts"] + " " + variables_of_this_config["solr_opts"]
+        all_cluster_config_vars.update(variables_of_this_config)
 
     if len(all_config_paths) == 0:
-        raise exceptions.SystemSetupError("At least one config base is required for cluster_config {}".format(name))
+        raise exceptions.SystemSetupError("At least one config base is required for cluster_config {}; name a base such as 'defaults' before the presets".format(name))
     variables = {}
     # cluster_config variables *always* take precedence over config base variables
     variables.update(all_config_base_vars)
     variables.update(all_cluster_config_vars)
+    # the user's parameters win over everything, once: applied to every config they would be added once per config
+    if cluster_config_params:
+        variables.update(cluster_config_params)
 
     return ClusterConfigInstance(name, root_path, all_config_paths, variables=variables)
 
@@ -240,6 +247,10 @@ class ClusterConfigInstanceDescriptor:
         return isinstance(other, type(self)) and self.name == other.name
 
 
+# variable of a cluster config (an .ini file) -> environment variable of bin/solr
+SOLR_ENV_VARIABLES = {"heap_size": "SOLR_HEAP", "gc_tune": "GC_TUNE", "solr_opts": "SOLR_OPTS"}
+
+
 class ClusterConfigInstance:
     # name of the initial Python file to load for cluster_configs.
     entry_point = "config"
@@ -267,6 +278,11 @@ class ClusterConfigInstance:
         self.flavor = flavor
         self.config_paths = config_paths
         self.variables = variables
+
+    def solr_env(self):
+        """The environment variables bin/solr reads that this cluster config sets: heap, GC tuning and extra JVM options."""
+        # strings, since they go into the environment of a process: heap_size:512 is read as the number 512
+        return {env_key: str(self.variables[ini_key]) for ini_key, env_key in SOLR_ENV_VARIABLES.items() if ini_key in self.variables}
 
     def mandatory_var(self, name):
         try:

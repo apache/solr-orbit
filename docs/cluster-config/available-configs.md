@@ -161,7 +161,7 @@ Mixin that enables Java assertions (`-ea`). Useful for debugging workload runs.
 
 **Usage:**
 ```bash
-solr-orbit run --cluster-config ea ...
+solr-orbit run --cluster-config 4gheap,ea ...
 ```
 
 ---
@@ -172,7 +172,7 @@ Mixin that preserves JVM frame pointers. Required for accurate async-profiler CP
 
 **Usage:**
 ```bash
-solr-orbit run --cluster-config fp ...
+solr-orbit run --cluster-config 4gheap,fp ...
 ```
 
 ---
@@ -183,7 +183,7 @@ Mixin that enables more accurate CPU profiling by recording non-safepoint debug 
 
 **Usage:**
 ```bash
-solr-orbit run --cluster-config debug-non-safepoints ...
+solr-orbit run --cluster-config 4gheap,debug-non-safepoints ...
 ```
 
 ---

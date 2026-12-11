@@ -268,12 +268,9 @@ class SolrProvisioner:
         """Build subprocess environment with Solr env vars from cluster_config and telemetry devices."""
         env = os.environ.copy()
         if self.cluster_config:
-            vars_ = self.cluster_config.variables
-            mapping = {"heap_size": "SOLR_HEAP", "gc_tune": "GC_TUNE", "solr_opts": "SOLR_OPTS"}
-            for ini_key, env_key in mapping.items():
-                if ini_key in vars_:
-                    env[env_key] = vars_[ini_key]
-                    logger.info("Applying cluster_config: %s=%s", env_key, vars_[ini_key])
+            for env_key, value in self.cluster_config.solr_env().items():
+                env[env_key] = value
+                logger.info("Applying cluster_config: %s=%s", env_key, value)
         if self.solr_modules:
             env["SOLR_MODULES"] = self.solr_modules
             logger.info("Applying SOLR_MODULES=%s", self.solr_modules)
@@ -427,15 +424,12 @@ class SolrDockerLauncher:
         flags = []
         solr_opts = ""
         if self.cluster_config:
-            vars_ = self.cluster_config.variables
-            mapping = {"heap_size": "SOLR_HEAP", "gc_tune": "GC_TUNE", "solr_opts": "SOLR_OPTS"}
-            for ini_key, env_key in mapping.items():
-                if ini_key in vars_:
-                    if env_key == "SOLR_OPTS":
-                        solr_opts = vars_[ini_key]
-                    else:
-                        flags += ["-e", f"{env_key}={vars_[ini_key]}"]
-                    logger.info("Applying cluster_config: %s=%s", env_key, vars_[ini_key])
+            for env_key, value in self.cluster_config.solr_env().items():
+                if env_key == "SOLR_OPTS":
+                    solr_opts = value
+                else:
+                    flags += ["-e", f"{env_key}={value}"]
+                logger.info("Applying cluster_config: %s=%s", env_key, value)
         if self.solr_modules:
             flags += ["-e", f"SOLR_MODULES={self.solr_modules}"]
             logger.info("Applying SOLR_MODULES=%s", self.solr_modules)
