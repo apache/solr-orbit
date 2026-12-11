@@ -169,6 +169,11 @@ class ParamSource:
         :param workload:  The current workload definition
         :param params: A hash of all parameters that have been extracted for this operation.
         """
+        if params.get("index"):
+            raise exceptions.InvalidSyntax(
+                f"Operation parameter 'index' is not used by Solr Orbit, use 'collection' "
+                f"(operation '{kwargs.get('operation_name')}'). "
+                "To run an OpenSearch workload, convert it first with 'solr-orbit convert-workload'.")
         self.workload = workload
         self._params = params
         self.kwargs = kwargs
@@ -267,7 +272,7 @@ class DeleteCollectionParamSource(ParamSource):
     def __init__(self, workload, params, **kwargs):
         super().__init__(workload, params, **kwargs)
         self.collection_names = []
-        target = params.get("collection") or params.get("index")
+        target = params.get("collection")
         if target:
             self.collection_names = [target] if isinstance(target, str) else list(target)
         elif getattr(workload, "collections", []):
@@ -296,7 +301,7 @@ class CreateCollectionParamSource(ParamSource):
     def __init__(self, workload, params, **kwargs):
         super().__init__(workload, params, **kwargs)
         self.collection_def = {}
-        target = params.get("collection") or params.get("index")
+        target = params.get("collection")
         collections = getattr(workload, "collections", [])
         if target:
             col = next((c for c in collections if c.name == target), None)
@@ -363,7 +368,7 @@ class SearchParamSource(ParamSource):
         profile_metrics_sample_size = params.get("profile-metrics-sample-size", 0)
 
         self.query_params = {
-            "index": target_name,
+            "collection": target_name,
             "type": type_name,
             "cache": request_cache,
             "detailed-results": detailed_results,
@@ -375,7 +380,7 @@ class SearchParamSource(ParamSource):
 
         if not target_name:
             raise exceptions.InvalidSyntax(
-                f"'index' or 'data-stream' is mandatory and is missing for operation '{kwargs.get('operation_name')}'")
+                f"'collection' or 'data-stream' is mandatory and is missing for operation '{kwargs.get('operation_name')}'")
 
         if pages:
             self.query_params["pages"] = pages
@@ -616,7 +621,7 @@ def get_target(workload, params):
         default_target = workload.collections[0].name
     else:
         default_target = None
-    target_name = params.get("index") or params.get("collection")
+    target_name = params.get("collection")
     if not target_name:
         target_name = params.get("data-stream", default_target)
     return target_name
@@ -735,12 +740,12 @@ def bounds(total_docs, start_client_index, end_client_index, num_clients, includ
 
 def bulk_generator(readers, pipeline, original_params):
     bulk_id = 0
-    for index, type, batch in readers:
+    for collection, type, batch in readers:
         # each batch can contain of one or more bulks
         for docs_in_bulk, bulk in batch:
             bulk_id += 1
             bulk_params = {
-                "index": index,
+                "collection": collection,
                 "type": type,
                 # For our implementation it's always present. Either the original source file already contains this line or the generator
                 # has added it.
@@ -1174,7 +1179,7 @@ class SolrBulkIndexParamSource(BulkIndexParamSource):
     """
 
     def __init__(self, workload, params, **kwargs):
-        if not params.get("collection") and not params.get("index"):
+        if not params.get("collection"):
             target = get_target(workload, params)
             if target:
                 params = dict(params)
