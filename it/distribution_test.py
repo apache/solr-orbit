@@ -39,6 +39,7 @@ def test_tar_distributions(cfg):
 
 @it.random_benchmark_config
 def test_docker_distribution(cfg):
+    it.require_docker()
     # only test the most recent Docker distribution
     dist = it.DISTRIBUTIONS[-1]
     port = it.free_port()

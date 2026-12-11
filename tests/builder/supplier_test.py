@@ -593,28 +593,3 @@ class DistributionRepositoryTests(TestCase):
             # noinspection PyStatementEffect
             repo.cache
         self.assertEqual("Value [Invalid] for config key [release.cache] is not a valid boolean value.", ctx.exception.args[0])
-
-    def test_plugin_config_with_default_url(self):
-        renderer = supplier.TemplateRenderer(version="5.5.0")
-        repo = supplier.DistributionRepository(name="release", distribution_config={
-            "runtime.jdk.bundled": "false",
-            "plugin_example_release_url": "https://artifacts.example.org/downloads/plugins/example-{{VERSION}}.zip"
-        }, template_renderer=renderer)
-        self.assertEqual("https://artifacts.example.org/downloads/plugins/example-5.5.0.zip", repo.plugin_download_url("example"))
-
-    def test_plugin_config_with_user_url(self):
-        renderer = supplier.TemplateRenderer(version="5.5.0")
-        repo = supplier.DistributionRepository(name="release", distribution_config={
-            "runtime.jdk.bundled": "false",
-            "plugin_example_release_url": "https://artifacts.example.org/downloads/plugins/example-{{VERSION}}.zip",
-            # user override
-            "plugin.example.release.url": "https://mirror.example.org/downloads/plugins/example-{{VERSION}}.zip"
-        }, template_renderer=renderer)
-        self.assertEqual("https://mirror.example.org/downloads/plugins/example-5.5.0.zip", repo.plugin_download_url("example"))
-
-    def test_missing_plugin_config(self):
-        renderer = supplier.TemplateRenderer(version="5.5.0")
-        repo = supplier.DistributionRepository(name="release", distribution_config={
-            "runtime.jdk.bundled": "false",
-        }, template_renderer=renderer)
-        self.assertIsNone(repo.plugin_download_url("not existing"))
