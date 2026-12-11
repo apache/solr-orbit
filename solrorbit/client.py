@@ -28,6 +28,7 @@
 import io
 import logging
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -300,6 +301,20 @@ class SolrAdminClient:
         self._raise_for_solr_error(resp, "CLUSTERSTATUS")
         return resp.json()
 
+    def download_configset(self, collection: str) -> bytes:
+        """Return the config set a collection uses, as the zip file of GET /api/configsets/{name}/files."""
+        status = self.get_clusterstatus().get("cluster", {}).get("collections", {})
+        if collection not in status:
+            raise CollectionNotFoundError(f"Collection '{collection}' does not exist")
+        name = status[collection].get("configName")
+        if not name:
+            raise SolrClientError(f"Collection '{collection}' does not name its config set")
+        path = f"/api/configsets/{urllib.parse.quote(name, safe='')}/files"
+        # the endpoint answers a zip file, and refuses the JSON-only Accept header the session sends by default
+        resp = self._get_session().get(f"{self.base_url}{path}", headers={"Accept": "*/*"}, timeout=self.timeout)
+        self._raise_for_solr_error(resp, f"GET {path}")
+        return resp.content
+
     def get_core_status(self, core_name: str) -> dict:
         """Return Core STATUS for a specific core (leader replica) via V1 Cores API."""
         resp = self._get_session().get(
@@ -558,6 +573,9 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
 
     def get_schema(self, collection):
         return self._admin.get_schema(collection)
+
+    def download_configset(self, collection):
+        return self._admin.download_configset(collection)
 
     # Expose the admin client's internal _get for telemetry devices that
     # need direct access to /api/node/system and similar endpoints.
