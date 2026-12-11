@@ -99,7 +99,7 @@ The `search` operation supports two styles.
 { "operation-type": "commit" }
 ```
 
-Issues a hard commit to Solr. Also registered as `refresh`.
+Issues a hard commit to Solr.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -151,6 +151,25 @@ A `condition` is refused: it compares a value in a JSON document, which the Metr
 ```
 
 Requests every metric of the node the client is connected to, `/solr/admin/metrics`, and times the request. Other nodes of a cluster answer on their own address.
+
+### sampled-search
+
+```json
+{ "operation-type": "sampled-search", "sample": { "query": "alternatenames:street", "size": 100 }, "body": { "limit": 0, "facet": { "...": "..." } } }
+```
+
+Computes statistics over a sample of the query's best documents, in two requests. The first asks for the `size` best-scoring documents of `sample.query` (with `sample.filter`, if any); the second runs `body` with its `query` and `filter` replaced by those documents, and with the foreground of a `relatedness()` facet replaced too.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `collection` | (first collection in workload) | Target collection |
+| `unique-key` | `id` | Field that names a document; the sample is read and filtered by it |
+| `sample.query` | `*:*` | Query that picks the sample |
+| `sample.filter` | none | Filters that narrow the sample |
+| `sample.size` | required | Number of documents in the sample, for the whole collection |
+| `body` | required | The JSON request that computes the statistics over the sample |
+
+Documents with equal scores come in index order, so which of them make the sample depends on how the index is laid out.
 
 ### paginated-search
 
@@ -291,8 +310,6 @@ Any operation can be wrapped with retry logic by adding retry parameters directl
 | `retry-on-timeout` | `true` | Retry when a timeout error occurs |
 | `retry-on-error` | `false` | Retry when any other error occurs |
 
-## Backup operations
+## Backups
 
-The following backup-related operation types are registered but not yet implemented in this release:
-`create-backup`, `restore-backup`, `create-backup-repository`, `delete-backup-repository`, `wait-for-backup-create`.
-Use `raw-request` to call the [Solr Backup V2 API](https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html) directly.
+There are no operation types for backups. Use `raw-request` to call the [Solr Backup V2 API](https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html) directly. A backup repository is declared in the node's configuration (`solr.xml`), not through a request.

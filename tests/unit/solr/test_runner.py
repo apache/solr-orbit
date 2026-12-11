@@ -30,6 +30,7 @@ from solrorbit.worker_coordinator.runner import (
     SolrBulkIndex,
     SolrCollectionMetrics,
     SolrNodeMetrics,
+    SolrSampledSearch,
     SolrOptimize,
     SolrSearch,
     SolrCreateCollection,
@@ -521,6 +522,70 @@ class TestSolrMetricsRunners(unittest.TestCase):
         runner_module.register_default_runners()
         self.assertIsNotNone(runner_module.runner_for("collection-metrics"))
         self.assertIsNotNone(runner_module.runner_for("node-metrics"))
+class TestSolrSampledSearch(unittest.TestCase):
+    BODY = {"query": "alternatenames:street", "limit": 0, "filter": ["x:1"],
+            "facet": {"sig": {"type": "terms", "field": "alternatenames"}},
+            "params": {"fore": "alternatenames:street", "back": "*:*"}}
+
+    @staticmethod
+    def _client(*answers):
+        sc = MagicMock()
+        responses = []
+        for answer in answers:
+            response = MagicMock()
+            response.json.return_value = answer
+            responses.append(response)
+        sc.raw_request.side_effect = responses
+        return sc
+
+    def _run(self, ids, sample=None):
+        docs = [{"id": i} for i in ids]
+        sc = self._client({"response": {"docs": docs}}, {"response": {"numFound": len(ids)}})
+        params = {"collection": "c", "sample": sample or {"query": "alternatenames:street", "size": 100}, "body": dict(self.BODY)}
+        return sc, _run(SolrSampledSearch()(sc, params))
+
+    def test_the_best_documents_are_picked_first(self):
+        sc, _ = self._run(["1", "2"])
+        method, path, body = sc.raw_request.call_args_list[0][0][:3]
+        self.assertEqual(("POST", "/solr/c/query"), (method, path))
+        self.assertEqual({"query": "alternatenames:street", "limit": 100, "fields": "id", "sort": "score desc"}, body)
+
+    def test_the_statistics_are_computed_over_those_documents_only(self):
+        sc, result = self._run(["1", "2", "3"])
+        body = sc.raw_request.call_args_list[1][0][2]
+        self.assertEqual("{!terms f=id}1,2,3", body["query"])
+        self.assertNotIn("filter", body)
+        self.assertEqual({"fore": "{!terms f=id}1,2,3", "back": "*:*"}, body["params"])
+        self.assertEqual(self.BODY["facet"], body["facet"])
+        self.assertEqual(3, result["hits"])
+
+    def test_an_id_that_holds_the_separator_is_not_cut_in_two(self):
+        sc, _ = self._run(["a,b", "c"])
+        self.assertEqual("{!terms f=id separator='|'}a,b|c", sc.raw_request.call_args_list[1][0][2]["query"])
+
+    def test_the_samples_own_filter_is_sent_with_the_first_request(self):
+        sc, _ = self._run(["1"], {"query": "q", "size": 5, "filter": ["f:1"]})
+        self.assertEqual(["f:1"], sc.raw_request.call_args_list[0][0][2]["filter"])
+
+    def test_with_no_document_in_the_sample_the_statistics_are_still_asked_for_over_nothing(self):
+        sc, result = self._run([])
+        self.assertEqual(2, sc.raw_request.call_count)
+        body = sc.raw_request.call_args_list[1][0][2]
+        self.assertEqual("-*:*", body["query"])
+        self.assertEqual("-*:*", body["params"]["fore"])
+        self.assertEqual(0, result["hits"])
+
+    def test_a_collection_whose_unique_key_is_not_id_is_sampled_by_its_own_key(self):
+        sc = self._client({"response": {"docs": [{"geonameid": "7"}, {"geonameid": "9"}]}}, {"response": {"numFound": 2}})
+        params = {"collection": "c", "unique-key": "geonameid", "sample": {"query": "q", "size": 2}, "body": dict(self.BODY)}
+        _run(SolrSampledSearch()(sc, params))
+        self.assertEqual("geonameid", sc.raw_request.call_args_list[0][0][2]["fields"])
+        self.assertEqual("{!terms f=geonameid}7,9", sc.raw_request.call_args_list[1][0][2]["query"])
+
+    def test_it_is_registered_under_the_name_the_converter_writes(self):
+        from solrorbit.worker_coordinator import runner as runner_module
+        runner_module.register_default_runners()
+        self.assertIsNotNone(runner_module.runner_for("sampled-search"))
 
 
 class TestRunnerRegistrationSmoke(unittest.TestCase):
