@@ -99,7 +99,7 @@ The `search` operation supports two styles.
 { "operation-type": "commit" }
 ```
 
-Issues a hard commit to Solr. Also registered as `refresh`.
+Issues a hard commit to Solr.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -126,6 +126,7 @@ Polls the Solr node metrics API until no active merge operations remain across a
 |-----------|---------|-------------|
 | `collection` | (first collection in workload) | Target collection |
 | `retry-wait-period` | `2.0` | Seconds between polling attempts |
+| `confirm-wait-period` | `1.0` | Seconds after a poll that shows no merge before it is checked again; the wait ends when the second poll shows no merge and the same segments |
 | `max-wait-seconds` | `3600` | Maximum seconds to wait before giving up |
 
 ### collection-metrics
@@ -291,8 +292,6 @@ Any operation can be wrapped with retry logic by adding retry parameters directl
 | `retry-on-timeout` | `true` | Retry when a timeout error occurs |
 | `retry-on-error` | `false` | Retry when any other error occurs |
 
-## Backup operations
+## Backups
 
-The following backup-related operation types are registered but not yet implemented in this release:
-`create-backup`, `restore-backup`, `create-backup-repository`, `delete-backup-repository`, `wait-for-backup-create`.
-Use `raw-request` to call the [Solr Backup V2 API](https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html) directly.
+There are no operation types for backups. Use `raw-request` to call the [Solr Backup V2 API](https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html) directly. A backup repository is declared in the node's configuration (`solr.xml`), not through a request.

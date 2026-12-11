@@ -42,7 +42,6 @@ import requests
 
 from solrorbit import exceptions, workload
 from solrorbit.client import RequestContextHolder, CollectionAlreadyExistsError, CollectionNotFoundError
-from solrorbit.telemetry import _parse_prometheus_text
 
 __RUNNERS = {}
 
@@ -51,17 +50,10 @@ def register_default_runners():
     # Engine-agnostic operations
     register_runner(workload.OperationType.Sleep, Sleep(), async_runner=True)
     register_runner(workload.OperationType.Composite, Composite(), async_runner=True)
-    # Backup operations (TODO: port to Solr backup API)
-    register_runner(workload.OperationType.CreateBackup, CreateBackup(), async_runner=True)
-    register_runner(workload.OperationType.RestoreBackup, RestoreBackup(), async_runner=True)
-    register_runner(workload.OperationType.DeleteBackupRepository, Retry(DeleteBackupRepository()), async_runner=True)
-    register_runner(workload.OperationType.CreateBackupRepository, Retry(CreateBackupRepository()), async_runner=True)
-    register_runner(workload.OperationType.WaitForBackupCreate, Retry(WaitForBackupCreate()), async_runner=True)
     # Solr-native runners
     register_runner("bulk-index", SolrBulkIndex(), async_runner=True)
     register_runner("search", SolrSearch(), async_runner=True)
     register_runner("commit", SolrCommit(), async_runner=True)
-    register_runner("refresh", SolrCommit(), async_runner=True)
     register_runner("optimize", SolrOptimize(), async_runner=True)
     register_runner("wait-for-merges", SolrWaitForMerges(), async_runner=True)
     register_runner("create-collection", SolrCreateCollection(), async_runner=True)
@@ -155,20 +147,6 @@ class Runner:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         return False
-
-    def _default_kw_params(self, params):
-        # map of API kwargs to Solr Orbit config parameters
-        kw_dict = {
-            "body": "body",
-            "headers": "headers",
-            "index": "index",
-            "opaque_id": "opaque-id",
-            "params": "request-params",
-            "request_timeout": "request-timeout",
-        }
-        full_result =  {k: params.get(v) for (k, v) in kw_dict.items()}
-        # filter Nones
-        return dict(filter(lambda kv: kv[1] is not None, full_result.items()))
 
     def _transport_request_params(self, params):
         request_params = params.get("request-params", {})
@@ -471,94 +449,6 @@ class Sleep(Runner):
         return "sleep"
 
 
-class DeleteBackupRepository(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Deletes a snapshot repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "delete-snapshot-repository"
-
-
-class CreateBackupRepository(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Creates a new snapshot repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "create-snapshot-repository"
-
-
-class CreateBackup(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Creates a new snapshot repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "create-snapshot"
-
-
-class WaitForBackupCreate(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "wait-for-snapshot-create"
-
-
-class RestoreBackup(Runner):
-    # TODO: Port to Solr — implement using Solr backup/restore V2 API:
-    #   POST /api/collections/{collection}/backups/{name}/versions
-    #   Docs: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html
-    #   Current implementation is OpenSearch-specific and will fail against Solr.
-    """
-    Restores a snapshot from an already registered repository
-    """
-    async def __call__(self, client, params):
-        raise exceptions.BenchmarkError(
-            f"[{repr(self)}] is not yet implemented for Apache Solr. "
-            "Port to Solr Backup V2 API: https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html"
-        )
-
-    def __repr__(self, *args, **kwargs):
-        return "restore-snapshot"
-
-
-
 class CompositeContext:
     ctx = contextvars.ContextVar("composite_context")
 
@@ -618,7 +508,6 @@ class Composite(Runner):
             # Solr data operations
             "bulk-index",
             "commit",
-            "refresh",
             "optimize",
             "wait-for-merges",
             # Solr admin operations
@@ -862,7 +751,7 @@ def _solr_runner_decorator(fn):
 
 def _get_collection(params):
     """Extract and validate the collection name from params."""
-    collection = params.get("collection") or params.get("index") or None
+    collection = params.get("collection") or None
     if not collection:
         raise exceptions.DataError(
             "Operation parameter 'collection' is missing. "
@@ -871,8 +760,7 @@ def _get_collection(params):
         )
     if collection == "_all":
         raise exceptions.DataError(
-            "Operation targets collection '_all' which is an OpenSearch concept. "
-            "Solr does not support querying all collections simultaneously. "
+            "Operation targets collection '_all', but Solr does not support querying all collections simultaneously. "
             "Remove or replace this operation in your Solr workload."
         )
     return collection
@@ -1454,47 +1342,82 @@ class SolrNodeMetrics(SolrRunner):
 
 class SolrWaitForMerges(SolrRunner):
     """
-    Poll Solr node metrics until no active merge operations remain across any core.
+    Poll COLSTATUS until no merge is running on any shard leader.
 
     Params:
       - ``retry-wait-period`` (default 2.0s), ``max-wait-seconds`` (default 3600s)
+      - ``confirm-wait-period`` (default 1.0s): how long after a poll that shows no merge the answer is checked again
+
+    ``COLSTATUS`` with ``segments=true`` asks each shard leader for its segments, including the merges
+    it is running, from whichever node receives the request. Solr 10 does not export running merges
+    as a metric, and a core's own segments API answers only on the node that holds the core. Only the
+    leaders are asked: a shard with several NRT replicas can still be merging on the others.
+
+    Like the condition it replaces (``_all.total.merges.current``), it waits for every collection in the cluster. A shard
+    whose leader cannot be asked, and a poll that fails, keep the wait going: the task is successful only when every leader
+    answered that it is running no merge, and fails at ``max-wait-seconds`` otherwise.
+
+    A finished merge is listed as running until it ends and its segment only appears a moment later (0.7 to 0.9 s measured
+    on Solr 10.1), so a poll in between shows no merge and the old segments. The answer therefore counts only when a second
+    poll ``confirm-wait-period`` later also shows no merge and the same segments.
     """
 
     async def __call__(self, client, params):
         sc = client
         retry_wait = float(params.get("retry-wait-period", 2.0))
+        confirm_wait = float(params.get("confirm-wait-period", 1.0))
         max_wait = float(params.get("max-wait-seconds", 3600))
+        path = "/solr/admin/collections?action=COLSTATUS&segments=true&wt=json"
         start = time.perf_counter()
+        quiet_with = None  # the segments seen by the last poll that showed no merge
+        done = False
 
         while True:
-            raw = await _run_in_executor(sc.get_node_metrics)
-            total_running = 0
+            running, unknown, segments = None, True, None
+            try:
+                resp = await _run_in_executor(sc.raw_request, "GET", path)
+                resp.raise_for_status()
+                running, unknown, segments = self._running_merges(resp.json())
+            except Exception as exc:  # a node that restarts answers a poll with an error; the next poll may answer
+                self.logger.warning("wait-for-merges: COLSTATUS failed (%s), asking again", exc)
 
-            if isinstance(raw, str):
-                m = _parse_prometheus_text(raw)
-                for key, val in m.items():
-                    if "merge" in key and "running" in key:
-                        total_running += int(val)
-            elif isinstance(raw, dict):
-                for core_metrics in raw.get("metrics", {}).values():
-                    for key in ("INDEX.merge.major.running",
-                                "INDEX.merge.minor.running"):
-                        val = core_metrics.get(key, 0)
-                        if isinstance(val, dict):
-                            val = val.get("value", 0)
-                        total_running += int(val)
-
-            elapsed = time.perf_counter() - start
-            if total_running == 0 or elapsed >= max_wait:
+            # no merge counted is only an answer when every shard leader was asked and answered
+            quiet = running == 0 and not unknown
+            if quiet and segments == quiet_with:
+                done = True
                 break
-            await asyncio.sleep(retry_wait)
+            quiet_with = segments if quiet else None
+            if time.perf_counter() - start >= max_wait:
+                break
+            await asyncio.sleep(confirm_wait if quiet else retry_wait)
 
         return {
             "weight": 1,
             "unit": "ops",
             "took": time.perf_counter() - start,
-            "success": total_running == 0,
+            "success": done,
         }
+
+    @staticmethod
+    def _running_merges(status: dict):
+        """(merges running on the shard leaders that answered, whether some shard has no answer from its leader, the segments seen).
+
+        COLSTATUS leaves a shard's ``segInfos`` out when its leader is missing, inactive or could not be asked, so a shard
+        without them is unknown, which is not the same as having no merge."""
+        running, unknown, segments = 0, False, set()
+        for cname, coll in status.items():
+            if not isinstance(coll, dict):
+                continue
+            for sname, shard in (coll.get("shards") or {}).items():
+                if not isinstance(shard, dict):
+                    continue
+                seg_infos = (shard.get("leader") or {}).get("segInfos")
+                if seg_infos is None:
+                    unknown = True
+                else:
+                    running += len(seg_infos.get("runningMerges") or {})
+                    segments.update((cname, sname, seg) for seg in (seg_infos.get("segments") or {}))
+        return running, unknown, frozenset(segments)
 
     def __str__(self):
         return "solr-wait-for-merges"
