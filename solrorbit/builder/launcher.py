@@ -230,7 +230,6 @@ class ProcessLauncher:
     @staticmethod
     def _start_process(binary_path, env, distribution_version=None):
         os.chdir(binary_path)
-        # Solr uses bin/solr instead of bin/opensearch
         cmd = [io.escape_path(os.path.join(".", "bin", "solr"))]
 
         # Solr startup command varies by version:
