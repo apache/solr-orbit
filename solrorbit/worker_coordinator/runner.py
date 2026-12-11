@@ -845,7 +845,40 @@ def _generated_id():
     return str(uuid.uuid4())
 
 
-_ZONELESS_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?")
+_ZONELESS_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)?")
+
+
+def _zoneless_to_instant(value):
+    """The ISO-8601 instant, in UTC, of a date that has no zone: ``2013-07-15`` is midnight and ``2013-07-15 04:20:55`` has a ``T``."""
+    return value + "T00:00:00Z" if len(value) == 10 else value.replace(" ", "T") + "Z"
+
+
+_DECIMAL_STRING = re.compile(r"-?\d+\.\d*")
+
+
+def _drop_fraction(value):
+    """The integer OpenSearch stores for a number with a fraction, ``800.94`` or ``"800.94"`` as ``800``; any other value is returned as it came."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and _DECIMAL_STRING.fullmatch(value):
+        return int(value.split(".")[0])
+    return value
+
+
+def _coerce_integers(value, fields):
+    """Drop the fraction of the values of the named integer fields, at any depth of a document: a Solr integer field refuses ``"800.94"``."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in fields and not isinstance(item, (dict, list)):
+                value[key] = _drop_fraction(item)
+            else:
+                _coerce_integers(item, fields)
+    elif isinstance(value, list):
+        for item in value:
+            _coerce_integers(item, fields)
+    return value
 
 
 def _write_lat_lon_into_geo_points(value, fields):
@@ -878,11 +911,11 @@ def _is_lon_lat_pair(item):
 
 def _write_zone_into_dates(value, fields):
     """Write the zone, UTC, into the dates of the named fields that have none, at any depth of a document: a Solr date field
-    refuses ``2009-06-16T09:55:57.320``. A value that carries a zone, or is not a date, is left."""
+    refuses ``2009-06-16T09:55:57.320``, ``2009-06-16 09:55:57`` and ``2009-06-16``. A value that carries a zone, or is not a date, is left."""
     if isinstance(value, dict):
         for key, item in value.items():
             if key in fields and isinstance(item, str) and _ZONELESS_INSTANT.fullmatch(item):
-                value[key] = item + "Z"
+                value[key] = _zoneless_to_instant(item)
             else:
                 _write_zone_into_dates(item, fields)
     elif isinstance(value, list):
@@ -1100,6 +1133,7 @@ class SolrBulkIndex(SolrRunner):
       - ``zoneless-date-fields``: names of fields whose dates carry no zone; the zone (UTC) is written into them at any depth
       - ``geo-point-fields``: names of the fields that hold a geo point; a ``[lon, lat]`` array or a ``{"lon", "lat"}`` object in one is sent as ``"lat,lon"``, at any depth
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
+      - ``coerce-integer-fields``: names of integer fields whose fraction is dropped (``"800.94"`` is stored as ``800``, as OpenSearch coerces)
       - ``epoch-date-fields`` — optional ``{field: "epoch_second" | "epoch_millis"}``: a number in one of
         these fields is sent as an ISO-8601 instant, the only form a ``pdate`` field takes
     """
@@ -1122,6 +1156,7 @@ class SolrBulkIndex(SolrRunner):
         doc_stream = _translate_ndjson_stream(corpus_lines, params.get("epoch-date-fields"))
         zoneless_fields = frozenset(params.get("zoneless-date-fields") or ())
         geo_point_fields = frozenset(params.get("geo-point-fields") or ())
+        coerce_fields = frozenset(params.get("coerce-integer-fields") or ())
         total_docs = 0
         errors = 0
 
@@ -1131,6 +1166,8 @@ class SolrBulkIndex(SolrRunner):
         for doc in doc_stream:
             if zoneless_fields:
                 _write_zone_into_dates(doc, zoneless_fields)
+            if coerce_fields:
+                _coerce_integers(doc, coerce_fields)
             if geo_point_fields:
                 _write_lat_lon_into_geo_points(doc, geo_point_fields)
             batch.append(doc)

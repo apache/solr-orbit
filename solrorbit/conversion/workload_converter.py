@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import (GEO_POINT_LATLON_SUFFIX, set_bound_defaults, set_nested_fields_present, set_nested_leaf_types, set_range_fields, take_translation_notes,
+from .query import (GEO_POINT_LATLON_SUFFIX, set_bound_defaults, set_nested_fields_present, set_nested_leaf_types, set_range_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
 
 logger = logging.getLogger(__name__)
@@ -371,6 +371,7 @@ _geo_point_fields = set()
 # geo_point fields that a geo_bounding_box or a geotile_grid reads: they get a LatLonPointSpatialField companion
 _geo_ll_fields = set()
 _zoneless_date_fields = set()
+_coerced_integer_fields = set()
 _EPOCH_UNITS = ("epoch_second", "epoch_millis")
 
 # Names of the collections the workload declares, in declaration order. A target such as `logs-*` is an OpenSearch
@@ -654,11 +655,13 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     set_nested_fields_present(False)
     set_nested_leaf_types({})
     set_range_fields(())
+    set_unanalysed_fields(())
     set_bound_defaults(_BOUND_DEFAULTS.get(os.path.basename(os.path.abspath(source_dir)), {}))
     _epoch_date_fields.clear()
     _geo_point_fields.clear()
     _geo_ll_fields.clear()
     _zoneless_date_fields.clear()
+    _coerced_integer_fields.clear()
     _declared_collections.clear()
     issues = []
     skipped = []
@@ -677,6 +680,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _geo_point_fields.update(_collect_geo_point_fields(rendered_workload, source_dir))
     _geo_ll_fields.update(_collect_geo_ll_fields(rendered_workload))
     _zoneless_date_fields.update(_collect_zoneless_date_fields(rendered_workload, source_dir))
+    _coerced_integer_fields.update(_collect_coerced_integer_fields(rendered_workload, source_dir))
 
     workload_name = os.path.basename(os.path.abspath(source_dir))
     unused = {name: why for (workload, name), why in _UNUSED_COLLECTIONS.items() if workload == workload_name}
@@ -842,11 +846,24 @@ def _collect_epoch_date_fields(rendered_workload: dict, source_dir: str, issues:
     return found
 
 
+_ZONELESS_FORMAT_PARTS = {"yyyy-MM-dd HH:mm:ss", "strict_date_optional_time", "date_optional_time", "epoch_millis", "epoch_second"}
+
+
+def _reads_a_date_without_a_zone(date_format) -> bool:
+    """True for a ``date`` mapping that takes a date with no zone as UTC: no ``format``, ``strict_date_optional_time``, or a list that names
+    both that and ``yyyy-MM-dd HH:mm:ss`` (clickbench's ``yyyy-MM-dd HH:mm:ss||strict_date_optional_time||epoch_millis``), where a day alone
+    is read too. A ``format`` of one other pattern is left to it."""
+    if date_format in (None, "strict_date_optional_time", "date_optional_time"):
+        return True
+    parts = set(str(date_format).split("||"))
+    return parts <= _ZONELESS_FORMAT_PARTS and "yyyy-MM-dd HH:mm:ss" in parts and bool(parts & {"strict_date_optional_time", "date_optional_time"})
+
+
 def _collect_zoneless_date_fields(rendered_workload: dict, source_dir: str) -> set:
     """Names of the ``date`` fields of the workload's index mappings that take a date without a zone, at any depth of an object.
 
     A ``date`` mapping with no ``format`` reads ``strict_date_optional_time`` and, as OpenSearch does, a date with no zone as UTC;
-    a Solr date field refuses ``2014-06-21T00:00:00``. The bulk operation names the fields and the runner writes the zone (UTC)
+    a Solr date field refuses ``2014-06-21T00:00:00``, and so ``2014-06-21 00:00:00`` and ``2014-06-21``. The bulk operation names the fields and the runner writes the zone (UTC)
     into the values that have none. A field with a ``format`` of its own is left to it, so the epoch fields and the formats that
     carry a zone are not touched.
     """
@@ -856,7 +873,36 @@ def _collect_zoneless_date_fields(rendered_workload: dict, source_dir: str) -> s
         for name, config in properties.items():
             if not isinstance(config, dict):
                 continue
-            if config.get("type") == "date" and config.get("format") in (None, "strict_date_optional_time", "date_optional_time"):
+            if config.get("type") == "date" and _reads_a_date_without_a_zone(config.get("format")):
+                found.add(name)
+            walk(config.get("properties", {}))
+
+    for index in rendered_workload.get("indices", []):
+        body_file = index.get("body")
+        body_abs = os.path.join(source_dir, body_file) if body_file else None
+        if not body_abs or not os.path.isfile(body_abs):
+            continue
+        try:
+            walk(_load_workload_json(body_abs).get("mappings", {}).get("properties", {}))
+        except Exception:
+            continue  # reported by _generate_configsets_from_indices
+    return found
+
+
+def _collect_coerced_integer_fields(rendered_workload: dict, source_dir: str) -> set:
+    """Names of the ``byte``, ``short``, ``integer`` and ``long`` fields of the workload's index mappings that coerce, at any depth.
+
+    OpenSearch coerces by default: ``"800.94"`` and ``800.94`` in a ``short`` field are stored as ``800``. A Solr integer field
+    refuses both and the whole batch with them. The bulk operation names the fields and the runner drops the fraction. A field
+    mapped with ``"coerce": false`` is left, because OpenSearch refuses those values too.
+    """
+    found = set()
+
+    def walk(properties):
+        for name, config in properties.items():
+            if not isinstance(config, dict):
+                continue
+            if config.get("type") in ("byte", "short", "integer", "long") and config.get("coerce", True) is not False:
                 found.add(name)
             walk(config.get("properties", {}))
 
@@ -1109,6 +1155,9 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
         field_defs[name + GEO_POINT_LATLON_SUFFIX] = {"type": "location_ll", "indexed": True, "stored": False, "docValues": True}
         copy_fields.append((name, name + GEO_POINT_LATLON_SUFFIX))
     _field_types.update({(collection_name, name): definition.get("type") for name, definition in field_defs.items()})
+    # a name counts as unanalysed only when it is a string field in every collection that has it
+    set_unanalysed_fields({name for _, name in _field_types
+                           if all(kind == "string" for (_, other), kind in _field_types.items() if other == name)})
     if range_field_names(properties):
         from . import query as _query
         set_range_fields(_query._range_fields | set(range_field_names(properties)))
@@ -2692,6 +2741,10 @@ _PIPELINE_REASON = ("its tasks pass a search pipeline and the operations that cr
                     "ignores the unknown parameter, so it would measure the plain search under a pipeline's name")
 
 
+# A schedule task that carries its operation in place: {"operation": {"operation-type": "put-settings", ...}}
+_INLINE_TASK = re.compile(r'\{\s*"operation"\s*:\s*\{\s*"operation-type"\s*:\s*"([^"]+)"')
+
+
 def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
     """Take the schedule tasks that run a skipped operation, and the procedures that exist only for one, out of the
     test procedures. Textual, like the renaming: a procedure Jinja2 cannot parse is copied as text."""
@@ -2724,6 +2777,9 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                     dropped_refs.extend((root, ref) for ref in _collected_parts(text[start:end]))
                 elif task and (hit := task.search(head)):
                     cuts[(start, end)] = f"task of '{hit.group(1)}' in {entry}"
+                elif (inline := _INLINE_TASK.match(text[start:end])) and (inline.group(1) in _UNSUPPORTED_OPS or inline.group(1) in _NO_RUNNER_OPS):
+                    # a task that defines its operation in place, with no name to be matched by
+                    cuts[(start, end)] = f"inline task of type '{inline.group(1)}' in {entry}"
                 elif found and found.group(1) in _excluded_operations and '"operation-type"' in text[start:end] \
                         and '"schedule"' not in text[start:end]:
                     # a definition kept as text, because Jinja2 inside a string kept the file from being parsed
@@ -2772,6 +2828,31 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                     f.write(text)
                 issues.extend(f"removed {d}" for d in dropped)
     _remove_orphaned_fragments(output_dir, dropped_refs, issues)
+    _name_a_default_procedure(output_dir, issues)
+
+
+def _name_a_default_procedure(output_dir: str, issues: list):
+    """Mark the first procedure that is left as the default when the default one was left out: a workload with procedures and none
+    marked ``"default": true`` does not load. Textual, like the cuts: a procedure Jinja2 cannot parse is copied as text."""
+    files = []
+    for root, dirs, names in os.walk(output_dir):
+        dirs.sort()
+        if os.path.relpath(root, output_dir).split(os.sep)[0] not in ("test_procedures", "."):
+            continue
+        files.extend(os.path.join(root, n) for n in sorted(names) if n.endswith(".json") and n != "workload.json")
+    texts = {}
+    for path in files:
+        with open(path, encoding="utf-8") as f:
+            texts[path] = f.read()
+    flag = re.compile(r'("name"\s*:\s*"([^"]+)"[^{}]*?"default"\s*:\s*)(true|false)')
+    found = [(path, m) for path in files for m in flag.finditer(texts[path])]
+    if not found or any(m.group(3) == "true" for _path, m in found):
+        return
+    path, m = found[0]
+    text = texts[path]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text[:m.start(3)] + "true" + text[m.end(3):])
+    issues.append(f"procedure '{m.group(2)}' is the default: the upstream default was left out and a workload needs one")
 
 
 def _resolve_collection_pattern(op, issues, skipped):
@@ -2858,11 +2939,22 @@ def _remove_orphaned_fragments(output_dir: str, dropped_refs: list, issues: list
                 os.rmdir(root)
 
 
+def _is_raw_search(op):
+    """A raw request that posts a query body to `/_search`: a search, whatever type it declares."""
+    path = str(op.get("path") or "").split("?")[0].rstrip("/")
+    return op.get("operation-type") == "raw-request" and path == "/_search" and isinstance(op.get("body"), dict)
+
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
     Returns True if the operation should be kept, False if it should be removed.
     """
+    # Such a request names an OpenSearch path, so left as it is it would be sent to a Solr path that does not exist.
+    if _is_raw_search(op):
+        op["operation-type"] = "search"
+        op.pop("path")
+        op.pop("method", None)
     op_type = op.get("operation-type") or op.get("type", "")
     op_name = op.get("name", op_type)
     if "name" in op:
@@ -2917,6 +3009,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     if op.get("operation-type") == "bulk-index" and (_zoneless_date_fields or _ZONELESS_DATE_FIELDS.get(_setup["collection"])):
         op.setdefault("zoneless-date-fields", sorted(_zoneless_date_fields | set(_ZONELESS_DATE_FIELDS.get(_setup["collection"], ()))))
+    if op.get("operation-type") == "bulk-index" and _coerced_integer_fields:
+        op.setdefault("coerce-integer-fields", sorted(_coerced_integer_fields))
     if op.get("operation-type") == "bulk-index" and _epoch_date_fields:
         op.setdefault("epoch-date-fields", dict(_epoch_date_fields))
     if op.get("operation-type") == "bulk-index" and _geo_point_fields:

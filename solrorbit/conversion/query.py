@@ -359,6 +359,10 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
         if should_parts:
             parts.append("(" + " ".join(should_parts) + ")")
 
+        if parts and all(part.startswith("-") for part in parts):
+            # Nothing positive selects the documents, so say "all documents" first. Lucene reads a group of
+            # prohibited clauses alone as matching nothing, and this one may be nested in a required clause.
+            parts.insert(0, "*:*")
         return " ".join(parts) if parts else "*:*"
 
     # Unknown / untranslatable query node
@@ -420,6 +424,12 @@ def _translate_node_for_fq(node: dict) -> str:
 def _escape_solr_value(value) -> str:
     """Escape special Lucene/Solr query characters in a field value."""
     special = r'+-&&||!(){}[]^"~*?:\/'
+    if isinstance(value, float) and value.is_integer():
+        # A JSON number such as -1.0 that names a whole number: the explain writes integer fields that way, and Solr reads "-1" on a float field too.
+        value = int(value)
+    if value == "":
+        # An empty value is a term of its own on a string field; written bare, the query does not parse (`F:` followed by a closing parenthesis)
+        return '""'
     result = []
     for char in str(value):
         if char in special:
@@ -552,6 +562,17 @@ _nested_leaf_types: dict = {}
 _range_fields: set = set()
 
 
+# Fields whose terms Solr stores as written (a ``string`` field, which is OpenSearch's ``keyword``): the Lucene syntax does not lower-case a value
+# for them. Set by the converter from the schema it writes; empty means no field is known to be unanalysed.
+_unanalysed_fields: set = set()
+
+
+def set_unanalysed_fields(names) -> None:
+    """Say which fields of the workload being converted are stored as written, without analysis."""
+    global _unanalysed_fields
+    _unanalysed_fields = set(names)
+
+
 def set_range_fields(names) -> None:
     """Say which fields of the workload being converted are range fields."""
     global _range_fields
@@ -665,12 +686,49 @@ def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
 # The top-level keys of a search body that the translation carries over; in strict mode any other key (post_filter, collapse,
 # min_score, from, _source, highlight, ...) leaves the operation out, since a body without it measures another request.
 # track_total_hits is carried as the request's own hit count: Solr always counts them.
-_CARRIED_BODY_KEYS = {"query", "size", "sort", "aggs", "aggregations", "track_total_hits", "min_score", "collapse", "post_filter"}
+_CARRIED_BODY_KEYS = {"query", "size", "sort", "aggs", "aggregations", "track_total_hits", "min_score", "collapse", "post_filter",
+                      "from", "timeout", "_source"}
 
 # The options of a terms aggregation that are carried over; any other (include, exclude, missing, order, min_doc_count, ...)
 # changes the buckets and leaves the operation out in strict mode.
 _CARRIED_TERMS_OPTIONS = {"field", "size", "collect_mode", "execution_hint"}
 _EXECUTION_HINT_METHOD = {"global_ordinals": "dv", "map": "dvhash"}
+
+
+_TIMEOUT_UNITS_MS = {"ms": 1, "s": 1000, "m": 60000, "h": 3600000, "d": 86400000}
+
+
+def _refuse(message: str):
+    """A form with no translation: refused in strict mode, left out of the body with a warning otherwise."""
+    if _strict.get():
+        raise UntranslatableError(message)
+    logger.warning("%s — not translated", message)
+
+
+def _search_timeout_ms(value):
+    """The ``timeout`` of an OpenSearch search (``1m``, ``500ms``, ``-1`` for none) in milliseconds; None for none or for what cannot be read."""
+    if value in (-1, "-1"):
+        return None
+    match = re.fullmatch(r"([1-9][0-9]*)(ms|s|m|h|d)", value) if isinstance(value, str) else None
+    if not match:
+        _refuse("timeout %r is not a duration of whole ms, s, m, h or d" % (value,))
+        return None
+    return int(match.group(1)) * _TIMEOUT_UNITS_MS[match.group(2)]
+
+
+def _source_fields(source):
+    """The Solr ``fields`` of an OpenSearch ``_source`` that lists the fields to return, or None when it asks for everything or cannot be written."""
+    if source is True:
+        return None
+    names = source.get("includes") if isinstance(source, dict) else source
+    excludes = source.get("excludes") if isinstance(source, dict) else None
+    extra = set(source) - {"includes", "excludes"} if isinstance(source, dict) else set()
+    if (extra or excludes or not isinstance(names, list) or not names
+            or not all(isinstance(n, str) and n and "*" not in n for n in names)):
+        _refuse("_source %r is not a plain list of field names" % (source,))
+        return None
+    return ",".join(normalize_field_name(n) for n in names)
+
 
 
 def _translate_to_solr_json_dsl(body: dict) -> dict:
@@ -701,6 +759,18 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
     if "size" in body:
         result["limit"] = body["size"]
 
+    if "from" in body:
+        start = body["from"]
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+            _refuse("from %r is not a whole number of hits to skip" % (start,))
+        elif start:
+            result["offset"] = start
+
+    if "_source" in body:
+        fields = _source_fields(body["_source"])
+        if fields:
+            result["fields"] = fields
+
     sort_str = extract_sort_parameter(body)
     if sort_str:
         result["sort"] = sort_str
@@ -730,6 +800,8 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
         aggs = {name: d for name, d in aggs.items() if name != top_level[0]}
         result["limit"] = _size
         result["sort"] = "%s %s" % (sort_field, order)
+        if "fields" in result:
+            raise UntranslatableError("_source next to a top_hits or top_metrics that is not inside a bucket is not translated")
         result["fields"] = ",".join(["id", sort_field] + values)
         _TRANSLATION_NOTES.add(
             "a top_hits or top_metrics that is not inside a bucket is written as the request's first documents by the sort field "
@@ -761,6 +833,13 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
                 raise ValueError("significant_text over a query with filters not translated: relatedness() needs the "
                                  "whole foreground as one query")
             result["params"] = dict(result.get("params", {}), fore=q, back="*:*")
+
+    if "timeout" in body:
+        timeout_ms = _search_timeout_ms(body["timeout"])
+        if timeout_ms:
+            result["params"] = dict(result.get("params", {}), timeAllowed=timeout_ms)
+            _TRANSLATION_NOTES.add("timeout is written as timeAllowed: past that time each engine returns the hits it has collected and says "
+                                   "so (timed_out in OpenSearch, partialResults in Solr)")
 
     min_exact_count = _min_exact_count(body.get("track_total_hits"))
     if min_exact_count is not None:
@@ -862,21 +941,29 @@ def _multi_term_text(kind: str, conf):
     PrefixQuery, WildcardQuery and RegexpQuery over the terms of the field, with no analysis of the value in OpenSearch. Solr's ``{!prefix}``
     does the same. The Lucene syntax (``field:s*a*``, ``field:/s.*/``) first runs the value through the field's multi-term analysis, which lower-cases
     it on a text field, so a pattern with an upper-case letter would match in Solr what it does not in OpenSearch (measured: ``S*`` 0 against
-    97,207,923, ``[A-Z].*`` 0 against 116,000,000); such a pattern is not translated. ``case_insensitive``, ``flags``, ``max_determinized_states``,
+    97,207,923, ``[A-Z].*`` 0 against 116,000,000); such a pattern is not translated, unless the field is known to be stored as written
+    (``set_unanalysed_fields``: measured on ``keyword`` fields, ``*Google*`` 11 documents in OpenSearch, in Solr and by counting).
+    ``case_insensitive``, ``flags``, ``max_determinized_states``,
     ``rewrite`` and ``boost`` are not carried either, and a value with whitespace or, for a wildcard, a backslash is refused.
     """
     if not isinstance(conf, dict) or len(conf) != 1:
         return None
     (field, spec), = conf.items()
-    value = spec.get("value") if isinstance(spec, dict) else spec
-    if isinstance(spec, dict) and set(spec) - {"value"}:
-        return None
+    if isinstance(spec, dict):
+        # a boost of 1.0 is the default and says nothing; `wildcard` and `prefix` are OpenSearch's other names for `value` in their queries
+        spec = {k: v for k, v in spec.items() if not (k == "boost" and type(v) is float and v == 1.0)}
+        alias = kind if kind in ("wildcard", "prefix") else "value"
+        if set(spec) - {"value", alias} or ("value" in spec and alias != "value" and alias in spec):
+            return None
+        value = spec.get("value", spec.get(alias))
+    else:
+        value = spec
     if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
         return None
     field = normalize_field_name(field)
     if kind == "prefix":
         return _nested_query("{!prefix f=%s}%s" % (field, value))
-    if value != value.lower():
+    if value != value.lower() and field not in _unanalysed_fields:
         return None
     if kind == "wildcard":
         if "\\" in value or value == "*":
@@ -945,8 +1032,35 @@ def _intervals_text(conf):
     return _nested_query("{!intervals df=%s}%s" % (normalize_field_name(field), json.dumps(spec, separators=(",", ":"))))
 
 
+_RANGE_KEYS = {"gte", "gt", "lte", "lt", "from", "to", "include_lower", "include_upper", "format", "boost"}
+
+
+def _current_range_form(bounds: dict) -> dict:
+    """``bounds`` with the older ``from`` / ``to`` / ``include_lower`` / ``include_upper`` spelled as ``gte``, ``gt``, ``lte``, ``lt``.
+
+    OpenSearch's explain writes a range that way (both ends inclusive unless stated). Left alone, those keys were not read and the bounds
+    became ``[* TO *]``. A key that changes what matches and is not carried (``time_zone``, ``relation``) is refused, in strict mode.
+    """
+    unread = set(bounds) - _RANGE_KEYS
+    if unread or (bounds.get("boost") is not None and not (type(bounds["boost"]) is float and bounds["boost"] == 1.0)):
+        _refuse("a range with %s is not translated" % sorted(unread | ({"boost"} if "boost" in bounds else set())))
+    legacy = {"from", "to", "include_lower", "include_upper"} & set(bounds)
+    if not legacy:
+        return bounds
+    if {"gte", "gt", "lte", "lt"} & set(bounds):
+        _refuse("a range that names its bounds both as from/to and as gte/gt/lte/lt is not translated")
+        return bounds
+    out = {k: v for k, v in bounds.items() if k == "format"}
+    if bounds.get("from") is not None:
+        out["gte" if bounds.get("include_lower", True) is not False else "gt"] = bounds["from"]
+    if bounds.get("to") is not None:
+        out["lte" if bounds.get("include_upper", True) is not False else "lt"] = bounds["to"]
+    return out
+
+
 def _range_bounds(bounds: dict) -> tuple:
     """The (low, low bracket, high, high bracket) Solr spells for an OpenSearch range clause."""
+    bounds = _current_range_form(bounds)
     # gt/lt are exclusive; Solr spells that with a curly bracket.
     if "gte" in bounds:
         lo, lo_bracket, lo_key = bounds["gte"], "[", "gte"
@@ -1024,6 +1138,41 @@ def _date_bounds_for_field(query, field: str):
 _COMPOSITE_DATE_KEYS = {"field", "calendar_interval", "fixed_interval", "interval", "time_zone"}
 
 
+# What OpenSearch's explain writes for a terms or multi_terms aggregation although it is the default: carried by neither engine's request.
+_DEFAULT_BUCKET_OPTIONS = {"min_doc_count": 1, "shard_min_doc_count": 0, "show_term_doc_count_error": False}
+_DEFAULT_BUCKET_ORDER = [{"_count": "desc"}, {"_key": "asc"}]
+
+
+def _without_default_bucket_options(conf: dict) -> dict:
+    """``conf`` without the options that state OpenSearch's default value (``min_doc_count: 1`` is Solr's default ``mincount`` too)."""
+    return {k: v for k, v in conf.items()
+            if not (k in _DEFAULT_BUCKET_OPTIONS and type(v) is type(_DEFAULT_BUCKET_OPTIONS[k]) and v == _DEFAULT_BUCKET_OPTIONS[k])}
+
+
+def _bucket_order(conf: dict):
+    """How a terms or multi_terms aggregation orders its buckets, as ``None`` (the default, count descending then key) or
+    ``(sub_aggregation, direction)`` for an order by a sub-aggregation then key ascending; ``False`` for any other order."""
+    order = conf.get("order")
+    if order is None or order == _DEFAULT_BUCKET_ORDER:
+        return None
+    if (isinstance(order, list) and len(order) == 2 and order[1] == {"_key": "asc"} and isinstance(order[0], dict) and len(order[0]) == 1):
+        (name, direction), = order[0].items()
+        if isinstance(name, str) and not name.startswith("_") and direction in ("asc", "desc"):
+            return name, direction
+    return False
+
+
+def _sort_by_sub_aggregation(agg_name: str, order, sub: dict) -> dict:
+    """The Solr facet ``sort`` of an order by a sub-aggregation; refused when that is not a metric of the same facet."""
+    name, direction = order
+    if not isinstance(sub.get(name), str):
+        raise UntranslatableError("aggregation '%s' is ordered by '%s', which is not a metric among its own sub-aggregations" % (agg_name, name))
+    _TRANSLATION_NOTES.add(
+        "a terms or multi_terms aggregation ordered by a sub-aggregation is written as a facet sorted by it: OpenSearch breaks a tie by the "
+        "key ascending, Solr by its own order, so a bucket at the border of the size may differ where two buckets tie")
+    return {name: direction}
+
+
 def _composite_facet(agg_name: str, agg_def: dict, query=None):
     """
     A composite aggregation as nested terms facets, one level per source, each sorted by index in the source's order and
@@ -1038,28 +1187,35 @@ def _composite_facet(agg_name: str, agg_def: dict, query=None):
     if (set(conf) - {"sources", "size"} or not isinstance(sources, list) or not sources or not _is_number(size) or size < 1
             or not all(isinstance(src, dict) and len(src) == 1 and isinstance(next(iter(src.values())), dict)
                        and len(next(iter(src.values()))) == 1 for src in sources)):
-        logger.warning("composite agg '%s' has a setting (after, missing_bucket, a script) that is not translated — skipping", agg_name)
+        _refuse("composite agg '%s' has a setting (after, missing_bucket, a script) that is not translated" % agg_name)
         return None
     kinds = [next(iter(next(iter(src.values())))) for src in sources]
     nested = agg_def.get("aggs") or agg_def.get("aggregations")
     if kinds == ["date_histogram"]:
         dh = next(iter(sources[0].values()))["date_histogram"]
+        dh = {k: v for k, v in dh.items() if not ((k == "missing_bucket" and v is False) or (k == "order" and v == "asc"))}
         if set(dh) - _COMPOSITE_DATE_KEYS or nested:
-            logger.warning("composite agg '%s' has a date_histogram source with settings that are not translated — skipping", agg_name)
+            _refuse("composite agg '%s' has a date_histogram source with settings that are not translated" % agg_name)
             return None
+        _TRANSLATION_NOTES.add(
+            "a composite aggregation with a date_histogram source is written as the date_histogram facet and its size is not carried: the "
+            "composite returns the first size non-empty buckets by key, the facet every bucket of the range, so a range with more than size "
+            "buckets returns more here")
         return _convert_single_agg(agg_name, {"date_histogram": dh}, query)
     levels = []
     for src in sources:
         name, spec = next(iter(src.items()))
         terms = spec.get("terms")
+        if isinstance(terms, dict) and terms.get("missing_bucket") is False:
+            terms = {k: v for k, v in terms.items() if k != "missing_bucket"}
         if not isinstance(terms, dict) or set(terms) - {"field", "order"} or not terms.get("field") \
                 or terms.get("order", "asc") not in ("asc", "desc"):
-            logger.warning("composite agg '%s' has a source that is not a plain terms source — skipping", agg_name)
+            _refuse("composite agg '%s' has a source that is not a plain terms source" % agg_name)
             return None
         levels.append((name, {"type": "terms", "field": normalize_field_name(terms["field"]),
                               "sort": "index %s" % terms.get("order", "asc"), "limit": int(size)}))
     if len({name for name, _ in levels}) != len(levels):
-        logger.warning("composite agg '%s' names two sources alike — skipping", agg_name)
+        _refuse("composite agg '%s' names two sources alike" % agg_name)
         return None
     if nested:
         sub = _convert_aggregations_to_facets(nested, query)
@@ -1078,14 +1234,19 @@ def _multi_terms_facet(agg_name: str, agg_def: dict, query=None):
     Each level is refined, so the counts are exact over any number of collections or shards (OpenSearch's default is not).
     Anything but ``terms`` of plain fields and a ``size`` (order, min_doc_count, missing, shard_size, a script) is not translated.
     """
-    conf = agg_def["multi_terms"] or {}
+    conf = _without_default_bucket_options(agg_def["multi_terms"] or {})
+    order = _bucket_order(conf)
+    conf = {k: v for k, v in conf.items() if k != "order" or order is False}
     terms = conf.get("terms")
     size = conf.get("size", 10)
-    if (set(conf) - {"terms", "size"} or not isinstance(terms, list) or len(terms) < 2 or not _is_number(size) or size < 1
-            or not all(isinstance(t, dict) and set(t) == {"field"} and isinstance(t["field"], str) for t in terms)):
-        logger.warning("multi_terms agg '%s' has a setting (order, min_doc_count, missing, a script) that is not translated — skipping",
-                       agg_name)
+    if (set(conf) - {"terms", "size"} or order is False or not isinstance(terms, list) or len(terms) < 2 or not _is_number(size) or size < 1
+            or not all(isinstance(t, dict) and {"field"} <= set(t) <= {"field", "value_type"} and isinstance(t["field"], str) for t in terms)):
+        _refuse("multi_terms agg '%s' has a setting (an order other than by count or by a sub-aggregation, min_doc_count, missing, a script) "
+                "that is not translated" % agg_name)
         return None
+    if any("value_type" in t for t in terms):
+        _TRANSLATION_NOTES.add("multi_terms value_type only says how OpenSearch renders a key (a date as epoch milliseconds); the buckets are "
+                               "the same, and Solr renders the key in the field's own type")
     # refine: a request over several collections (or shards) takes each one's best values only, so a tuple's count would miss
     # what the others hold for it; refine asks them for it
     levels = [{"type": "terms", "field": normalize_field_name(t["field"]), "sort": "count desc", "refine": True,
@@ -1095,6 +1256,10 @@ def _multi_terms_facet(agg_name: str, agg_def: dict, query=None):
         sub = _convert_aggregations_to_facets(nested, query)
         if sub:
             levels[-1]["facet"] = sub
+    else:
+        sub = {}
+    if order:
+        levels[-1]["sort"] = _sort_by_sub_aggregation(agg_name, order, sub)
     for i in range(len(levels) - 2, -1, -1):
         levels[i]["facet"] = {"t%d" % (i + 1): levels[i + 1]}
     return levels[0]
@@ -1675,15 +1840,42 @@ def _grid_facets(agg_name: str, agg_def: dict, aggs: dict) -> dict:
     return out
 
 
+_VALUE_SCRIPT = re.compile(r"_value\s*([-+*])\s*([0-9]+(?:\.[0-9]+)?)")
+_VALUE_SCRIPT_FUNCTION = {"+": "add", "-": "sub", "*": "mul"}
+
+
+def _sum_of_value_script(agg_name: str, metric_type: str, conf: dict):
+    """A ``sum`` of a field through the Painless script ``_value <op> <number>``, as the Solr function that gives the same sum, or None.
+
+    A document that has no value is skipped by OpenSearch and would count the number alone in Solr's ``sum(add(f,N))``, hence ``if(exists())``.
+    Only ``sum``: the same wrapper cannot skip a document for ``avg``, ``min`` or ``max``.
+    """
+    script = conf.get("script")
+    match = (_VALUE_SCRIPT.fullmatch(script.get("source", "")) if isinstance(script, dict) and set(script) <= {"lang", "source"}
+             and script.get("lang", "painless") == "painless" and isinstance(script.get("source"), str) else None)
+    field = normalize_field_name(conf.get("field", "")) if isinstance(conf.get("field"), str) else ""
+    if metric_type != "sum" or not match or not field or set(conf) - {"field", "script"}:
+        _refuse("%s aggregation '%s' has a script that is not '_value + N', '_value - N' or '_value * N' on a field's sum" % (metric_type, agg_name))
+        return None
+    _TRANSLATION_NOTES.add("a sum of '_value <op> N' is written as sum(if(exists(f),<op>(f,N),0)): a document without a value adds nothing, "
+                           "as in OpenSearch (a plain sum(add(f,N)) would add N for it)")
+    function = _VALUE_SCRIPT_FUNCTION[match.group(1)]
+    return "sum(if(exists(%s),%s(%s,%s),0))" % (field, function, field, _num(float(match.group(2)) if "." in match.group(2) else int(match.group(2))))
+
+
 def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
     """Convert a single named OpenSearch aggregation to a Solr facet entry."""
     # --- bucket aggregations ---
     if "terms" in agg_def:
         terms_conf = agg_def["terms"]
         field = normalize_field_name(terms_conf.get("field", ""))
-        if _strict.get() and set(terms_conf) - _CARRIED_TERMS_OPTIONS:
+        stated = _without_default_bucket_options(terms_conf)
+        order = _bucket_order(stated)
+        if order is not False:
+            stated = {k: v for k, v in stated.items() if k != "order"}
+        if _strict.get() and set(stated) - _CARRIED_TERMS_OPTIONS:
             raise UntranslatableError("terms aggregation '%s' has option(s) %s that are not translated"
-                                      % (agg_name, sorted(set(terms_conf) - _CARRIED_TERMS_OPTIONS)))
+                                      % (agg_name, sorted(set(stated) - _CARRIED_TERMS_OPTIONS)))
         if not field:
             if _strict.get():
                 raise UntranslatableError("terms aggregation '%s' has no field" % agg_name)
@@ -1721,6 +1913,10 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
             sub.update(last)
             if sub:
                 facet_def["facet"] = sub
+        else:
+            sub = {}
+        if order:
+            facet_def["sort"] = _sort_by_sub_aggregation(agg_name, order, sub)
         return facet_def
 
     if "significant_text" in agg_def:
@@ -1884,6 +2080,8 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
     # --- metric aggregations (function expressions) ---
     for metric_type in ("avg", "sum", "min", "max"):
         if metric_type in agg_def:
+            if isinstance(agg_def[metric_type], dict) and "script" in agg_def[metric_type]:
+                return _sum_of_value_script(agg_name, metric_type, agg_def[metric_type])
             field = normalize_field_name(agg_def[metric_type].get("field", ""))
             if not field:
                 if _strict.get():
@@ -1893,7 +2091,14 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
             return f"{metric_type}({field})"
 
     if "value_count" in agg_def:
-        field = normalize_field_name(agg_def["value_count"].get("field", ""))
+        raw_field = agg_def["value_count"].get("field", "")
+        # A value_count over a metadata field (clickbench uses ``_index``) counts documents, not values: every
+        # document has it exactly once. Solr has no such field and answers 'undefined field: "_index"', so it
+        # becomes the document count. ``count(*)`` is SQL's spelling and a syntax error in the JSON Facet API;
+        # counting the values of the unique key gives the same number.
+        if str(raw_field).startswith("_"):
+            return "countvals(id)"
+        field = normalize_field_name(raw_field)
         if not field:
             if _strict.get():
                 raise UntranslatableError("value_count aggregation '%s' has no field" % agg_name)

@@ -48,6 +48,7 @@ from solrorbit.conversion.query import (
     UntranslatableError,
     set_nested_fields_present,
     set_nested_leaf_types,
+    set_unanalysed_fields,
     take_translation_notes,
     translate_to_solr_json_dsl,
     _convert_aggregations_to_facets,
@@ -2370,6 +2371,23 @@ class TestScrollConversion(unittest.TestCase):
         op = self._op(body={"query": {"match_all": {}}, "sort": [{"population": "desc"}, "_doc"]})
         self.assertEqual("population desc,id asc", op["sort"])
 
+    def test_a_raw_request_to_the_search_path_is_a_search_with_a_translated_body(self):
+        op = {"name": "s", "operation-type": "raw-request", "path": "/_search", "method": "POST",
+              "body": {"size": 0, "query": {"term": {"AdvEngineID": {"value": 3}}}}}
+        issues = []
+        _convert_operation(op, issues, [], "", "")
+        self.assertEqual("search", op["operation-type"])
+        self.assertNotIn("path", op)
+        self.assertNotIn("method", op)
+        self.assertEqual("AdvEngineID:3", op["body"]["query"])
+        self.assertEqual([], issues)
+
+    def test_a_raw_request_to_another_path_stays_a_raw_request(self):
+        op = {"name": "h", "operation-type": "raw-request", "path": "/_cluster/health", "method": "GET"}
+        _convert_operation(op, [], [], "", "")
+        self.assertEqual("raw-request", op["operation-type"])
+        self.assertEqual("/_cluster/health", op["path"])
+
     def test_a_search_without_pages_is_not_a_scroll(self):
         op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
         _convert_operation(op, [], [], "", "")
@@ -2990,7 +3008,7 @@ class TestWhatStrictModeRefuses(unittest.TestCase):
 
     def test_a_body_key_that_is_not_carried_is_refused(self):
         from solrorbit.conversion.query import UntranslatableError
-        for key in ("collapse", "from", "_source", "highlight", "terminate_after", "search_after"):
+        for key in ("collapse", "highlight", "terminate_after", "search_after"):
             with self.assertRaises(UntranslatableError, msg=key):
                 self._strict({"query": {"match_all": {}}, "size": 10, key: {}})
 
@@ -3797,8 +3815,24 @@ class TestZonelessDateFields(unittest.TestCase):
                             "c": {"type": "date", "format": "strict_date_optional_time"}})
         self.assertEqual(["c"], op["zoneless-date-fields"])
 
+    def test_a_list_of_formats_that_reads_a_day_and_a_time_without_a_zone_is_named(self):
+        # clickbench: EventDate holds "2013-07-15" and EventTime "2013-07-15 04:20:55", both read as UTC by the list
+        listed = "yyyy-MM-dd HH:mm:ss||strict_date_optional_time||epoch_millis"
+        op = self._bulk_op({"EventDate": {"type": "date", "format": listed}, "other": {"type": "date", "format": "yyyy-MM-dd HH:mm:ss||epoch_millis"},
+                            "plain": {"type": "date", "format": "yyyy-MM-dd HH:mm:ss"}})
+        self.assertEqual(["EventDate"], op["zoneless-date-fields"])
+
     def test_a_mapping_without_a_date_adds_nothing(self):
         self.assertNotIn("zoneless-date-fields", self._bulk_op({"host": {"type": "keyword"}}))
+
+    def test_the_integer_fields_that_coerce_are_named(self):
+        # clickbench: FlashMinor2 is a short and holds "800.94"; OpenSearch stores 800, a Solr integer field refuses the batch
+        op = self._bulk_op({"a": {"type": "short"}, "b": {"type": "long"}, "c": {"type": "integer", "coerce": False},
+                            "d": {"type": "double"}, "o": {"type": "object", "properties": {"n": {"type": "byte"}}}})
+        self.assertEqual(["a", "b", "n"], op["coerce-integer-fields"])
+
+    def test_a_mapping_without_an_integer_adds_no_coercion(self):
+        self.assertNotIn("coerce-integer-fields", self._bulk_op({"host": {"type": "keyword"}}))
 
 
 class TestEpochDateFields(unittest.TestCase):
@@ -4598,3 +4632,284 @@ class TestGeoBoundingBoxAndGrids(unittest.TestCase):
     def test_a_tile_grid_deeper_than_four_zooms_is_left_out(self):
         ops, _schema = self._convert()
         self.assertNotIn("deep", ops)
+
+
+class TestFromTimeoutAndSource(unittest.TestCase):
+    """`from`, `timeout` and `_source` of a search body: the hits to skip, the time allowed, the fields to return."""
+
+    def _t(self, **extra):
+        return translate_to_solr_json_dsl(dict({"query": {"match_all": {}}, "size": 5}, **extra), strict=True)
+
+    def test_from_zero_adds_nothing_and_from_n_is_an_offset(self):
+        self.assertNotIn("offset", self._t(**{"from": 0}))
+        self.assertEqual(1000, self._t(**{"from": 1000})["offset"])
+
+    def test_a_from_that_is_not_a_count_is_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for value in (-1, 1.5, "10", True):
+            with self.assertRaises(UntranslatableError, msg=repr(value)):
+                self._t(**{"from": value})
+
+    def test_a_timeout_is_the_time_allowed_in_milliseconds(self):
+        self.assertEqual({"timeAllowed": 60000}, self._t(timeout="1m")["params"])
+        self.assertEqual({"timeAllowed": 500}, self._t(timeout="500ms")["params"])
+        self.assertNotIn("params", self._t(timeout=-1))
+
+    def test_a_timeout_that_is_not_a_duration_is_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for value in ("soon", "1.5s", "0s", 60):
+            with self.assertRaises(UntranslatableError, msg=repr(value)):
+                self._t(timeout=value)
+
+    def test_source_includes_are_the_fields_returned(self):
+        self.assertEqual("URL,CounterID", self._t(_source={"includes": ["URL", "CounterID"], "excludes": []})["fields"])
+        self.assertEqual("URL", self._t(_source=["URL"])["fields"])
+        self.assertNotIn("fields", self._t(_source=True))
+
+    def test_a_source_that_is_not_a_plain_list_of_fields_is_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for value in (False, {"includes": ["a"], "excludes": ["b"]}, {"includes": ["a*"]}, {"includes": []}, "a"):
+            with self.assertRaises(UntranslatableError, msg=repr(value)):
+                self._t(_source=value)
+
+    def test_a_source_next_to_a_top_level_top_hits_is_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        body = {"size": 0, "query": {"match_all": {}}, "_source": ["a"],
+                "aggs": {"t": {"top_hits": {"size": 1, "sort": [{"a": "asc"}], "_source": {"includes": ["b"]}}}}}
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl(body, strict=True)
+
+
+class TestBucketOptionsTheExplainWrites(unittest.TestCase):
+    """OpenSearch's explain states a terms, multi_terms or composite aggregation with its defaults written out."""
+
+    DEFAULTS = {"min_doc_count": 1, "shard_min_doc_count": 0, "show_term_doc_count_error": False,
+                "order": [{"_count": "desc"}, {"_key": "asc"}]}
+
+    def _t(self, aggs):
+        return translate_to_solr_json_dsl({"size": 0, "query": {"match_all": {}}, "aggregations": aggs}, strict=True)["facet"]
+
+    def _refused(self, aggs):
+        from solrorbit.conversion.query import UntranslatableError
+        with self.assertRaises(UntranslatableError):
+            self._t(aggs)
+
+    def test_a_terms_that_states_its_defaults_is_the_plain_terms(self):
+        stated = self._t({"a": {"terms": dict({"field": "f", "size": 10}, **self.DEFAULTS)}})
+        self.assertEqual(self._t({"a": {"terms": {"field": "f", "size": 10}}}), stated)
+        self.assertNotIn("sort", stated["a"])
+
+    def test_a_terms_ordered_by_a_metric_sorts_by_it(self):
+        facet = self._t({"a": {"terms": {"field": "f", "size": 10, "order": [{"u": "desc"}, {"_key": "asc"}]},
+                               "aggregations": {"u": {"cardinality": {"field": "g"}}}}})["a"]
+        self.assertEqual({"u": "desc"}, facet["sort"])
+        self.assertIn("u", facet["facet"])
+
+    def test_an_order_by_something_that_is_no_metric_of_the_facet_is_refused(self):
+        self._refused({"a": {"terms": {"field": "f", "order": [{"u": "desc"}, {"_key": "asc"}]}}})
+        self._refused({"a": {"terms": {"field": "f", "order": [{"_count": "asc"}, {"_key": "asc"}]}}})
+        self._refused({"a": {"terms": {"field": "f", "order": [{"u": "desc"}]},
+                             "aggregations": {"u": {"cardinality": {"field": "g"}}}}})
+
+    def test_a_setting_that_is_not_the_default_is_still_refused(self):
+        for option in ({"min_doc_count": 2}, {"shard_min_doc_count": 3}, {"show_term_doc_count_error": True}):
+            self._refused({"a": {"terms": dict({"field": "f"}, **option)}})
+            self._refused({"a": {"multi_terms": dict({"terms": [{"field": "f"}, {"field": "g"}]}, **option)}})
+
+    def test_a_multi_terms_that_states_its_defaults_is_the_plain_multi_terms(self):
+        plain = self._t({"a": {"multi_terms": {"terms": [{"field": "f"}, {"field": "g"}], "size": 10}}})
+        stated = self._t({"a": {"multi_terms": dict({"terms": [{"field": "f"}, {"field": "g", "value_type": "long"}], "size": 10},
+                                                    **self.DEFAULTS)}})
+        self.assertEqual(plain, stated)
+
+    def test_a_multi_terms_ordered_by_a_metric_sorts_its_last_level(self):
+        facet = self._t({"a": {"multi_terms": {"terms": [{"field": "f"}, {"field": "g"}], "size": 10,
+                                               "order": [{"c": "desc"}, {"_key": "asc"}]},
+                               "aggregations": {"c": {"value_count": {"field": "h"}}}}})["a"]
+        last = facet["facet"]["t1"]
+        self.assertEqual({"c": "desc"}, last["sort"])
+        self.assertEqual("count desc", facet["sort"])
+
+    def test_a_multi_terms_it_cannot_write_is_refused_and_not_kept_without_its_aggregation(self):
+        self._refused({"a": {"multi_terms": {"terms": [{"field": "f"}, {"field": "g"}], "order": [{"_key": "desc"}]}}})
+        self._refused({"a": {"multi_terms": {"terms": [{"field": "f"}, {"field": "g"}], "missing": 0}}})
+
+    def test_a_composite_source_that_states_missing_bucket_false_is_the_plain_source(self):
+        plain = self._t({"a": {"composite": {"size": 10, "sources": [{"x": {"terms": {"field": "f", "order": "asc"}}}]}}})
+        stated = self._t({"a": {"composite": {"size": 10, "sources": [
+            {"x": {"terms": {"field": "f", "missing_bucket": False, "order": "asc"}}}]}}})
+        self.assertEqual(plain, stated)
+        self._refused({"a": {"composite": {"size": 10, "sources": [{"x": {"terms": {"field": "f", "missing_bucket": True}}}]}}})
+
+
+class TestSumOfAValueScript(unittest.TestCase):
+    """clickbench sums `_value + N` of one field 89 times; the script must not be dropped and the missing value must add nothing."""
+
+    def _t(self, conf):
+        return translate_to_solr_json_dsl({"size": 0, "query": {"match_all": {}}, "aggregations": {"s": {"sum": conf}}}, strict=True)["facet"]["s"]
+
+    def test_a_value_plus_n_is_a_sum_that_skips_a_document_without_a_value(self):
+        script = {"lang": "painless", "source": "_value + 5"}
+        self.assertEqual("sum(if(exists(ResolutionWidth),add(ResolutionWidth,5),0))", self._t({"field": "ResolutionWidth", "script": script}))
+
+    def test_minus_times_and_a_decimal(self):
+        for source, expected in (("_value - 2", "sub(a,2)"), ("_value*3", "mul(a,3)"), ("_value + 1.5", "add(a,1.5)")):
+            self.assertEqual("sum(if(exists(a),%s,0))" % expected, self._t({"field": "a", "script": {"lang": "painless", "source": source}}))
+
+    def test_other_scripts_and_other_aggregations_are_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for agg in ({"sum": {"field": "a", "script": {"source": "_value / 2"}}},
+                    {"sum": {"field": "a", "script": {"source": "doc['b'].value"}}},
+                    {"sum": {"script": {"source": "_value + 1"}}},
+                    {"avg": {"field": "a", "script": {"source": "_value + 1"}}},
+                    {"sum": {"field": "a", "missing": 0, "script": {"source": "_value + 1"}}},
+                    {"sum": {"field": "a", "script": {"lang": "expression", "source": "_value + 1"}}}):
+            with self.assertRaises(UntranslatableError, msg=str(agg)):
+                translate_to_solr_json_dsl({"size": 0, "query": {"match_all": {}}, "aggregations": {"s": agg}}, strict=True)
+
+
+class TestWildcardAsExplainWritesIt(unittest.TestCase):
+    """`{"wildcard": {"URL": {"wildcard": "*google*", "boost": 1.0}}}`: the pattern under the key `wildcard`, and the default boost."""
+
+    def _q(self, node):
+        return translate_to_solr_json_dsl({"size": 0, "query": node}, strict=True)["query"]
+
+    def test_the_pattern_may_be_named_wildcard_and_a_boost_of_one_says_nothing(self):
+        plain = self._q({"wildcard": {"URL": {"value": "*google*"}}})
+        self.assertEqual(plain, self._q({"wildcard": {"URL": {"wildcard": "*google*", "boost": 1.0}}}))
+        self.assertEqual(self._q({"prefix": {"t": {"value": "ab"}}}), self._q({"prefix": {"t": {"prefix": "ab", "boost": 1.0}}}))
+
+    def test_another_boost_two_patterns_or_another_setting_are_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for spec in ({"wildcard": "*a*", "boost": 2.0}, {"wildcard": "*a*", "value": "*b*"}, {"wildcard": "*a*", "case_insensitive": True},
+                     {"regexp": "a.*"}):
+            with self.assertRaises(UntranslatableError, msg=str(spec)):
+                self._q({"wildcard": {"URL": spec}})
+
+    def test_a_composite_date_histogram_that_states_its_defaults_is_the_date_histogram(self):
+        def facet(source):
+            return translate_to_solr_json_dsl({"size": 0, "query": {"match_all": {}}, "aggregations": {
+                "a": {"composite": {"size": 1010, "sources": [{"M": {"date_histogram": source}}]}}}}, strict=True)["facet"]
+        self.assertEqual(facet({"field": "t", "fixed_interval": "1m"}),
+                         facet({"field": "t", "fixed_interval": "1m", "missing_bucket": False, "order": "asc"}))
+
+
+class TestRangeInTheFromToForm(unittest.TestCase):
+    """`{"range": {"EventDate": {"from": ..., "to": ..., "include_lower": true, "include_upper": true}}}`: the bounds were not read and matched everything."""
+
+    def _q(self, bounds):
+        return translate_to_solr_json_dsl({"size": 0, "query": {"range": {"EventDate": bounds}}}, strict=True)["query"]
+
+    def test_from_to_and_their_inclusion_become_the_bounds(self):
+        self.assertEqual(self._q({"from": 5, "to": 9, "include_lower": True, "include_upper": True}), self._q({"gte": 5, "lte": 9}))
+        self.assertEqual(self._q({"from": 5, "to": 9, "include_lower": False, "include_upper": False}), self._q({"gt": 5, "lt": 9}))
+        self.assertEqual(self._q({"from": 5, "to": None}), self._q({"gte": 5}))
+        self.assertIn("5", self._q({"from": 5, "to": 9}))
+        self.assertNotIn("* TO *", self._q({"from": 5, "to": 9}))
+
+    def test_a_range_key_that_is_not_carried_is_refused(self):
+        from solrorbit.conversion.query import UntranslatableError
+        for bounds in ({"gte": 1, "time_zone": "+01:00"}, {"from": 1, "gte": 2}, {"gte": 1, "boost": 2.0}):
+            with self.assertRaises(UntranslatableError, msg=bounds):
+                self._q(bounds)
+
+
+class TestAWholeNumberWrittenWithADecimalPoint(unittest.TestCase):
+    """`terms: {"TraficSourceID": [-1.0, 6.0]}` is what the explain writes for an integer field; `-1.0` is not an integer in Solr."""
+
+    def test_terms_and_term_values_that_are_whole_numbers_lose_the_point(self):
+        q = lambda n: translate_to_solr_json_dsl({"size": 0, "query": n}, strict=True)["query"]
+        self.assertEqual(q({"terms": {"T": [-1.0, 6.0]}}), q({"terms": {"T": [-1, 6]}}))
+        self.assertEqual(q({"term": {"T": 6.0}}), q({"term": {"T": 6}}))
+        self.assertIn("2.5", q({"term": {"T": 2.5}}))
+
+
+class TestAnEmptyTerm(unittest.TestCase):
+    """`{"term": {"URL": ""}}` under a must_not (the explain's "not empty"): `-(URL:)` is a syntax error in Solr; `URL:""` matches the empty string."""
+
+    def test_an_empty_value_is_written_as_an_empty_phrase(self):
+        q = translate_to_solr_json_dsl({"size": 0, "query": {"bool": {"must": [{"exists": {"field": "URL"}}], "must_not": [{"term": {"URL": ""}}]}}}, strict=True)["query"]
+        self.assertIn('URL:""', q)
+        self.assertNotIn("URL:)", q)
+
+
+class TestMetadataCountNegationAndUnanalysedFields(unittest.TestCase):
+    """What clickbench's explain-written bodies need beyond the forms above."""
+
+    def test_value_count_over_a_metadata_field_counts_documents(self):
+        # clickbench counts the values of _index, which every document has once. Solr has no such field.
+        result = _convert_aggregations_to_facets({"c": {"value_count": {"field": "_index"}}})
+        self.assertEqual("countvals(id)", result["c"])
+
+    def test_a_bool_with_only_must_not_nested_in_must_keeps_every_document_it_does_not_exclude(self):
+        # Lucene reads a group made of one prohibited clause as matching nothing, so +(-(x)) selects no
+        # document where OpenSearch selects all but x. Solr rewrites only a pure-negative query at the top.
+        body = {"query": {"bool": {"must": [{"term": {"a": "1"}}, {"bool": {"must_not": [{"term": {"b": "2"}}]}}]}}}
+        self.assertEqual("+(a:1) +(*:* -(b:2))", translate_to_solr_json_dsl(body)["query"])
+
+    @staticmethod
+    def _q(kind, value):
+        return translate_to_solr_json_dsl({"query": {kind: {"message": {"value": value}}}}, strict=True)["query"]
+
+    def test_an_upper_case_wildcard_or_regexp_on_a_field_stored_as_written_is_translated(self):
+        # a keyword field is a Solr string field, whose terms the Lucene syntax does not lower-case
+        self.addCleanup(set_unanalysed_fields, ())
+        set_unanalysed_fields({"message"})
+        self.assertEqual("message:*Google*", self._q("wildcard", "*Google*"))
+        self.assertEqual("message:/[A-Z].*/", self._q("regexp", "[A-Z].*"))
+
+    def test_the_field_must_be_the_one_stored_as_written(self):
+        self.addCleanup(set_unanalysed_fields, ())
+        set_unanalysed_fields({"other"})
+        with self.assertRaises(UntranslatableError):
+            self._q("wildcard", "*Google*")
+
+
+class TestAnInlineTaskAndTheDefaultProcedure(unittest.TestCase):
+    """clickbench: the PPL procedure is the upstream default, and its schedule is one inline put-settings that carries no name."""
+
+    FILES = {
+        "default.json": """{
+  "name": "ppl", "default": true,
+  "schedule": [ {{ benchmark.collect(parts="ppl/schedule.json") }} ]
+},
+{
+  "name": "dsl", "default": false,
+  "schedule": [ {"operation": "search"} ]
+}""",
+        "ppl/schedule.json": """{
+    "operation": {
+      "operation-type": "put-settings",
+      "body": {"transient": {"x": "{{legacy | default("false")}}"}}
+    }
+  }""",
+    }
+
+    def _run(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._excluded_operations.clear()
+        wc._excluded_operations["gone"] = "no Solr translation"
+        out = tempfile.mkdtemp()
+        for name, text in self.FILES.items():
+            path = os.path.join(out, "test_procedures", name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        issues = []
+        _remove_excluded_tasks(out, "w", issues)
+        return out, issues
+
+    def test_an_inline_task_of_a_type_with_no_counterpart_is_cut_and_the_procedure_that_only_had_it_goes(self):
+        out, issues = self._run()
+        with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn('"name": "ppl"', text)
+        self.assertIn('"name": "dsl"', text)
+        self.assertFalse(os.path.exists(os.path.join(out, "test_procedures", "ppl", "schedule.json")))
+        self.assertTrue(any("inline task of type 'put-settings'" in i for i in issues), issues)
+
+    def test_the_first_procedure_left_is_the_default_when_the_default_was_cut(self):
+        out, issues = self._run()
+        with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+            self.assertIn('"default": true', f.read())
+        self.assertTrue(any("'dsl' is the default" in i for i in issues), issues)

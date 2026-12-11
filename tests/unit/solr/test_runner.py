@@ -32,6 +32,7 @@ from solrorbit.worker_coordinator.runner import (
     _translate_ndjson_batch,
     _translate_ndjson_stream,
     _write_zone_into_dates,
+    _coerce_integers,
     SolrBulkIndex,
     SolrCollectionMetrics,
     SolrNodeMetrics,
@@ -151,10 +152,27 @@ class TestWriteZoneIntoDates(unittest.TestCase):
         _write_zone_into_dates(doc, frozenset({"date"}))
         self.assertEqual("2009-06-16T09:55:57.320", doc["title"])
 
+    def test_a_day_alone_is_midnight_and_a_space_is_a_t(self):
+        doc = {"EventDate": "2013-07-15", "EventTime": "2013-07-15 04:20:55", "other": "2013-07-15"}
+        _write_zone_into_dates(doc, frozenset({"EventDate", "EventTime"}))
+        self.assertEqual({"EventDate": "2013-07-15T00:00:00Z", "EventTime": "2013-07-15T04:20:55Z", "other": "2013-07-15"}, doc)
+
     def test_a_value_that_is_not_a_date_is_left(self):
         doc = {"date": "yesterday", "n": 3}
         _write_zone_into_dates(doc, frozenset({"date", "n"}))
         self.assertEqual({"date": "yesterday", "n": 3}, doc)
+
+
+class TestCoerceIntegers(unittest.TestCase):
+    def test_the_fraction_of_a_number_or_a_numeric_string_is_dropped_in_the_named_fields(self):
+        doc = {"a": "800.94", "b": 700.9, "c": "-3.5", "d": "12", "e": "800.94", "o": {"a": "1.5"}}
+        _coerce_integers(doc, frozenset({"a", "b", "c", "d", "o"}))
+        self.assertEqual({"a": 800, "b": 700, "c": -3, "d": "12", "e": "800.94", "o": {"a": 1}}, doc)
+
+    def test_a_value_that_is_not_a_number_is_left(self):
+        doc = {"a": "abc", "b": True, "c": None}
+        _coerce_integers(doc, frozenset({"a", "b", "c"}))
+        self.assertEqual({"a": "abc", "b": True, "c": None}, doc)
 
 
 class TestTranslateNdjsonBatch(unittest.TestCase):
