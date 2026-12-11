@@ -27,6 +27,7 @@ from solrorbit import exceptions
 from solrorbit.worker_coordinator.runner import (
     RawRequest,
     _translate_ndjson_batch,
+    _translate_ndjson_stream,
     SolrBulkIndex,
     SolrCollectionMetrics,
     SolrNodeMetrics,
@@ -104,6 +105,27 @@ class TestFieldNameNormalization(unittest.TestCase):
         query = {"exists": {"field": "country_code.raw"}}
         result = _translate_query_node(query)
         self.assertEqual("country_code_raw:[* TO *]", result)
+
+
+class TestTranslateNdjsonStreamGeneratedIds(unittest.TestCase):
+    """A document without an id gets a new one each time it is read, so indexing it again adds a document
+    and does not replace the first one (the unique key is the only thing Solr compares)."""
+
+    def test_identical_documents_without_id_get_different_ids(self):
+        lines = ['{"title": "same"}', '{"title": "same"}', '{"title": "same"}']
+        docs = list(_translate_ndjson_stream(lines))
+        self.assertEqual(3, len(docs))
+        self.assertEqual(3, len({d["id"] for d in docs}))
+
+    def test_identical_documents_after_an_action_without_id_get_different_ids(self):
+        lines = ['{"index": {"_index": "c"}}', '{"title": "same"}', '{"index": {"_index": "c"}}', '{"title": "same"}']
+        docs = list(_translate_ndjson_stream(lines))
+        self.assertEqual(2, len(docs))
+        self.assertEqual(2, len({d["id"] for d in docs}))
+
+    def test_an_id_given_by_the_action_is_kept(self):
+        lines = ['{"index": {"_id": "a"}}', '{"title": "same"}', '{"index": {"_id": "a"}}', '{"title": "same"}']
+        self.assertEqual(["a", "a"], [d["id"] for d in _translate_ndjson_stream(lines)])
 
 
 class TestTranslateNdjsonBatch(unittest.TestCase):
@@ -263,6 +285,32 @@ class TestSolrBulkIndex(unittest.TestCase):
         self.assertEqual(1, mock_sc.add.call_count)
         added_docs = mock_sc.add.call_args[0][1]
         self.assertEqual(3, len(added_docs))
+
+
+class TestSolrBulkIndexHandler(unittest.TestCase):
+    """The handler a batch is posted to is the operation's parameter."""
+
+    def _call(self, **extra):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": ['{"index": {"_id": "1"}}', '{"title": "doc"}'], "bulk-size": 500}
+        params.update(extra)
+        result = _run(SolrBulkIndex()(mock_sc, params))
+        self.assertTrue(result["success"])
+        return mock_sc.add.call_args.kwargs
+
+    def test_the_default_is_the_default_handler_of_the_client(self):
+        self.assertNotIn("handler", self._call())
+
+    def test_the_handler_is_passed_on_to_every_batch(self):
+        self.assertEqual("update/json/docs", self._call(**{"update-handler": "update/json/docs"})["handler"])
+
+    def test_the_final_short_batch_goes_to_the_same_handler(self):
+        mock_sc = MagicMock()
+        lines = [x for i in range(3) for x in ('{"index": {"_id": "%d"}}' % i, '{"title": "doc"}')]
+        _run(SolrBulkIndex()(mock_sc, {"collection": "test", "corpus": lines, "bulk-size": 2, "update-handler": "update/json/docs"}))
+        self.assertEqual(2, mock_sc.add.call_count)
+        self.assertEqual(["update/json/docs"] * 2, [c.kwargs["handler"] for c in mock_sc.add.call_args_list])
 
 
 class TestSolrBulkIndexUpdateActions(unittest.TestCase):

@@ -38,11 +38,6 @@
     "level": "INFO"
   },
   "loggers": {
-    "opensearch": {
-      "handlers": ["benchmark_log_handler"],
-      "level": "WARNING",
-      "propagate": false
-    },
     "benchmark.profile": {
       "handlers": ["benchmark_profile_handler"],
       "level": "INFO",
