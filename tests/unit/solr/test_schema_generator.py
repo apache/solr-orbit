@@ -64,6 +64,7 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
             xml = generate_schema_xml(field_defs)
             self.assertIn('<fieldType name="location_rptg" class="solr.RptWithGeometrySpatialField" spatialContextFactory="JTS"', xml)
             self.assertIn('<field name="shape" type="location_rptg"', xml)
+            self.assertIn('validationRule="repairBuffer0"', xml)
             with self.assertRaises(ValueError):
                 set_shape_field_type("geo3d")
         finally:

@@ -1149,7 +1149,7 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
     schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields, unique_key="id", name=collection_name)
     if _has_geo_polygon:
         schema_xml = schema_xml.replace('class="solr.SpatialRecursivePrefixTreeFieldType"',
-                                        'class="solr.SpatialRecursivePrefixTreeFieldType" spatialContextFactory="JTS"')
+                                        'class="solr.SpatialRecursivePrefixTreeFieldType" spatialContextFactory="JTS" validationRule="repairBuffer0"')
     if companions:
         schema_xml = schema_xml.replace(
             "  <!-- Fields -->",

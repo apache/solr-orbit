@@ -4644,6 +4644,7 @@ class TestGeoDistanceAndPolygon(unittest.TestCase):
         _ops, with_polygon = self._convert({"poly": {"query": self.POLYGON}})
         _ops, without = self._convert({"near": {"query": self.DISTANCE}})
         self.assertIn('spatialContextFactory="JTS"', with_polygon)
+        self.assertIn('validationRule="repairBuffer0"', with_polygon)  # OpenSearch indexes a self-intersecting polygon; Solr refuses the whole batch by default
         self.assertNotIn("JTS", without)
 
     def test_a_polygon_says_where_the_jar_goes(self):
@@ -4708,6 +4709,7 @@ class TestGeoShapeQuery(unittest.TestCase):
         _ops, with_polygon = self._convert({"poly": self.POLYGON})
         _ops, envelope_only = self._convert({"box": self.ENVELOPE})
         self.assertIn('spatialContextFactory="JTS"', with_polygon)
+        self.assertIn('validationRule="repairBuffer0"', with_polygon)  # OpenSearch indexes a self-intersecting polygon; Solr refuses the whole batch by default
         self.assertNotIn("JTS", envelope_only)
 
     def test_a_relation_a_hole_or_another_shape_type_is_left_out(self):

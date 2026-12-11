@@ -371,7 +371,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
     if any(config["type"] == SHAPE_FIELD_TYPES["rptg"] for config in field_defs.values()):
         # The geometry is kept in doc values and checked, so the grid is only for speed: the type's own default distErrPct is 0.15.
         rptg_xml = ('\n  <!-- Spatial: a shape, checked against its stored geometry; needs JTS 1.18.0 or older with Spatial4j 0.8 -->\n'
-                    '  <fieldType name="location_rptg" class="solr.RptWithGeometrySpatialField" spatialContextFactory="JTS"\n'
+                    '  <fieldType name="location_rptg" class="solr.RptWithGeometrySpatialField" spatialContextFactory="JTS" validationRule="repairBuffer0"\n'
                     '             geo="true" maxDistErr="0.001" distanceUnits="kilometers" />\n')
 
     schema_xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
