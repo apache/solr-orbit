@@ -92,7 +92,7 @@ def extract_sort_parameter(body: dict) -> str:
         body: OpenSearch query body dict with optional "sort" key
 
     Returns:
-        Solr sort parameter string (e.g., "name_raw desc, _score asc")
+        Solr sort parameter string (e.g., "name_raw desc, score asc")
         or None if no sort clause present
 
     Examples:
@@ -102,28 +102,32 @@ def extract_sort_parameter(body: dict) -> str:
     if not isinstance(body, dict) or "sort" not in body:
         return None
     sort_clauses = body["sort"]
-    if isinstance(sort_clauses, dict):
+    if isinstance(sort_clauses, (dict, str)):
         sort_clauses = [sort_clauses]
     solr_sorts = []
     for clause in sort_clauses:
         if isinstance(clause, str):
-            # Normalize field name before adding to sort
-            field = normalize_field_name(clause.split()[0] if " " in clause else clause)
-            suffix = " " + clause.split()[1] if " " in clause else ""
-            solr_sorts.append(field + suffix)
+            parts = clause.split()
+            pairs = [(parts[0], parts[1] if len(parts) > 1 else None)] if parts else []
         elif isinstance(clause, dict):
+            pairs = []
             for field, order_info in clause.items():
-                if field == "_score":
-                    continue
-                # Normalize field name
-                field = normalize_field_name(field)
                 if isinstance(order_info, dict):
-                    order = order_info.get("order", "asc")
+                    order = order_info.get("order")
                 elif isinstance(order_info, str):
                     order = order_info
                 else:
-                    order = "asc"
-                solr_sorts.append(f"{field} {order}")
+                    order = None
+                pairs.append((field, order))
+        else:
+            continue
+        for field, order in pairs:
+            # Solr has no field "_doc" (OpenSearch's index order) and calls the score "score"; it refuses a sort without
+            # a direction, which OpenSearch defaults to asc for a field and desc for the score
+            if field == "_doc":
+                continue
+            field = "score" if field == "_score" else normalize_field_name(field)
+            solr_sorts.append(f"{field} {order or ('desc' if field == 'score' else 'asc')}")
     return ", ".join(solr_sorts) if solr_sorts else None
 
 
