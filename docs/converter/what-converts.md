@@ -25,6 +25,9 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `avg` / `sum` / `min` / `max` aggregations | Converted to Solr function query stats |
 | `stats` aggregations | Converted to four function facets, `<name>_min`, `<name>_max`, `<name>_sum` and `<name>_avg` |
 | Operation names with the token `agg` | Renamed to `facet` (`country_agg_cached` → `country_facet_cached`), along with the test procedures that schedule them, their `<name>_*` parameters and the keys `workload.py` registers value sources under; test procedure names are kept |
+| Operation names with the words `scroll`, `date_histogram` or `function_score` | Renamed `cursor_pagination`, `date_range` and `function_query`, what Solr calls them (`date_histogram_fixed_interval` → `date_range_fixed_interval`), with their `<name>_*` parameters like the ones named after agg |
+| `data-url` at the top of a workload, `#COMMENT` keys in tasks and corpora | Removed: solr-orbit reads each corpus's own `base-url` and nothing reads these keys |
+| The word OpenSearch in a workload's or procedure's `description` | Replaced with Solr; other fields are left as they are |
 | `index-stats` and `node-stats` | Renamed `collection-metrics` and `node-metrics`, together with their `<name>_*` parameters (`index_stats_iterations` becomes `collection_metrics_iterations`) |
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
 | `cluster-health` | Kept, with `index` renamed to `collection`; Solr Orbit's runner waits for the collection's health in CLUSTERSTATUS |
@@ -41,6 +44,7 @@ These constructs are flagged in `CONVERTED.md` but not automatically converted:
 | Custom analyzers in mapping | Configset `schema.xml` must be created manually |
 | `multi_match` queries | Partially converted; review field list for Solr equivalents |
 | `date_histogram` without a date range on its field in the query | `start` and `end` are the placeholders `REPLACE_WITH_START` and `REPLACE_WITH_END`; set them to the data's range |
+| A task that repeats `GET /_stats` or `POST /<index>/_refresh` on a schedule | Written as `CLUSTERSTATUS` of the collection (one client, every 10 s) and a commit (every 30 s). This is lighter or different work than the original: the state has no index statistics, and a commit flushes to disk where a refresh only reopens the reader. `CONVERTED.md` says so for each task |
 
 ## Skipped (with TODO comment)
 
