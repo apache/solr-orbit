@@ -763,8 +763,9 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 
 # Fields whose documents carry arrays, by collection. The mapping cannot say so (every OpenSearch field may hold several values)
 # and Solr refuses a second value in a field that is not multiValued. big5's `tags` is an array in every document, one element
-# in the sample, and no operation sorts on it (Solr cannot sort on a multiValued field).
-_MULTI_VALUED_FIELDS = {"big5": ("tags",), "sonested": ("tag",)}
+# in the sample, and no operation sorts on it (Solr cannot sort on a multiValued field). so's `tags` is an array in 264 of the 1,000
+# documents of its test corpus, and Solr refuses every document that carries more than one.
+_MULTI_VALUED_FIELDS = {"big5": ("tags",), "sonested": ("tag",), "so": ("tags",)}
 
 # Fields whose documents carry a date with no zone (`2009-06-16T09:55:57.320`), by collection. OpenSearch reads one as UTC; Solr's
 # date field refuses it, and an update processor chain does not reach the child documents of a nested field, so the bulk-index

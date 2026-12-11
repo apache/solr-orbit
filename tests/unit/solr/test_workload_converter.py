@@ -1738,6 +1738,11 @@ class TestMultiValuedFieldsOfAWorkload(unittest.TestCase):
         self.assertRegex(schema, r'<field name="tags" [^>]*multiValued="true"')
         self.assertNotRegex(schema, r'<field name="other" [^>]*multiValued')
 
+    def test_tags_of_so_is_multivalued(self):
+        schema = self._schema("so")
+        self.assertRegex(schema, r'<field name="tags" [^>]*multiValued="true"')
+        self.assertNotRegex(schema, r'<field name="other" [^>]*multiValued')
+
     def test_another_collection_is_left_alone(self):
         self.assertNotIn("multiValued", self._schema("geonames").split("<uniqueKey>")[0].split("Workload fields")[1])
 
