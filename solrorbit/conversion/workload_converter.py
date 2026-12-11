@@ -324,6 +324,8 @@ _renamed_operations = {}
 
 # Operations left out of the output, by name (after renaming), with the reason; filled as operations are converted
 _excluded_operations = {}
+# the reason of every skipped item as CONVERTED.md lists it, named or not
+_skip_reasons = {}
 
 # Solr field types of the converted schemas, by (collection, field name); filled when the config sets are generated
 _field_types = {}
@@ -644,6 +646,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _excluded_operations.clear()
     _transforms.clear()
     _transform_waits.clear()
+    _skip_reasons.clear()
     _field_types.clear()
     _excluded_procedures.clear()
     _setup.update(collection=None, shards=1, replicas=1, sorted=_declares_index_sort(source_dir))
@@ -2461,7 +2464,9 @@ def _exclude(op, reason, skipped, label=None):
     if name:
         # a task that names the operation is taken out by name; an inline one with no name goes with the task it sits in
         _excluded_operations[name] = reason
-    skipped.append(label or name or op.get("operation-type") or "?")
+    item = label or name or op.get("operation-type") or "?"
+    _skip_reasons.setdefault(item, reason)
+    skipped.append(item)
     return False
 
 
@@ -3306,6 +3311,15 @@ def _write_converted_marker(output_dir: str, source_dir: str, skipped: list, iss
     skipped_section = ""
     if skipped:
         skipped_section = "\n## Skipped Operations\n\n" + "\n".join(f"- `{op}`" for op in skipped) + "\n"
+        # an operation left out by its type has no reason in its label: list each reason once, with the operations it covers
+        by_reason = {}
+        for op in skipped:
+            if op in _skip_reasons and " (" not in op:
+                by_reason.setdefault(_skip_reasons[op], []).append(op)
+        if by_reason:
+            skipped_section += "\n### Why they were left out\n\n" + "\n".join(
+                f"- {reason}: " + ", ".join(f"`{op}`" for op in ops[:3]) + (f" and {len(ops) - 3} more" if len(ops) > 3 else "")
+                for reason, ops in ((r, list(dict.fromkeys(o))) for r, o in by_reason.items())) + "\n"
 
     issues_section = ""
     if issues:

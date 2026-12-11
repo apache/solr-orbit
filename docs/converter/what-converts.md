@@ -91,6 +91,8 @@ A search body with a query type or an aggregation that has no Solr translation i
 | `auto_date_histogram` | The interval comes from the matched data while the aggregation runs; a range facet is given the interval in the request |
 | The `polling-ingest-index-only` procedure of geonames | It measures OpenSearch pulling documents from a Kafka topic into an index; Solr has no such ingestion, its Kafka consumer is the CrossDC manager, a separate process that replays mirrored Solr requests |
 | The `append-fast-with-conflicts` procedure of geonames | Its settings are OpenSearch index settings that Solr does not read, and upstream's setup it runs appends only, so it would measure what `append-no-conflicts-index-only` measures under a name that promises more |
+| The `percolate` query (the percolator workload) | It matches one document against a set of stored queries. Solr's core has no counterpart; a request-time form is proposed in SOLR-4587 and apache/solr#2382 (a draft). The operations are named for that mechanism, so they are left out, not answered by a different one |
+| Data streams with an ISM rollover policy (`create-data-stream`, `delete-data-stream`, the benchmark_logs workload) | A data stream rolls its write index over by size or document count under a lifecycle policy. Solr's time-routed aliases create a collection per slice of the document's own timestamp and have no size or count trigger (Reference Guide, Aliases). The searches of the workload are those of big5 |
 
 The `use_snapshot` branch of a shared setup is dropped, so the corpus is always indexed.
 
