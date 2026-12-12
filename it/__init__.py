@@ -45,7 +45,9 @@ CONFIG_NAMES = ["in-memory-it"]
 #: "or" rather than a get() default: a workflow passes the variable through
 #: whether or not its input was filled in, so the key is present and empty
 #: rather than absent, and a get() default never applies.
-DEFAULT_DISTRIBUTIONS = "9.11.0,10.0.0"
+#: Only the versions that downloads.apache.org still serves can be downloaded by
+#: the default release repository; it keeps the newest release of each branch.
+DEFAULT_DISTRIBUTIONS = "9.11.0,10.1.0"
 DISTRIBUTIONS = [v.strip() for v in
                  (os.environ.get("IT_DISTRIBUTIONS") or DEFAULT_DISTRIBUTIONS).split(",")
                  if v.strip()]
@@ -85,15 +87,6 @@ def random_benchmark_config(t):
 def benchmark_in_mem(t):
     @functools.wraps(t)
     @pytest.mark.parametrize("cfg", ["in-memory-it"])
-    def wrapper(cfg, *args, **kwargs):
-        t(cfg, *args, **kwargs)
-
-    return wrapper
-
-
-def benchmark_os(t):
-    @functools.wraps(t)
-    @pytest.mark.parametrize("cfg", ["os-it"])
     def wrapper(cfg, *args, **kwargs):
         t(cfg, *args, **kwargs)
 
@@ -154,7 +147,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-def check_prerequisites():
+def require_docker():
     if process.run_subprocess_with_logging("docker ps") != 0:
         raise AssertionError("Docker must be installed and the daemon must be up and running to run integration tests.")
     try:
@@ -204,16 +197,13 @@ class TestCluster:
             raise AssertionError("Failed to install node {}.".format(distribution_version), e)
 
     def start(self, test_run_id):
-        # Java 21: "bundled" is an OpenSearch notion (its distributions ship a JDK,
-        # Solr's do not) and resolved to a nonexistent JAVAbundled_HOME. Left to
-        # itself the resolver picks the lowest allowed JDK, which is 11 and cannot
-        # start Solr 10.
+        # Name the JDK: left to itself the resolver picks the lowest allowed one,
+        # which is 11 and cannot start Solr 10.
         cmd = "start --runtime-jdk=21 --installation-id={} --test-run-id={}".format(self.installation_id, test_run_id)
         if solrorbit(self.cfg, cmd) != 0:
             raise AssertionError("Failed to start test cluster.")
         solr_client = client.ClientFactory(hosts=[{"host": "127.0.0.1", "port": self.http_port}], client_options={}).create()
-        # client.wait_for_rest_layer was an OpenSearch helper; SolrClient carries its
-        # own readiness check.
+        # SolrClient waits until the cluster answers.
         solr_client.wait_for_cluster_ready()
 
     def stop(self):
@@ -261,7 +251,6 @@ def build_docker_image():
 
 
 def setup_module():
-    check_prerequisites()
     install_integration_test_config()
 
 
