@@ -256,6 +256,11 @@ _SNAPSHOT_REASON = ("snapshots need a repository that Solr declares in the node'
 _PPL_REASON = ("it is a search in PPL, the piped query language of OpenSearch's SQL plugin (/_plugins/_ppl), which Solr does not have; "
                "the nearest Solr form is its SQL handler (/sql, another language, a module to enable) and needs a translation per query")
 
+# A flush of every index (POST /_flush) would answer 404 on Solr, which commits one collection at a time; the commit of each collection
+# is written after the bulk operation
+_FLUSH_ALL_REASON = ("it flushes every index (/_flush), a path Solr does not have, since a commit is per collection; "
+                     "the converter writes a commit of each collection after the bulk operation")
+
 _AUTO_DATE_HISTOGRAM_REASON = ("auto_date_histogram picks its bucket interval from the matched data while the aggregation runs; Solr has no such "
                                "aggregation and a range facet takes the interval in the request, so a port would time a fixed-gap range "
                                "facet, not the operation")
@@ -3043,6 +3048,10 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     if op_type == "raw-request" and str(op.get("path", "")).startswith("/_plugins/_ppl"):
         logger.warning("Skipping operation '%s': %s", op_name, _PPL_REASON)
         return _exclude(op, _PPL_REASON, skipped)
+
+    if op_type == "raw-request" and str(op.get("path", "")).startswith("/_flush"):
+        logger.warning("Skipping operation '%s': %s", op_name, _FLUSH_ALL_REASON)
+        return _exclude(op, _FLUSH_ALL_REASON, skipped)
 
     if op_type in _UNSUPPORTED_OPS or op_type in _NO_RUNNER_OPS:
         logger.warning("Skipping unsupported operation '%s' (type: %s)", op_name, op_type)

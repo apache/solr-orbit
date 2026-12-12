@@ -1143,6 +1143,18 @@ class TestPluginAndGrpcOperationsAreLeftOut(unittest.TestCase):
         kept = _convert_operation(op, [], skipped, "", "")
         return kept, skipped, wc._excluded_operations
 
+    def test_a_flush_of_every_index_is_left_out_with_the_reason(self):
+        kept, skipped, excluded = self._convert({"name": "flush-all", "operation-type": "raw-request", "path": "/_flush?force=true",
+                                                 "method": "POST"})
+        self.assertFalse(kept)
+        self.assertEqual(1, len(skipped))
+        self.assertIn("/_flush", excluded["flush-all"])
+
+    def test_a_flush_of_one_index_is_kept_as_it_was(self):
+        kept, skipped, _ = self._convert({"name": "flush-index", "operation-type": "raw-request", "path": "/elb_logs/_flush", "method": "POST"})
+        self.assertTrue(kept)
+        self.assertEqual([], skipped)
+
     def test_a_ppl_request_is_left_out_with_the_reason(self):
         kept, skipped, excluded = self._convert({"name": "ppl-term", "operation-type": "raw-request", "path": "/_plugins/_ppl",
                                                  "method": "POST", "body": {"query": "source = x | head 10"}})
