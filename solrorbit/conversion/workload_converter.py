@@ -1377,8 +1377,14 @@ def _find_operation(workload, op_name):
 _DESCRIPTION = re.compile(r'("description"\s*:\s*")((?:[^"\\]|\\.)*)(")')
 
 
+# OpenSearch followed by the name of one of its own features: "PPL" is its query language and "analytics engine" what runs it.
+# Solr has neither, so "Solr PPL" and "Solr analytics engine" would state something false.
+_OPENSEARCH_NAME = re.compile(r"\bOpenSearch\b(?!\s+(?:PPL|analytics engine)\b)")
+
+
 def _name_solr_in_descriptions(output_dir: str):
-    """Say Solr where a workload's or a procedure's description says OpenSearch (the wording is otherwise upstream's)."""
+    """Say Solr where a workload's or a procedure's description says OpenSearch (the wording is otherwise upstream's), except
+    where it names a feature only OpenSearch has."""
     for root, dirs, files in os.walk(output_dir):
         dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
         for entry in files:
@@ -1386,7 +1392,7 @@ def _name_solr_in_descriptions(output_dir: str):
                 path = os.path.join(root, entry)
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
-                new_text = _DESCRIPTION.sub(lambda m: m.group(1) + re.sub(r"\bOpenSearch\b", "Solr", m.group(2)) + m.group(3), text)
+                new_text = _DESCRIPTION.sub(lambda m: m.group(1) + _OPENSEARCH_NAME.sub("Solr", m.group(2)) + m.group(3), text)
                 if new_text != text:
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(new_text)

@@ -2434,6 +2434,20 @@ class TestDescriptions(unittest.TestCase):
         self.assertEqual("OpenSearch stays", read["name"])
         self.assertEqual("OpenSearchy", read["other"])
 
+    def test_a_description_keeps_opensearch_before_a_feature_solr_does_not_have(self):
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        text = ('{"description": "TPC-H run as PPL queries against the OpenSearch analytics engine"}')
+        with open(os.path.join(out, "w.json"), "w", encoding="utf-8") as f:
+            f.write(text)
+        with open(os.path.join(out, "p.json"), "w", encoding="utf-8") as f:
+            f.write('{"description": "OpenSearch PPL queries on OpenSearch default settings"}')
+        wc._name_solr_in_descriptions(out)
+        with open(os.path.join(out, "w.json"), encoding="utf-8") as f:
+            self.assertEqual("TPC-H run as PPL queries against the OpenSearch analytics engine", json.load(f)["description"])
+        with open(os.path.join(out, "p.json"), encoding="utf-8") as f:
+            self.assertEqual("OpenSearch PPL queries on Solr default settings", json.load(f)["description"])
+
     def test_a_converted_workload_has_no_data_url_and_says_solr(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             src, dst = os.path.join(tmpdir, "w"), os.path.join(tmpdir, "out")
