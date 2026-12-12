@@ -56,6 +56,7 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `cluster-health` | Written as a read of the cluster state (`CLUSTERSTATUS`): a collection whose creation has returned is up, so the step waits for no status |
 | `force-merge` | Written as an `optimize`, which returns when the merge is done and keeps its request timeout; the commit and the wait for merges that follow it upstream are left out |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |
+| A test procedure that collects a schedule file whose every task was left out (a file of PPL queries) | Removed; when that would leave the workload with no procedure, it stays with the steps that load the corpus and its description says that the tasks of left-out operations were removed |
 
 ## Requires manual review
 

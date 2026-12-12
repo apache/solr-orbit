@@ -1185,6 +1185,47 @@ class TestAProcedureWhoseTasksAreAllLeftOutGoesToo(unittest.TestCase):
             self.assertEqual("main", json.loads("[" + re.sub(r"\{\{.*?\}\}", "", text) + "]")[0]["name"])
 
 
+class TestAWorkloadWhoseEveryProcedureIsLeftOutKeepsTheLoad(unittest.TestCase):
+    def _workload(self, src, second_procedure=False):
+        os.makedirs(os.path.join(src, "test_procedures", "ppl"))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write('{"version": 2, "indices": [], "operations": [{"name": "load", "operation-type": "search", "body": {"query": {"match_all": {}}}},'
+                    '{"name": "ppl-a", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", "body": {"query": "source = c"}}],'
+                    ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}')
+        text = ('{"name": "ppl-only", "description": "Loads the corpus and runs PPL queries", "default": true, "schedule": [{"operation": "load"},'
+                ' {{ benchmark.collect(parts="ppl/ppl-schedule.json") }}]}')
+        if second_procedure:
+            text += ',\n{"name": "load-only", "schedule": [{"operation": "load"}]}'
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write(text)
+        with open(os.path.join(src, "test_procedures", "ppl", "ppl-schedule.json"), "w") as f:
+            f.write('{"operation": "ppl-a"}')
+
+    def test_the_procedure_stays_with_its_load_and_says_its_tasks_are_gone(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self._workload(src)
+            result = convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                text = f.read()
+            procedure = json.loads(re.sub(r"\{\{.*?\}\}", "", text))
+            self.assertEqual("ppl-only", procedure["name"])
+            self.assertTrue(procedure["default"])
+            self.assertEqual([{"operation": "load"}], [t for t in procedure["schedule"] if t])
+            self.assertTrue(procedure["description"].startswith("Loads the corpus and runs PPL queries. Tasks that run an operation left out"))
+            self.assertNotIn("ppl-schedule.json", text)
+            self.assertFalse(os.path.exists(os.path.join(dst, "test_procedures", "ppl")))
+            self.assertTrue(any("ppl/ppl-schedule.json" in i and "keep other tasks" in i for i in result["issues"]), result["issues"])
+
+    def test_with_another_procedure_left_it_goes_as_before(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self._workload(src, second_procedure=True)
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                text = f.read()
+            self.assertNotIn("ppl-only", text)
+            self.assertIn('"name": "load-only"', text)
+
+
 class TestFilesOfLeftOutOperationsAreNotCopied(unittest.TestCase):
     """What only an operation that is left out uses (its definition, its query files, the procedure and the fragments that run it) is not written."""
 

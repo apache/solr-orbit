@@ -2802,7 +2802,9 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                 except OSError:
                     pass
 
-    # a procedure that collects a schedule file whose every task was left out has nothing left to run: it goes too
+    # a procedure that collects a schedule file whose every task was left out has nothing left to run: it goes too,
+    # unless that would leave the workload with no procedure at all: then it keeps the steps that load the corpus
+    survivors = _surviving_procedures(output_dir, removed_files) if task else 0
     for root, _dirs, files in os.walk(output_dir):
         if not task or os.path.relpath(root, output_dir).split(os.sep)[0] not in ("test_procedures", "."):
             continue
@@ -2813,22 +2815,83 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             cuts = {}
+            emptied = set()
+            kept_names = []
             for start, end in _object_spans(text).items():
                 segment = text[start:end]
                 found = re.search(r'"name"\s*:\s*"([^"]+)"', segment)
                 refs = re.findall(r'benchmark\.collect\s*\(\s*parts\s*=\s*"([^"]+)"', segment)
                 gone = [ref for ref in refs if any(r.endswith(ref.replace("../", "").lstrip("./")) for r in removed_files)
                         or not os.path.isdir(os.path.dirname(os.path.join(root, ref)))]
-                if found and '"schedule"' in segment and gone:
+                if not (found and '"schedule"' in segment and gone):
+                    continue
+                if survivors or (len(gone) == len(refs) and not re.search(r'"operation"\s*:', segment)):
                     cuts[(start, end)] = f"procedure '{found.group(1)}': every task of {gone[0]} was left out"
                     dropped_refs.extend((root, ref) for ref in refs)
+                else:
+                    # no procedure would be left, and tasks remain (another collected file, or one written in place): only the collect
+                    # of the vanished file goes
+                    emptied.update(gone)
+                    kept_names.append(found.group(1))
             if cuts:
                 text, dropped = _cut_spans(text, cuts)
+                issues.extend(f"removed {d}" for d in dropped)
+            for ref in emptied:
+                text, count = _drop_collect_of(text, ref)
+                if count:
+                    issues.append(f"removed the collect of {ref} from the procedures that keep other tasks: every task of it was left out")
+            for name in kept_names:
+                text, said = _say_tasks_were_left_out(text, name)
+                if not said:
+                    issues.append(f"procedure '{name}' lost tasks that were left out and its description was not changed: check it")
+            if cuts or emptied:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)
-                issues.extend(f"removed {d}" for d in dropped)
     _remove_orphaned_fragments(output_dir, dropped_refs, issues)
     _name_a_default_procedure(output_dir, issues)
+
+
+def _surviving_procedures(output_dir: str, removed_files: set) -> int:
+    """How many procedures collect no file that was left out, so a procedure that does can go without leaving the workload with none."""
+    count = 0
+    for root, _dirs, files in os.walk(output_dir):
+        if os.path.relpath(root, output_dir).split(os.sep)[0] not in ("test_procedures", "."):
+            continue
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            with open(os.path.join(root, entry), encoding="utf-8") as f:
+                text = f.read()
+            for start, end in _object_spans(text).items():
+                segment = text[start:end]
+                head = segment[:segment.find("{", 1)] if "{" in segment[1:] else segment
+                if not (re.search(r'"name"\s*:', head) and '"schedule"' in head):
+                    continue
+                refs = re.findall(r'benchmark\.collect\s*\(\s*parts\s*=\s*"([^"]+)"', segment)
+                if not any(any(r.endswith(ref.replace("../", "").lstrip("./")) for r in removed_files)
+                           or not os.path.isdir(os.path.dirname(os.path.join(root, ref))) for ref in refs):
+                    count += 1
+    return count
+
+
+_TASKS_LEFT_OUT = " Tasks that run an operation left out of the conversion were removed; CONVERTED.md lists them."
+
+
+def _say_tasks_were_left_out(text: str, name: str):
+    """Add to the description of the procedure ``name`` that its tasks of left-out operations are gone: upstream's text still says it runs them."""
+    pattern = re.compile(r'("name"\s*:\s*"' + re.escape(name) + r'"\s*,\s*"description"\s*:\s*")((?:[^"\\]|\\.)*)(")')
+    new_text, count = pattern.subn(lambda m: m.group(1) + m.group(2) + ("" if m.group(2).endswith(".") else ".") + _TASKS_LEFT_OUT + m.group(3),
+                                   text, count=1)
+    return new_text, bool(count)
+
+
+def _drop_collect_of(text: str, ref: str):
+    """Remove ``{{ benchmark.collect(parts="<ref>") }}`` and the comma that separates it from its neighbour; returns the text and how many were removed."""
+    call = r'\{\{\s*benchmark\.collect\s*\(\s*parts\s*=\s*"' + re.escape(ref) + r'"\s*\)\s*\}\}'
+    text, count = re.subn(call + r'\s*,\s*', "", text)
+    text, more = re.subn(r',\s*' + call, "", text)
+    text, last = re.subn(call, "", text)
+    return text, count + more + last
 
 
 def _name_a_default_procedure(output_dir: str, issues: list):
