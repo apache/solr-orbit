@@ -1624,7 +1624,9 @@ class RawRequest(SolrRunner):
     """
     Send an arbitrary HTTP request to any Solr endpoint.
 
-    A 4xx or 5xx response is reported as a failed request, like the other runners.
+    A 4xx or 5xx response is reported as a failed request, like the other runners. A request to ``/stream`` or ``/sql`` is
+    read further: both answer HTTP 200 when a statement fails and write the failure as an ``EXCEPTION`` tuple of the body, which
+    fails the request too.
 
     Params:
       - ``method`` (default "GET"), ``path``, ``body``, ``headers``
@@ -1643,6 +1645,11 @@ class RawRequest(SolrRunner):
         # raw_request returns error responses instead of raising; SolrRunner turns this
         # HTTPError into a BenchmarkTransportError, so the request counts as an error.
         resp.raise_for_status()
+        if path.split("?", 1)[0].rstrip("/").endswith(("/stream", "/sql")):
+            failure = _exception_tuple(resp)
+            if failure is not None:
+                raise exceptions.BenchmarkTransportError(
+                    f"{path.split('?', 1)[0]} failed: {failure}", status_code=resp.status_code, error="EXCEPTION", info=failure)
 
         return {
             "weight": 1,
@@ -1653,6 +1660,15 @@ class RawRequest(SolrRunner):
 
     def __str__(self):
         return "raw-request"
+
+
+def _exception_tuple(resp):
+    """The ``EXCEPTION`` of a ``/stream`` or ``/sql`` response, or None when there is none or the body is not a result set."""
+    try:
+        docs = resp.json()["result-set"]["docs"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return next((doc["EXCEPTION"] for doc in docs if isinstance(doc, dict) and "EXCEPTION" in doc), None)
 
 
 # ---------------------------------------------------------------------------

@@ -845,6 +845,39 @@ class TestRawRequest(unittest.TestCase):
         with self.assertRaises(exceptions.BenchmarkNotFoundError):
             _run(RawRequest()(self._client(404), {"path": "/api/collections/missing"}))
 
+    @staticmethod
+    def _answer(docs, path="/solr/c/stream?expr=search(c)"):
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = json.dumps({"result-set": {"docs": docs}}).encode()
+        mock_sc = MagicMock()
+        mock_sc.raw_request.return_value = resp
+        return mock_sc, {"path": path}
+
+    def test_an_exception_in_the_body_of_stream_or_sql_fails_the_request(self):
+        """/stream and /sql answer 200 for a statement that fails: the failure is in the body."""
+        for path in ("/solr/c/stream?expr=search(c)", "/solr/c/sql", "/solr/c/sql/"):
+            client, params = self._answer([{"EXCEPTION": "Unknown field", "EOF": True}], path)
+            with self.assertRaises(exceptions.BenchmarkTransportError) as ctx:
+                _run(RawRequest()(client, params))
+            self.assertIn("Unknown field", str(ctx.exception))
+
+    def test_a_result_of_stream_without_exception_succeeds(self):
+        client, params = self._answer([{"a": 1}, {"EOF": True}])
+        self.assertEqual(200, _run(RawRequest()(client, params))["http-status"])
+
+    def test_a_body_that_is_not_a_result_set_does_not_fail_a_request_to_stream(self):
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b"not json"
+        client = MagicMock()
+        client.raw_request.return_value = resp
+        self.assertEqual(200, _run(RawRequest()(client, {"path": "/solr/c/stream"}))["http-status"])
+
+    def test_another_path_is_not_read_for_an_exception(self):
+        client, params = self._answer([{"EXCEPTION": "x"}], "/solr/c/select?q=*:*")
+        self.assertEqual(200, _run(RawRequest()(client, params))["http-status"])
+
 
 if __name__ == "__main__":
     unittest.main()
