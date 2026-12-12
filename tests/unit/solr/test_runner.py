@@ -18,7 +18,9 @@
 """Unit tests for Solr runners (solrorbit/worker_coordinator/runner.py)"""
 
 import asyncio
+import json
 import unittest
+import urllib.parse
 from unittest.mock import MagicMock
 
 import requests
@@ -26,7 +28,11 @@ import requests
 from solrorbit import exceptions
 from solrorbit.worker_coordinator.runner import (
     RawRequest,
+    SolrStreamingExpression,
     _translate_ndjson_batch,
+    _translate_ndjson_stream,
+    _write_zone_into_dates,
+    _coerce_integers,
     SolrBulkIndex,
     SolrCollectionMetrics,
     SolrNodeMetrics,
@@ -104,6 +110,69 @@ class TestFieldNameNormalization(unittest.TestCase):
         query = {"exists": {"field": "country_code.raw"}}
         result = _translate_query_node(query)
         self.assertEqual("country_code_raw:[* TO *]", result)
+
+
+class TestTranslateNdjsonStreamGeneratedIds(unittest.TestCase):
+    """A document without an id gets a new one each time it is read, so indexing it again adds a document
+    and does not replace the first one (the unique key is the only thing Solr compares)."""
+
+    def test_identical_documents_without_id_get_different_ids(self):
+        lines = ['{"title": "same"}', '{"title": "same"}', '{"title": "same"}']
+        docs = list(_translate_ndjson_stream(lines))
+        self.assertEqual(3, len(docs))
+        self.assertEqual(3, len({d["id"] for d in docs}))
+
+    def test_identical_documents_after_an_action_without_id_get_different_ids(self):
+        lines = ['{"index": {"_index": "c"}}', '{"title": "same"}', '{"index": {"_index": "c"}}', '{"title": "same"}']
+        docs = list(_translate_ndjson_stream(lines))
+        self.assertEqual(2, len(docs))
+        self.assertEqual(2, len({d["id"] for d in docs}))
+
+    def test_an_id_given_by_the_action_is_kept(self):
+        lines = ['{"index": {"_id": "a"}}', '{"title": "same"}', '{"index": {"_id": "a"}}', '{"title": "same"}']
+        self.assertEqual(["a", "a"], [d["id"] for d in _translate_ndjson_stream(lines)])
+
+
+class TestWriteZoneIntoDates(unittest.TestCase):
+    """OpenSearch reads `2009-06-16T09:55:57.320` as UTC; a Solr date field refuses a date with no zone."""
+
+    def test_a_named_field_at_any_depth_gets_the_zone(self):
+        doc = {"created": "2009-06-16T07:28:42.770", "answers": [{"date": "2009-06-16T09:55:57.320"}, {"date": "2009-06-17T12:34:22"}]}
+        _write_zone_into_dates(doc, frozenset({"created", "date"}))
+        self.assertEqual("2009-06-16T07:28:42.770Z", doc["created"])
+        self.assertEqual(["2009-06-16T09:55:57.320Z", "2009-06-17T12:34:22Z"], [a["date"] for a in doc["answers"]])
+
+    def test_a_date_that_has_a_zone_is_left(self):
+        doc = {"date": "2009-06-16T09:55:57.320Z", "other": "2009-06-16T09:55:57+02:00"}
+        _write_zone_into_dates(doc, frozenset({"date", "other"}))
+        self.assertEqual({"date": "2009-06-16T09:55:57.320Z", "other": "2009-06-16T09:55:57+02:00"}, doc)
+
+    def test_a_field_that_is_not_named_is_left_even_when_it_looks_like_a_date(self):
+        doc = {"title": "2009-06-16T09:55:57.320", "date": "2009-06-16T09:55:57.320"}
+        _write_zone_into_dates(doc, frozenset({"date"}))
+        self.assertEqual("2009-06-16T09:55:57.320", doc["title"])
+
+    def test_a_day_alone_is_midnight_and_a_space_is_a_t(self):
+        doc = {"EventDate": "2013-07-15", "EventTime": "2013-07-15 04:20:55", "other": "2013-07-15"}
+        _write_zone_into_dates(doc, frozenset({"EventDate", "EventTime"}))
+        self.assertEqual({"EventDate": "2013-07-15T00:00:00Z", "EventTime": "2013-07-15T04:20:55Z", "other": "2013-07-15"}, doc)
+
+    def test_a_value_that_is_not_a_date_is_left(self):
+        doc = {"date": "yesterday", "n": 3}
+        _write_zone_into_dates(doc, frozenset({"date", "n"}))
+        self.assertEqual({"date": "yesterday", "n": 3}, doc)
+
+
+class TestCoerceIntegers(unittest.TestCase):
+    def test_the_fraction_of_a_number_or_a_numeric_string_is_dropped_in_the_named_fields(self):
+        doc = {"a": "800.94", "b": 700.9, "c": "-3.5", "d": "12", "e": "800.94", "o": {"a": "1.5"}}
+        _coerce_integers(doc, frozenset({"a", "b", "c", "d", "o"}))
+        self.assertEqual({"a": 800, "b": 700, "c": -3, "d": "12", "e": "800.94", "o": {"a": 1}}, doc)
+
+    def test_a_value_that_is_not_a_number_is_left(self):
+        doc = {"a": "abc", "b": True, "c": None}
+        _coerce_integers(doc, frozenset({"a", "b", "c"}))
+        self.assertEqual({"a": "abc", "b": True, "c": None}, doc)
 
 
 class TestTranslateNdjsonBatch(unittest.TestCase):
@@ -263,6 +332,125 @@ class TestSolrBulkIndex(unittest.TestCase):
         self.assertEqual(1, mock_sc.add.call_count)
         added_docs = mock_sc.add.call_args[0][1]
         self.assertEqual(3, len(added_docs))
+
+
+class TestSolrBulkIndexHandler(unittest.TestCase):
+    """The handler a batch is posted to is the operation's parameter."""
+
+    def _call(self, **extra):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": ['{"index": {"_id": "1"}}', '{"title": "doc"}'], "bulk-size": 500}
+        params.update(extra)
+        result = _run(SolrBulkIndex()(mock_sc, params))
+        self.assertTrue(result["success"])
+        return mock_sc.add.call_args.kwargs
+
+    def test_the_default_is_the_default_handler_of_the_client(self):
+        self.assertNotIn("handler", self._call())
+
+    def test_the_handler_is_passed_on_to_every_batch(self):
+        self.assertEqual("update/json/docs", self._call(**{"update-handler": "update/json/docs"})["handler"])
+
+    def test_the_final_short_batch_goes_to_the_same_handler(self):
+        mock_sc = MagicMock()
+        lines = [x for i in range(3) for x in ('{"index": {"_id": "%d"}}' % i, '{"title": "doc"}')]
+        _run(SolrBulkIndex()(mock_sc, {"collection": "test", "corpus": lines, "bulk-size": 2, "update-handler": "update/json/docs"}))
+        self.assertEqual(2, mock_sc.add.call_count)
+        self.assertEqual(["update/json/docs"] * 2, [c.kwargs["handler"] for c in mock_sc.add.call_args_list])
+
+
+class TestSolrBulkIndexEpochDateFields(unittest.TestCase):
+    """A number in a date field the workload names is an epoch, and `pdate` takes only ISO-8601."""
+
+    def _sent(self, lines, epoch_fields):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": lines, "bulk-size": 500}
+        if epoch_fields is not None:
+            params["epoch-date-fields"] = epoch_fields
+        _run(SolrBulkIndex()(mock_sc, params))
+        return mock_sc.add.call_args[0][1]
+
+    def test_epoch_seconds_become_an_iso_instant(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": 893966178, "status": 200}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual("1998-04-30T19:56:18Z", docs[0]["@timestamp"])
+        self.assertEqual(200, docs[0]["status"])
+
+    def test_epoch_millis_keep_the_milliseconds(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"ts": 893966178123}'], {"ts": "epoch_millis"})
+        self.assertEqual("1998-04-30T19:56:18.123Z", docs[0]["ts"])
+
+    def test_a_string_in_an_epoch_field_is_left_alone(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": "1998-04-30T19:56:18Z"}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual("1998-04-30T19:56:18Z", docs[0]["@timestamp"])
+
+    def test_every_value_of_a_multivalued_field_is_converted(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"ts": [0, 86400]}'], {"ts": "epoch_second"})
+        self.assertEqual(["1970-01-01T00:00:00Z", "1970-01-02T00:00:00Z"], docs[0]["ts"])
+
+    def test_a_number_in_a_field_the_workload_did_not_name_is_unchanged(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": 893966178, "size": 24736}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual(24736, docs[0]["size"])
+
+    def test_without_the_parameter_nothing_changes(self):
+        docs = self._sent(['{"index": {"_id": "1"}}', '{"@timestamp": 893966178}'], None)
+        self.assertEqual(893966178, docs[0]["@timestamp"])
+
+    def test_an_update_action_converts_the_fields_it_sets(self):
+        docs = self._sent(['{"update": {"_id": "7"}}', '{"doc": {"@timestamp": 893966178}}'],
+                          {"@timestamp": "epoch_second"})
+        self.assertEqual({"set": "1998-04-30T19:56:18Z"}, docs[0]["@timestamp"])
+
+
+class TestSolrBulkIndexGeoPointFields(unittest.TestCase):
+    """OpenSearch reads a point from `[lon, lat]`; `location_rpt` is single-valued and reads `"lat,lon"`."""
+
+    def _sent(self, line, geo_fields):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": ['{"index": {"_id": "1"}}', line], "bulk-size": 500}
+        if geo_fields is not None:
+            params["geo-point-fields"] = geo_fields
+        _run(SolrBulkIndex()(mock_sc, params))
+        return mock_sc.add.call_args[0][1][0]
+
+    def test_a_lon_lat_array_becomes_a_lat_lon_string(self):
+        doc = self._sent('{"location": [-86.158, 39.7684]}', ["location"])
+        self.assertEqual("39.7684,-86.158", doc["location"])
+
+    def test_a_point_inside_an_object_is_found(self):
+        doc = self._sent('{"geoip": {"country_name": "US", "location": [-2.0, 54.0]}}', ["location"])
+        self.assertEqual({"country_name": "US", "location": "54.0,-2.0"}, doc["geoip"])
+
+    def test_a_string_point_is_left(self):
+        self.assertEqual("54.0,-2.0", self._sent('{"location": "54.0,-2.0"}', ["location"])["location"])
+
+    def test_a_lat_lon_object_becomes_a_lat_lon_string(self):
+        # the noaa corpus writes {"station": {"location": {"lon": -95.0867, "lat": 30.3106}}}
+        self.assertEqual("30.3106,-95.0867",
+                         self._sent('{"location": {"lon": -95.0867, "lat": 30.3106}}', ["location"])["location"])
+        doc = self._sent('{"station": {"id": "A", "location": {"lat": 54.0, "lon": -2.0}}}', ["location"])
+        self.assertEqual({"id": "A", "location": "54.0,-2.0"}, doc["station"])
+
+    def test_an_object_that_is_not_just_a_lat_and_a_lon_is_left(self):
+        for point in ('{"lat": 54.0, "lon": -2.0, "alt": 3}', '{"lat": "54.0", "lon": "-2.0"}', '{"lat": 54.0}'):
+            self.assertEqual(__import__("json").loads(point), self._sent('{"location": %s}' % point, ["location"])["location"], point)
+
+    def test_an_array_of_other_than_two_numbers_is_left(self):
+        self.assertEqual([1, 2, 3], self._sent('{"location": [1, 2, 3]}', ["location"])["location"])
+        self.assertEqual(["a", "b"], self._sent('{"location": ["a", "b"]}', ["location"])["location"])
+
+    def test_a_nested_pair_in_a_field_the_workload_did_not_name_is_unchanged(self):
+        doc = self._sent('{"geoip": {"range": [1.5, 2.5]}}', ["location"])
+        self.assertEqual([1.5, 2.5], doc["geoip"]["range"])
+
+    def test_without_the_parameter_a_nested_point_is_unchanged(self):
+        doc = self._sent('{"geoip": {"location": [-86.158, 39.7684]}}', None)
+        self.assertEqual([-86.158, 39.7684], doc["geoip"]["location"])
 
 
 class TestSolrBulkIndexUpdateActions(unittest.TestCase):
@@ -457,6 +645,18 @@ class TestSolrOptimize(unittest.TestCase):
         _args, kwargs = client.optimize.call_args
         assert "maxSegments" not in kwargs
 
+    def test_a_request_timeout_reaches_the_client(self):
+        client = MagicMock()
+        _run(SolrOptimize()(client, {"collection": "c", "request-timeout": 7200}))
+        _args, kwargs = client.optimize.call_args
+        assert kwargs["timeout"] == 7200
+
+    def test_without_a_request_timeout_the_client_keeps_its_own(self):
+        client = MagicMock()
+        _run(SolrOptimize()(client, {"collection": "c"}))
+        _args, kwargs = client.optimize.call_args
+        assert "timeout" not in kwargs
+
     def test_it_reports_how_long_the_merge_took(self):
         client = MagicMock()
         result = _run(SolrOptimize()(client, {"collection": "c"}))
@@ -572,6 +772,54 @@ class TestRunnerRegistrationSmoke(unittest.TestCase):
         self.assertEqual(5, result["hits"])
 
 
+class TestStreamingExpression(unittest.TestCase):
+    @staticmethod
+    def _client(docs, status_code=200):
+        resp = requests.Response()
+        resp.status_code = status_code
+        resp.url = "http://localhost:8983/solr/source/stream"
+        resp._content = json.dumps({"result-set": {"docs": docs}}).encode()
+        mock_sc = MagicMock()
+        mock_sc.raw_request.return_value = resp
+        return mock_sc
+
+    def test_posts_the_expression_to_the_stream_handler_of_the_collection(self):
+        client = self._client([{"EOF": True, "RESPONSE_TIME": 3}])
+        _run(SolrStreamingExpression()(client, {"collection": "source", "expression": 'search(source,q="*:*")'}))
+        method, path, body, headers, timeout = client.raw_request.call_args.args
+        self.assertEqual(("POST", "/solr/source/stream"), (method, path))
+        self.assertIsNone(timeout)
+        self.assertEqual({"expr": ['search(source,q="*:*")']}, urllib.parse.parse_qs(body))
+        self.assertEqual("application/x-www-form-urlencoded", headers["Content-Type"])
+
+    def test_the_request_waits_as_long_as_the_operation_says(self):
+        client = self._client([{"EOF": True}])
+        _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "update(...)", "request-timeout": 1800}))
+        self.assertEqual(1800, client.raw_request.call_args.args[4])
+
+    def test_reports_what_update_indexed(self):
+        client = self._client([{"batchIndexed": 500, "totalIndexed": 500}, {"batchIndexed": 6, "totalIndexed": 506}, {"EOF": True}])
+        result = _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "update(...)"}))
+        self.assertEqual(506, result["weight"])
+        self.assertEqual("docs", result["unit"])
+
+    def test_counts_the_tuples_of_an_expression_without_update(self):
+        client = self._client([{"a": 1}, {"a": 2}, {"EOF": True}])
+        result = _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "search(...)"}))
+        self.assertEqual(2, result["weight"])
+
+    def test_an_exception_in_the_body_fails_the_request(self):
+        """/stream answers 200 for an expression that fails: the failure is in the body."""
+        client = self._client([{"EXCEPTION": "Error parsing fieldname", "EOF": True}])
+        with self.assertRaises(exceptions.BenchmarkTransportError) as ctx:
+            _run(SolrStreamingExpression()(client, {"collection": "source", "expression": "search(...)"}))
+        self.assertIn("Error parsing fieldname", str(ctx.exception))
+
+    def test_a_server_error_is_a_transport_error(self):
+        with self.assertRaises(exceptions.BenchmarkTransportError):
+            _run(SolrStreamingExpression()(self._client([], status_code=500), {"collection": "source", "expression": "search(...)"}))
+
+
 class TestRawRequest(unittest.TestCase):
     @staticmethod
     def _client(status_code):
@@ -596,6 +844,39 @@ class TestRawRequest(unittest.TestCase):
     def test_not_found_is_a_transport_error(self):
         with self.assertRaises(exceptions.BenchmarkNotFoundError):
             _run(RawRequest()(self._client(404), {"path": "/api/collections/missing"}))
+
+    @staticmethod
+    def _answer(docs, path="/solr/c/stream?expr=search(c)"):
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = json.dumps({"result-set": {"docs": docs}}).encode()
+        mock_sc = MagicMock()
+        mock_sc.raw_request.return_value = resp
+        return mock_sc, {"path": path}
+
+    def test_an_exception_in_the_body_of_stream_or_sql_fails_the_request(self):
+        """/stream and /sql answer 200 for a statement that fails: the failure is in the body."""
+        for path in ("/solr/c/stream?expr=search(c)", "/solr/c/sql", "/solr/c/sql/"):
+            client, params = self._answer([{"EXCEPTION": "Unknown field", "EOF": True}], path)
+            with self.assertRaises(exceptions.BenchmarkTransportError) as ctx:
+                _run(RawRequest()(client, params))
+            self.assertIn("Unknown field", str(ctx.exception))
+
+    def test_a_result_of_stream_without_exception_succeeds(self):
+        client, params = self._answer([{"a": 1}, {"EOF": True}])
+        self.assertEqual(200, _run(RawRequest()(client, params))["http-status"])
+
+    def test_a_body_that_is_not_a_result_set_does_not_fail_a_request_to_stream(self):
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b"not json"
+        client = MagicMock()
+        client.raw_request.return_value = resp
+        self.assertEqual(200, _run(RawRequest()(client, {"path": "/solr/c/stream"}))["http-status"])
+
+    def test_another_path_is_not_read_for_an_exception(self):
+        client, params = self._answer([{"EXCEPTION": "x"}], "/solr/c/select?q=*:*")
+        self.assertEqual(200, _run(RawRequest()(client, params))["http-status"])
 
 
 if __name__ == "__main__":
