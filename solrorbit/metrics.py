@@ -46,11 +46,11 @@ from solrorbit.visualizations.benchmark_report_renderer import render_results_ht
 class MetaInfoScope(Enum):
     """
     Defines the scope of a meta-information. Meta-information provides more context for a metric, for example the concrete version
-    of OpenSearch that has been benchmarked or environment information like CPU model or OS.
+    of Solr that has been benchmarked or environment information like CPU model or OS.
     """
     cluster = 1
     """
-    Cluster level meta-information is valid for all nodes in the cluster (e.g. the benchmarked OpenSearch version)
+    Cluster level meta-information is valid for all nodes in the cluster (e.g. the benchmarked Solr version)
     """
     node = 3
     """
@@ -840,7 +840,6 @@ def create_test_run(cfg, workload, test_procedure, workload_revision=None):
     pipeline = cfg.opts("test_run", "pipeline")
     workload_params = cfg.opts("workload", "params")
     cluster_config_params = cfg.opts("builder", "cluster_config.params")
-    plugin_params = cfg.opts("builder", "plugin.params")
     benchmark_version = version.version()
     benchmark_revision = version.revision()
     latency_percentiles = cfg.opts("workload", "latency.percentiles", mandatory=False,
@@ -857,7 +856,7 @@ def create_test_run(cfg, workload, test_procedure, workload_revision=None):
     environment, test_run_id, test_run_timestamp,
     pipeline, user_tags, workload,
     workload_params, test_procedure, cluster_config, cluster_config_params,
-    plugin_params, workload_revision, latency_percentiles=latency_percentiles,
+    workload_revision, latency_percentiles=latency_percentiles,
     throughput_percentiles=throughput_percentiles, cluster_config_instance=cluster_config_instance)
 
 
@@ -865,7 +864,7 @@ class TestRun:
     def __init__(self, benchmark_version, benchmark_revision, environment_name,
                  test_run_id, test_run_timestamp, pipeline, user_tags,
                  workload, workload_params, test_procedure, cluster_config,
-                 cluster_config_params, plugin_params,
+                 cluster_config_params,
                  workload_revision=None, cluster_config_revision=None,
                  distribution_version=None, distribution_flavor=None,
                  revision=None, results=None, meta_data=None, latency_percentiles=None, throughput_percentiles=None,
@@ -896,7 +895,6 @@ class TestRun:
         self.test_procedure = test_procedure
         self.cluster_config = cluster_config
         self.cluster_config_params = cluster_config_params
-        self.plugin_params = plugin_params
         self.workload_revision = workload_revision
         self.cluster_config_revision = cluster_config_revision
         self.distribution_version = distribution_version
@@ -963,8 +961,6 @@ class TestRun:
             d["workload-params"] = self.workload_params
         if self.cluster_config_params:
             d["cluster-config-instance-params"] = self.cluster_config_params
-        if self.plugin_params:
-            d["plugin-params"] = self.plugin_params
         # Add complete cluster-config specification for result portal display and time-series analysis
         if self.cluster_config_instance:
             d["cluster-config-spec"] = {
@@ -1005,8 +1001,6 @@ class TestRun:
             result_template["workload-params"] = self.workload_params
         if self.cluster_config_params:
             result_template["cluster-config-instance-params"] = self.cluster_config_params
-        if self.plugin_params:
-            result_template["plugin-params"] = self.plugin_params
         if self.meta_data:
             result_template["meta"] = self.meta_data
 
@@ -1028,7 +1022,7 @@ class TestRun:
                     time.from_is8601(d["test-run-timestamp"]),
                     d["pipeline"], user_tags, d["workload"], d.get("workload-params"),
                     d.get("test_procedure"), d["cluster-config-instance"],
-                    d.get("cluster-config-instance-params"), d.get("plugin-params"),
+                    d.get("cluster-config-instance-params"),
                     workload_revision=d.get("workload-revision"),
                     cluster_config_revision=cluster.get("cluster-config-revision"),
                     distribution_version=cluster.get("distribution-version"),
