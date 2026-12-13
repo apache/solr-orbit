@@ -45,7 +45,8 @@ from datetime import datetime, timezone
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import (GEO_POINT_LATLON_SUFFIX, set_bound_defaults, set_nested_fields_present, set_nested_leaf_types, set_range_fields, set_unanalysed_fields, take_translation_notes,
+from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_nested_fields_present, set_nested_leaf_types,
+                    set_range_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
 
 logger = logging.getLogger(__name__)
@@ -975,6 +976,43 @@ def _collect_geo_point_fields(rendered_workload: dict, source_dir: str) -> set:
     return found
 
 
+def _embedding_fields(rendered_workload: dict, index_body: dict) -> list:
+    """The (input field, output field) pairs of the ingest pipeline an index uses by default, when every processor of it is a text_embedding.
+
+    OpenSearch embeds the field of each pair with a model that runs in the cluster; the Solr counterpart is an update chain of the
+    config set that embeds it with the model of the collection's text-to-vector store. A pipeline with any other processor (grok, set,
+    remove) has no such counterpart as a whole, so nothing is carried."""
+    settings = index_body.get("settings") or {}
+    nested = settings.get("index") if isinstance(settings.get("index"), dict) else {}
+    pipeline = settings.get("index.default_pipeline") or settings.get("default_pipeline") or nested.get("default_pipeline")
+    if not isinstance(pipeline, str) or not pipeline:
+        return []
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("operation-type") == "put-pipeline" and node.get("id") == pipeline:
+                found.append(node.get("body") or {})
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(rendered_workload)
+    pairs = []
+    for body in found[:1]:
+        processors = body.get("processors") or []
+        if not processors or any(not (isinstance(p, dict) and set(p) == {"text_embedding"}) for p in processors):
+            return []
+        for processor in processors:
+            field_map = processor["text_embedding"].get("field_map")
+            if not isinstance(field_map, dict) or not field_map:
+                return []
+            pairs.extend((normalize_field_name(source), normalize_field_name(target)) for source, target in field_map.items())
+    return pairs
+
+
 def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, output_dir: str, issues: list):
     """Generate Solr configsets from the rendered workload's indices section."""
     for index in rendered_workload.get("indices", []):
@@ -990,7 +1028,12 @@ def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, 
             mappings = index_body.get("mappings", {})
             properties = mappings.get("properties", {})
             if properties:
-                _generate_configset(collection_name, properties, output_dir)
+                embeddings = _embedding_fields(rendered_workload, index_body)
+                _generate_configset(collection_name, properties, output_dir, embeddings=embeddings)
+                if embeddings:
+                    issues.append(f"configsets/{collection_name}: documents are embedded by the model '{TEXT_TO_VECTOR_MODEL}' of the collection's "
+                                  f"text-to-vector store (an update chain, from the ingest pipeline the index uses by default): start Solr with "
+                                  f"--solr-modules=language-models and upload that model to /schema/text-to-vector-model-store before indexing")
         except Exception as exc:
             issues.append(f"Could not generate schema for collection '{collection_name}': {exc}")
 
@@ -1142,7 +1185,7 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                 f.write(converted_text)
 
 
-def _generate_configset(collection_name: str, properties: dict, output_dir: str) -> str:
+def _generate_configset(collection_name: str, properties: dict, output_dir: str, embeddings=()) -> str:
     """
     Generate a Solr configset directory from OpenSearch field mappings.
 
@@ -1187,7 +1230,7 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str)
     has_objects = _has_objects(properties)
     if has_objects:
         _collections_with_objects.add(collection_name)
-    solrconfig_xml = _minimal_solrconfig(flatten_documents=has_objects)
+    solrconfig_xml = _minimal_solrconfig(flatten_documents=has_objects, embeddings=embeddings)
     with open(os.path.join(configset_dir, "solrconfig.xml"), "w", encoding="utf-8") as f:
         f.write(solrconfig_xml)
 
@@ -3460,12 +3503,35 @@ Re-running `convert-workload` with `--force` will overwrite this directory.
         f.write(content)
 
 
-def _minimal_solrconfig(flatten_documents: bool = False) -> str:
+def _minimal_solrconfig(flatten_documents: bool = False, embeddings=()) -> str:
     """Return a minimal solrconfig.xml suitable for benchmark workloads.
 
-    With *flatten_documents* the update chain renames the dots that /update/json/docs puts in the names of flattened leaves."""
+    With *flatten_documents* the update chain renames the dots that /update/json/docs puts in the names of flattened leaves.
+    With *embeddings*, a list of (input field, output field), the default update chain also embeds each input field with the model
+    of the collection's text-to-vector store, and the knn_text_to_vector parser is registered."""
     config = _MINIMAL_SOLRCONFIG
+    if embeddings:
+        return config.replace("</config>", _EMBEDDING_PARSER + _embedding_chain(embeddings, flatten_documents) + "</config>")
     return config.replace("</config>", _FLATTEN_CHAIN + "</config>") if flatten_documents else config
+
+
+_EMBEDDING_PARSER = ('  <queryParser name="knn_text_to_vector" class="org.apache.solr.languagemodels.search.TextToVectorQParserPlugin"/>\n')
+
+
+def _embedding_chain(embeddings, flatten_documents: bool) -> str:
+    """The default update chain of a collection whose documents carry an embedding of a text field (OpenSearch's text_embedding processor)."""
+    processors = []
+    if flatten_documents:
+        processors.append('    <processor class="solr.FieldNameMutatingUpdateProcessorFactory">\n'
+                          '      <str name="pattern">\\.</str>\n      <str name="replacement">_</str>\n    </processor>\n')
+    for source, target in embeddings:
+        processors.append('    <processor class="solr.languagemodels.update.processor.factory.TextToVectorUpdateProcessorFactory">\n'
+                          f'      <str name="inputField">{source}</str>\n      <str name="outputField">{target}</str>\n'
+                          f'      <str name="model">{TEXT_TO_VECTOR_MODEL}</str>\n    </processor>\n')
+    return ('  <updateRequestProcessorChain name="text-to-vector" default="true">\n' + "".join(processors) +
+            '    <processor class="solr.LogUpdateProcessorFactory"/>\n'
+            '    <processor class="solr.DistributedUpdateProcessorFactory"/>\n'
+            '    <processor class="solr.RunUpdateProcessorFactory"/>\n  </updateRequestProcessorChain>\n')
 
 
 _MINIMAL_SOLRCONFIG = """<?xml version="1.0" encoding="UTF-8" ?>

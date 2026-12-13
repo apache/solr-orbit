@@ -1355,7 +1355,7 @@ class TestNeuralQuery(unittest.TestCase):
 
     def test_a_neural_query_is_the_text_to_vector_parser_on_the_field(self):
         self.assertEqual(
-            '_query_:"{!knn_text_to_vector model={{ text_to_vector_model | default(\'text-to-vector\') }} f=passage_embedding topK=10}rapid tests"',
+            '_query_:"{!knn_text_to_vector model=text-to-vector f=passage_embedding topK=10}rapid tests"',
             self._q({"query_text": "rapid tests", "model_id": "", "k": 10}))
 
     def test_a_quote_in_the_text_stays_inside_the_clause(self):
@@ -1377,6 +1377,50 @@ class TestNeuralQuery(unittest.TestCase):
     def test_outside_strict_mode_a_neural_query_is_not_match_all(self):
         self.assertNotEqual("*:*", translate_to_solr_json_dsl(
             {"query": {"neural": {"v": {"query_text": "t", "model_id": "", "k": 5}}}})["query"])
+
+
+class TestEmbeddingChain(unittest.TestCase):
+    """OpenSearch's text_embedding ingest pipeline, used by default by an index, is an update chain of the config set in Solr."""
+
+    PIPELINE = {"name": "create-ingest-pipeline", "operation-type": "put-pipeline", "id": "nlp",
+                "body": {"processors": [{"text_embedding": {"model_id": "", "field_map": {"text": "passage_embedding"}}}]}}
+
+    def _pairs(self, settings, operation=None):
+        from solrorbit.conversion.workload_converter import _embedding_fields
+        return _embedding_fields({"operations": [operation or self.PIPELINE]}, {"settings": settings})
+
+    def test_the_pipeline_an_index_uses_by_default_gives_its_field_map(self):
+        self.assertEqual([("text", "passage_embedding")], self._pairs({"default_pipeline": "nlp"}))
+        self.assertEqual([("text", "passage_embedding")], self._pairs({"index.default_pipeline": "nlp"}))
+
+    def test_an_index_with_no_default_pipeline_or_another_one_gives_nothing(self):
+        self.assertEqual([], self._pairs({}))
+        self.assertEqual([], self._pairs({"default_pipeline": "other"}))
+
+    def test_a_pipeline_with_a_processor_that_is_not_an_embedding_is_not_carried_at_all(self):
+        mixed = dict(self.PIPELINE, body={"processors": self.PIPELINE["body"]["processors"] + [{"grok": {"field": "m", "patterns": ["x"]}}]})
+        self.assertEqual([], self._pairs({"default_pipeline": "nlp"}, mixed))
+
+    def test_the_config_set_has_the_chain_as_default_and_the_parser(self):
+        from solrorbit.conversion.workload_converter import _minimal_solrconfig
+        config = _minimal_solrconfig(embeddings=[("text", "passage_embedding")])
+        self.assertIn('<updateRequestProcessorChain name="text-to-vector" default="true">', config)
+        self.assertIn('<str name="inputField">text</str>', config)
+        self.assertIn('<str name="outputField">passage_embedding</str>', config)
+        self.assertIn('<str name="model">text-to-vector</str>', config)
+        self.assertIn('name="knn_text_to_vector"', config)
+        self.assertEqual(1, config.count('default="true"'))
+
+    def test_a_workload_that_also_flattens_objects_has_one_default_chain_with_both(self):
+        from solrorbit.conversion.workload_converter import _minimal_solrconfig
+        config = _minimal_solrconfig(flatten_documents=True, embeddings=[("text", "passage_embedding")])
+        self.assertEqual(1, config.count('default="true"'))
+        self.assertLess(config.index("FieldNameMutatingUpdateProcessorFactory"), config.index("TextToVectorUpdateProcessorFactory"))
+
+    def test_without_an_embedding_the_config_set_is_what_it_was(self):
+        from solrorbit.conversion.workload_converter import _minimal_solrconfig
+        self.assertNotIn("TextToVector", _minimal_solrconfig())
+        self.assertNotIn("knn_text_to_vector", _minimal_solrconfig(flatten_documents=True))
 
 
 class TestPrefixWildcardAndRegexp(unittest.TestCase):

@@ -940,16 +940,17 @@ def _nested_query(text: str) -> str:
     return '_query_:"%s"' % text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-# The name of the model a collection's text-to-vector store holds the embedding model under. OpenSearch names the model by the id its
-# registration returned, which a workload cannot know before it runs, so the Solr form takes a name the workload chooses.
-_TEXT_TO_VECTOR_MODEL = "{{ text_to_vector_model | default('text-to-vector') }}"
+# The name a collection's text-to-vector store holds the embedding model under. OpenSearch names the model by the id its registration
+# returned, which a workload cannot know before it runs, so the Solr form takes one fixed name: the update chain of the config set,
+# which is uploaded as it is and cannot read a workload parameter, names the same model.
+TEXT_TO_VECTOR_MODEL = "text-to-vector"
 
 
 def _neural_text(conf):
     """
     The Solr form of a ``neural`` query on a vector field, or None when it holds anything else. OpenSearch embeds ``query_text`` with the model and
     searches the field for the ``k`` nearest vectors; Solr's ``knn_text_to_vector`` parser embeds the query string with the model of the collection's
-    text-to-vector store and ends in the same Lucene ``KnnFloatVectorQuery``. ``model_id`` is not carried (see ``_TEXT_TO_VECTOR_MODEL``). A filter,
+    text-to-vector store and ends in the same Lucene ``KnnFloatVectorQuery``. ``model_id`` is not carried (see ``TEXT_TO_VECTOR_MODEL``). A filter,
     ``min_score``, ``max_distance``, ``method_parameters``, ``rescore`` or an image are not carried either, and such a query is not translated.
     """
     if not isinstance(conf, dict) or len(conf) != 1:
@@ -960,7 +961,7 @@ def _neural_text(conf):
     text, k = spec.get("query_text"), spec.get("k")
     if not isinstance(text, str) or not text or k is None or isinstance(k, bool) or not isinstance(k, (int, str)):
         return None
-    return _nested_query("{!knn_text_to_vector model=%s f=%s topK=%s}%s" % (_TEXT_TO_VECTOR_MODEL, normalize_field_name(field), k, text))
+    return _nested_query("{!knn_text_to_vector model=%s f=%s topK=%s}%s" % (TEXT_TO_VECTOR_MODEL, normalize_field_name(field), k, text))
 
 
 def _multi_term_text(kind: str, conf):
