@@ -2845,6 +2845,8 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                 text, count = _drop_collect_of(text, ref)
                 if count:
                     issues.append(f"removed the collect of {ref} from the procedures that keep other tasks: every task of it was left out")
+            if emptied:
+                text = _without_trailing_commas(text)
             for name in kept_names:
                 text, said = _say_tasks_were_left_out(text, name)
                 if not said:

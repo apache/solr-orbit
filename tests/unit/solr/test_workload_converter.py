@@ -1200,11 +1200,15 @@ class TestAProcedureWhoseTasksAreAllLeftOutGoesToo(unittest.TestCase):
 class TestAWorkloadWhoseEveryProcedureIsLeftOutKeepsTheLoad(unittest.TestCase):
     def _workload(self, src, second_procedure=False):
         os.makedirs(os.path.join(src, "test_procedures", "ppl"))
+        os.makedirs(os.path.join(src, "common_operations"))
+        with open(os.path.join(src, "common_operations", "setup.json"), "w") as f:
+            f.write('{"operation": "load"}')
         with open(os.path.join(src, "workload.json"), "w") as f:
             f.write('{"version": 2, "indices": [], "operations": [{"name": "load", "operation-type": "search", "body": {"query": {"match_all": {}}}},'
                     '{"name": "ppl-a", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", "body": {"query": "source = c"}}],'
                     ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}')
-        text = ('{"name": "ppl-only", "description": "Loads the corpus and runs PPL queries", "default": true, "schedule": [{"operation": "load"},'
+        text = ('{"name": "ppl-only", "description": "Loads the corpus and runs PPL queries", "default": true, "schedule": ['
+                '{% with a=1 %} {{ benchmark.collect(parts="../common_operations/setup.json") }}, {% endwith %}'
                 ' {{ benchmark.collect(parts="ppl/ppl-schedule.json") }}]}')
         if second_procedure:
             text += ',\n{"name": "load-only", "schedule": [{"operation": "load"}]}'
@@ -1219,10 +1223,10 @@ class TestAWorkloadWhoseEveryProcedureIsLeftOutKeepsTheLoad(unittest.TestCase):
             result = convert_opensearch_workload(src, dst)
             with open(os.path.join(dst, "test_procedures", "default.json")) as f:
                 text = f.read()
-            procedure = json.loads(re.sub(r"\{\{.*?\}\}", "", text))
+            procedure = json.loads(re.sub(r"\{%.*?%\}", "", re.sub(r"\{\{.*?\}\}", "{}", text)))
             self.assertEqual("ppl-only", procedure["name"])
             self.assertTrue(procedure["default"])
-            self.assertEqual([{"operation": "load"}], [t for t in procedure["schedule"] if t])
+            self.assertEqual([{}], procedure["schedule"])
             self.assertTrue(procedure["description"].startswith("Loads the corpus and runs PPL queries. Tasks that run an operation left out"))
             self.assertNotIn("ppl-schedule.json", text)
             self.assertFalse(os.path.exists(os.path.join(dst, "test_procedures", "ppl")))
