@@ -54,6 +54,49 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         field_defs, _copy_fields = translate_opensearch_mapping({"tip_amount": {"type": "half_float"}})
         self.assertEqual("pdouble", field_defs["tip_amount"]["type"])
 
+    def test_knn_vector_becomes_dense_vector_field(self):
+        field_defs, _copy_fields = translate_opensearch_mapping({
+            "passage_embedding": {
+                "type": "knn_vector",
+                "dimension": 768,
+                "method": {"name": "hnsw", "space_type": "l2", "parameters": {"m": 16, "ef_construction": 100}},
+            },
+        })
+        self.assertEqual("knn_vector_768_euclidean", field_defs["passage_embedding"]["type"])
+        self.assertEqual(
+            {
+                "class": "solr.DenseVectorField",
+                "vectorDimension": 768,
+                "similarityFunction": "euclidean",
+                "knnAlgorithm": "hnsw",
+                "hnswMaxConnections": 16,
+                "hnswBeamWidth": 100,
+            },
+            field_defs["passage_embedding"]["fieldType"],
+        )
+
+    def test_knn_vector_space_types_map_to_similarity_functions(self):
+        for space, similarity in (("l2", "euclidean"), ("cosinesimil", "cosine"), ("innerproduct", "dot_product")):
+            field_defs, _ = translate_opensearch_mapping(
+                {"v": {"type": "knn_vector", "dimension": 4, "method": {"space_type": space}}})
+            self.assertEqual(similarity, field_defs["v"]["fieldType"]["similarityFunction"], space)
+
+    def test_knn_vector_without_a_matching_solr_form_keeps_the_fallback(self):
+        for config in ({"type": "knn_vector"},
+                       {"type": "knn_vector", "dimension": 4, "method": {"space_type": "hamming"}}):
+            field_defs, _ = translate_opensearch_mapping({"v": config})
+            self.assertEqual("string", field_defs["v"]["type"])
+            self.assertNotIn("fieldType", field_defs["v"])
+
+    def test_schema_declares_each_dense_vector_type_once(self):
+        mapping = {"type": "knn_vector", "dimension": 8, "method": {"space_type": "l2"}}
+        field_defs, copy_fields = translate_opensearch_mapping({"a": dict(mapping), "b": dict(mapping)})
+        schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields)
+        self.assertEqual(1, schema_xml.count('<fieldType name="knn_vector_8_euclidean"'))
+        self.assertIn('class="solr.DenseVectorField" vectorDimension="8" similarityFunction="euclidean"', schema_xml)
+        self.assertIn('<field name="a" type="knn_vector_8_euclidean"', schema_xml)
+        self.assertIn('<field name="b" type="knn_vector_8_euclidean"', schema_xml)
+
     def test_keyword_field_has_docvalues(self):
         """Test that keyword fields get docValues=True."""
         properties = {

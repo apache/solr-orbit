@@ -126,6 +126,53 @@ def range_field_names(properties: Dict[str, Any], _path_prefix: str = "") -> lis
     return found
 
 
+
+
+# OpenSearch k-NN space types that Lucene's HNSW also scores. The others (l1, linf, hamming) have no
+# DenseVectorField similarity function, so such a field stays unsupported rather than being scored differently.
+_KNN_SPACE_TO_SIMILARITY = {
+    "l2": "euclidean",
+    "cosinesimil": "cosine",
+    "innerproduct": "dot_product",
+}
+
+
+def _dense_vector_type(field_name: str, field_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Translate a ``knn_vector`` mapping to the definition of a ``solr.DenseVectorField`` field type.
+
+    Returns None when Solr has no equivalent (no ``dimension``, or a space type Lucene does not score),
+    so the caller keeps its fall-back and warning.
+    """
+    dimension = field_config.get("dimension")
+    method = field_config.get("method") or {}
+    space = method.get("space_type", "l2")
+    similarity = _KNN_SPACE_TO_SIMILARITY.get(space)
+    if not isinstance(dimension, int) or similarity is None:
+        logger.warning(
+            f"Field '{field_name}' is a knn_vector with dimension {dimension!r} and space_type {space!r}, "
+            f"which DenseVectorField cannot score the same way"
+        )
+        return None
+
+    definition = {
+        "class": "solr.DenseVectorField",
+        "vectorDimension": dimension,
+        "similarityFunction": similarity,
+        "knnAlgorithm": "hnsw",
+    }
+    parameters = method.get("parameters") or {}
+    if "m" in parameters:
+        definition["hnswMaxConnections"] = parameters["m"]
+    if "ef_construction" in parameters:
+        definition["hnswBeamWidth"] = parameters["ef_construction"]
+    return definition
+
+
+def _dense_vector_type_name(definition: Dict[str, Any]) -> str:
+    return f"knn_vector_{definition['vectorDimension']}_{definition['similarityFunction']}"
+
+
 def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str = "",
                                  multi_valued=()) -> tuple[Dict[str, Dict[str, Any]], list[tuple[str, str]]]:
     """
@@ -198,6 +245,9 @@ def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str =
 
         # Translate main field
         solr_type = OPENSEARCH_TO_SOLR_TYPES.get(os_type)
+        vector_type = _dense_vector_type(field_name, field_config) if os_type == "knn_vector" else None
+        if vector_type:
+            solr_type = _dense_vector_type_name(vector_type)
         if not solr_type:
             logger.warning(
                 f"Field '{field_name}' has unsupported type '{os_type}', "
@@ -211,6 +261,9 @@ def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str =
             "indexed": True,
             "stored": True,
         }
+
+        if vector_type:
+            solr_field["fieldType"] = vector_type
 
         # Add docValues for keyword fields (efficient for sorting/faceting)
         if os_type == "keyword":
@@ -301,6 +354,20 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
     fields_xml.append('  <field name="_text_" type="text_general" indexed="true" stored="false" multiValued="true" />')
     fields_xml.append('')
     fields_xml.append('  <!-- Workload fields (auto-generated from OpenSearch mappings) -->')
+
+    # Dense vector field types, one per distinct dimension and similarity function
+    vector_types_xml = []
+    emitted = set()
+    for field_config in field_defs.values():
+        definition = field_config.get("fieldType")
+        if not definition:
+            continue
+        type_name = field_config["type"]
+        if type_name in emitted:
+            continue
+        emitted.add(type_name)
+        attrs = " ".join(f'{key}="{value}"' for key, value in definition.items())
+        vector_types_xml.append(f'  <fieldType name="{type_name}" {attrs} />')
 
     # Add workload fields
     for field_name, field_config in field_defs.items():
@@ -398,7 +465,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
   <fieldType name="location_rpt" class="solr.SpatialRecursivePrefixTreeFieldType"
              geo="true" distErrPct="0.025" maxDistErr="0.001" distanceUnits="kilometers" />
 
-  <!-- Fields -->
+{chr(10).join(["  <!-- Dense vector (from knn_vector) -->"] + vector_types_xml + [""]) if vector_types_xml else ""}  <!-- Fields -->
 {chr(10).join(fields_xml)}
 
   <!-- Unique Key -->
