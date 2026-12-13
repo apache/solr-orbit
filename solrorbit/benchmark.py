@@ -284,6 +284,15 @@ def create_arg_parser():
              "(default: <workload-path>-solr)."
     )
     convert_workload_parser.add_argument(
+        "--workload-params",
+        "-wp",
+        default="",
+        help="Variables the source workload needs to be rendered, as a JSON file, a JSON object or "
+             "key:value pairs (for example params/semantic_search.json of neural_search, which names "
+             "the index, its body and the ingest pipeline). Without them a workload that declares "
+             "these as bare template variables renders with empty names."
+    )
+    convert_workload_parser.add_argument(
         "--force",
         action="store_true",
         default=False,
@@ -1311,7 +1320,8 @@ def dispatch_sub_command(arg_parser, args, cfg):
                 return True
 
             console.info(f"Converting workload: {source_dir} → {output_dir}")
-            result = workload_converter.convert_opensearch_workload(source_dir, output_dir)
+            params = opts.to_dict(args.workload_params) if args.workload_params else None
+            result = workload_converter.convert_opensearch_workload(source_dir, output_dir, params)
 
             console.println(f"\nConversion complete: {result['output_dir']}")
             if result["skipped"]:

@@ -183,6 +183,19 @@ def _resolve_version_conditions(text: str) -> str:
     return _VERSION_IF.sub(pick, text)
 
 
+def _resolve_parameter_conditions(text: str) -> str:
+    """*text* with every Jinja2 control block decided by the workload parameters given to the conversion.
+
+    A body such as ``{%- if k is defined and k %}"k": {{ k }},{%- elif min_score %}...{%- endif %}`` keeps one branch,
+    the one the parameters take; the ``{{ ... }}`` expressions are kept for the loader. Only used when parameters were
+    given: without them every condition is decided by an empty variable, which is the else branch and not a choice."""
+    if not _template_vars or "{%" not in text:
+        return text
+    import jinja2
+    protected = re.sub(r"\{\{.*?\}\}", lambda m: "{% raw %}" + m.group(0) + "{% endraw %}", text, flags=re.S)
+    return jinja2.Environment(keep_trailing_newline=True).from_string(protected).render(**_template_vars)
+
+
 def _serialise_jinja_fragment(data, tokens: list, wrap_array: bool = False) -> str:
     """
     Serialise *data* back to JSON and restore the Jinja2 tokens.
@@ -196,6 +209,10 @@ def _serialise_jinja_fragment(data, tokens: list, wrap_array: bool = False) -> s
         if text.startswith("[") and text.endswith("]"):
             text = text[1:-1].strip()
     return _jinja_restore(text, tokens)
+
+
+# Variables the source workload is rendered with (set per conversion).
+_template_vars: dict = {}
 
 
 def _load_workload_json(workload_path: str) -> dict:
@@ -218,7 +235,7 @@ def _load_workload_json(workload_path: str) -> dict:
     # Template path: render Jinja2 then parse JSON
     try:
         from solrorbit.workload.loader import render_template_from_file
-        rendered = render_template_from_file(workload_path, template_vars={})
+        rendered = render_template_from_file(workload_path, template_vars=dict(_template_vars))
         return json.loads(rendered)
     except Exception as exc:
         raise ValueError(
@@ -626,7 +643,7 @@ def is_already_converted(output_dir: str) -> bool:
     return os.path.isfile(os.path.join(output_dir, CONVERTED_MARKER))
 
 
-def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
+def convert_opensearch_workload(source_dir: str, output_dir: str, workload_params: dict | None = None) -> dict:
     """
     Convert an OpenSearch Benchmark workload to a Solr-native workload.
 
@@ -649,6 +666,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
           - ``issues``: list of warning strings about approximations or limitations
           - ``skipped``: list of operation names that were removed (unsupported ops)
     """
+    _template_vars.clear()
+    _template_vars.update(workload_params or {})
     _renamed_operations.clear()
     _renamed_operations.update(_METRICS_OPERATIONS)
     _excluded_operations.clear()
@@ -1019,16 +1038,24 @@ def _embedding_fields(rendered_workload: dict, index_body: dict) -> list:
                 walk(value)
 
     walk(rendered_workload)
+    # a workload that holds several pipelines under one id (neural_search puts a dense, a sparse and a multimodal one
+    # under the default pipeline name, one for each family of its procedures) is served by the one the translation
+    # carries: the first whose every processor is a text_embedding
     pairs = []
-    for body in found[:1]:
+    for body in found:
         processors = body.get("processors") or []
         if not processors or any(not (isinstance(p, dict) and set(p) == {"text_embedding"}) for p in processors):
-            return []
+            continue
+        candidate = []
         for processor in processors:
             field_map = processor["text_embedding"].get("field_map")
             if not isinstance(field_map, dict) or not field_map:
-                return []
-            pairs.extend((normalize_field_name(source), normalize_field_name(target)) for source, target in field_map.items())
+                candidate = []
+                break
+            candidate.extend((normalize_field_name(source), normalize_field_name(target)) for source, target in field_map.items())
+        if candidate:
+            pairs = candidate
+            break
     return pairs
 
 
@@ -1066,10 +1093,12 @@ def _add_model_upload(output_dir: str, issues: list):
     if not indexing:
         return
     task = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in sorted(indexing)))
-    for entry in sorted(os.listdir(folder)):
-        if not entry.endswith(".json"):
-            continue
-        path = os.path.join(folder, entry)
+    # the indexing task sits in a procedure, or in a file the procedures share (neural_search: common_operations/index_append.json)
+    files = []
+    for top in (folder, os.path.join(output_dir, "common_operations")):
+        files.extend(os.path.join(root, entry) for root, _dirs, entries in os.walk(top) for entry in sorted(entries) if entry.endswith(".json"))
+    for path in sorted(files):
+        entry = os.path.relpath(path, output_dir)
         with open(path, encoding="utf-8") as f:
             text = f.read()
         first = None
@@ -1162,8 +1191,10 @@ def _write_converted_workload_json(
                 converted_text,
             )
             # a body that names a template variable ("{{ index_body }}") is the same file, once for each index
+            # the name too can be a variable of the parameters the conversion was given, when the workload has the one index
+            named = rf'(?:{re.escape(name)}|\{{\{{[^"]*\}}\}})' if len(rendered_workload.get("indices", [])) == 1 else re.escape(name)
             converted_text = re.sub(
-                rf'("name"\s*:\s*"{re.escape(name)}"\s*,\s*)"body"\s*:\s*"\{{\{{[^"]*\}}\}}"',
+                rf'("name"\s*:\s*"{named}"\s*,\s*)"body"\s*:\s*"\{{\{{[^"]*\}}\}}"',
                 lambda m: f'{m.group(1)}"configset-path": "{configset_path}"',
                 converted_text,
             )
@@ -1239,10 +1270,22 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
             with open(src_path, encoding="utf-8") as f:
                 raw = _resolve_version_conditions(f.read())
 
+            failure = None
             try:
                 ops_list, tokens = _parse_jinja_fragment(raw, wrap_array=True)
             except ValueError as exc:
-                issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({exc}); copied verbatim")
+                failure = exc
+                decided = _resolve_parameter_conditions(raw)
+                if decided != raw:
+                    try:
+                        ops_list, tokens = _parse_jinja_fragment(decided, wrap_array=True)
+                        raw, failure = decided, None
+                        issues.append(f"{subdir}/{filename}: its Jinja2 conditions were decided by the parameters given to the conversion, "
+                                      f"so the branches those parameters do not take are not in the output")
+                    except ValueError:
+                        pass
+            if failure is not None:
+                issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({failure}); copied verbatim")
                 converted_ops = _convert_operations_text(raw, issues, skipped)
                 merges_converted = _setup_text(converted_ops) if subdir == "test_procedures" else converted_ops
                 if merges_converted == raw:

@@ -1461,10 +1461,102 @@ class TestEmbeddingModelUpload(unittest.TestCase):
         self.assertIn("embedding_base_url", issues[0])
         self.assertIsInstance(json.loads(re.sub(r"\{\{[^}]*\}\}", "x", text)), dict)
 
+    def test_an_indexing_task_in_a_file_the_procedures_share_gets_the_upload_before_it(self):
+        from unittest import mock
+        from solrorbit.conversion import workload_converter as wc
+        out = self._output()
+        os.makedirs(os.path.join(out, "common_operations"))
+        shared = os.path.join(out, "common_operations", "index_append.json")
+        with open(shared, "w", encoding="utf-8") as f:
+            f.write('{\n    "operation": "index-append",\n    "clients": 1\n  }')
+        with mock.patch.object(wc, "_registers_embedding_model", [True]), mock.patch.dict(wc._setup, {"collection": "treccovid"}):
+            wc._add_model_upload(out, [])
+        with open(shared, encoding="utf-8") as f:
+            text = f.read()
+        self.assertLess(text.index("upload-text-to-vector-model"), text.index('"operation": "index-append"'))
+
     def test_a_workload_that_registered_no_model_is_left_alone(self):
         text, issues = self._run(False)
         self.assertEqual(self.PROCEDURE, text)
         self.assertEqual([], issues)
+
+
+class TestEmbeddingChainAmongSeveralPipelines(unittest.TestCase):
+    """neural_search keeps a dense, a sparse and a multimodal pipeline under one id: the chain is the one the translation carries."""
+
+    def test_the_first_pipeline_that_is_all_embeddings_is_the_one_carried(self):
+        from solrorbit.conversion.workload_converter import _embedding_fields
+        other = {"operation-type": "put-pipeline", "id": "nlp",
+                 "body": {"processors": [{"sparse_encoding": {"model_id": "", "field_map": {"text": "passage_embedding"}}}]}}
+        dense = {"operation-type": "put-pipeline", "id": "nlp",
+                 "body": {"processors": [{"text_embedding": {"model_id": "", "field_map": {"text": "passage_embedding"}}}]}}
+        self.assertEqual([("text", "passage_embedding")],
+                         _embedding_fields({"operations": [other, dense]}, {"settings": {"default_pipeline": "nlp"}}))
+        self.assertEqual([], _embedding_fields({"operations": [other]}, {"settings": {"default_pipeline": "nlp"}}))
+
+
+class TestWorkloadDrivenByParameters(unittest.TestCase):
+    """A workload that names its index, the body of it and the branch of its query by parameters is converted with the parameters of a run."""
+
+    WORKLOAD = (
+        '{% import "benchmark.helpers" as benchmark with context %}\n'
+        '{"version": 2, "indices": [{"name": "{{ index_name }}", "body": "{{ index_body }}"}],\n'
+        ' "corpora": [{"name": "c", "documents": [{"source-file": "d.json.bz2", "document-count": 1, "uncompressed-bytes": 1}]}],\n'
+        ' "operations": [{{ benchmark.collect(parts="operations/*.json") }}],\n'
+        ' "test_procedures": [{"name": "p", "schedule": [{"operation": "index-append"}, {"operation": "semantic-search"}]}]}\n')
+    OPERATIONS = (
+        '{"name": "index-append", "operation-type": "bulk", "indices": ["{{ index_name }}"], "corpora": "c"},\n'
+        '{"name": "pipeline", "operation-type": "put-pipeline", "id": "{{ pipeline | default(\'nlp\') }}",\n'
+        ' "body": {"processors": [{"text_embedding": {"model_id": "", "field_map": {"text": "passage_embedding"}}}]}},\n'
+        '{"name": "register", "operation-type": "register-ml-model", "model-name": "m"},\n'
+        '{"name": "semantic-search", "operation-type": "search", "index": "{{ index_name }}", "body": {"query": {\n'
+        ' {%- if nested is defined and nested == true %}"match_all": {}\n'
+        ' {% else %}"neural": {"passage_embedding": {\n'
+        '  {%- if k is defined and k %}"k": {{ k }},\n'
+        '  {%- elif min_score is defined and min_score %}"min_score": {{ min_score }},\n'
+        '  {%- endif %}\n'
+        '  "query_text": "tests", "model_id": ""}}\n'
+        ' {% endif %}}}}\n')
+    INDEX = ('{"settings": {"default_pipeline": "{{ pipeline | default(\'nlp\') }}"}, "mappings": {"properties": {'
+             '"text": {"type": "text"}, "passage_embedding": {"type": "knn_vector", "dimension": {{ dimensions | default(8) }}, '
+             '"method": {"name": "hnsw", "space_type": "l2", "engine": "lucene"}}}}}')
+    PARAMS = {"index_name": "docs", "index_body": "indices/docs.json", "k": 50}
+
+    def _convert(self, params):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        os.makedirs(os.path.join(src, "operations"))
+        os.makedirs(os.path.join(src, "indices"))
+        for name, text in (("workload.json", self.WORKLOAD), ("operations/default.json", self.OPERATIONS), ("indices/docs.json", self.INDEX)):
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        result = convert_opensearch_workload(src, dst, params)
+        return dst, result
+
+    def _text(self, dst, name):
+        with open(os.path.join(dst, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_parameters_name_the_index_and_the_configset_follows(self):
+        dst, _ = self._convert(self.PARAMS)
+        self.assertTrue(os.path.isfile(os.path.join(dst, "configsets", "docs", "schema.xml")))
+        workload = self._text(dst, "workload.json")
+        self.assertIn('"configset-path": "configsets/docs"', workload)
+        self.assertNotIn("index_body", workload)
+
+    def test_the_branch_of_the_query_the_parameters_take_is_the_one_translated(self):
+        dst, result = self._convert(self.PARAMS)
+        operations = self._text(dst, "operations/default.json")
+        self.assertIn("{!knn_text_to_vector model=text-to-vector f=passage_embedding topK={{ k }}}tests", operations)
+        self.assertNotIn("min_score", operations)
+        self.assertTrue(any("decided by the parameters" in issue for issue in result["issues"]))
+
+    def test_the_embedding_chain_follows(self):
+        dst, _ = self._convert(self.PARAMS)
+        self.assertIn("knn_text_to_vector", self._text(dst, "configsets/docs/solrconfig.xml"))
+
+    def test_without_parameters_nothing_is_decided_for_the_workload(self):
+        dst, _ = self._convert(None)
+        self.assertFalse(os.path.isdir(os.path.join(dst, "configsets", "docs")))
 
 
 class TestUnmappedDocumentFields(unittest.TestCase):
