@@ -845,6 +845,13 @@ _UNMAPPED_DOCUMENT_FIELDS = {
         "title": {"type": "text"},
         "metadata": {"properties": {"url": {"type": "text"}, "pubmed_id": {"type": "text"}}},
     },
+    # neural_search, quora corpus: the same `_id`, `title` and `metadata` in each of 522,931 documents, `metadata` an empty object in all of them;
+    # the mapping names only `id`, `text` and `passage_embedding`, and the documents have no `id`, which the JSON docs handler gives them
+    ("neural_search", "quora-dense-embedding"): {
+        "_id": {"type": "keyword"},
+        "title": {"type": "text"},
+        "metadata": {"type": "object"},
+    },
 }
 
 # Fields whose documents carry arrays, by collection. The mapping cannot say so (every OpenSearch field may hold several values)
