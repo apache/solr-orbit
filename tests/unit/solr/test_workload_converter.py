@@ -3142,6 +3142,32 @@ class TestEmptySchedules(unittest.TestCase):
             self.assertTrue(any("only" in i for i in issues))
 
 
+    def test_a_task_that_names_an_operation_type_with_no_counterpart_is_cut_and_listed_with_its_reason(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "p.json")
+            with open(path, "w") as f:
+                f.write('[{"name": "p", "schedule": [{"operation": "deploy-ml-model"}, {"operation": "match-all"}]}]')
+            _excluded_operations.clear()
+            issues, skipped = [], []
+            _remove_excluded_tasks(out, "w", issues, skipped)
+            with open(path) as f:
+                self.assertEqual([{"operation": "match-all"}], json.load(f)[0]["schedule"])
+            self.assertEqual(["deploy-ml-model"], skipped)
+            self.assertTrue(any("deploy-ml-model" in i for i in issues), issues)
+
+    def test_a_task_named_like_a_supported_type_is_kept(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "p.json")
+            with open(path, "w") as f:
+                f.write('[{"name": "p", "schedule": [{"operation": "search"}, {"operation": "match-all"}]}]')
+            _excluded_operations.clear()
+            _remove_excluded_tasks(out, "w", [], [])
+            with open(path) as f:
+                self.assertEqual(2, len(json.load(f)[0]["schedule"]))
+
+
 class TestFieldTypes(unittest.TestCase):
     def test_the_type_of_each_field_is_known_per_collection_after_the_config_sets_are_written(self):
         from solrorbit.conversion import workload_converter as wc

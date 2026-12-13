@@ -266,6 +266,11 @@ _OP_REASONS = {
                    "runner for this operation type"),
     "proto-search": ("it searches over OpenSearch's gRPC transport (protobuf); Solr has no gRPC front end for requests and solr-orbit has "
                      "no runner for this operation type"),
+    "register-ml-model": ("an embedding model of OpenSearch runs inside the cluster, and registering it returns the id the pipeline and the query name; "
+                          "a Solr model is a reference to an external embedding service (a class and a baseUrl) uploaded to the collection's "
+                          "text-to-vector model store, which exists once the collection does, and a benchmark cannot know the address of that service"),
+    "deploy-ml-model": "a Solr text-to-vector model is a reference to an external embedding service, so there is no model to load into the cluster",
+    "delete-ml-model": "the model of a Solr collection lives in the collection's own text-to-vector store, which deleting the collection removes",
     "put-settings": ("it sets a cluster setting, in the workloads search.default_search_timeout (-1, none, unless the user gives one); "
                      "Solr has no cluster-wide default, only a timeAllowed default per collection through the request handler's "
                      "defaults, which can be set only once the collection exists"),
@@ -292,6 +297,7 @@ _UNSUPPORTED_OPS = {
     "wait-for-transform",
     "reindex",
     "register-ml-model",
+    "deploy-ml-model",
     "register-remote-ml-model",
     "delete-ml-model",
     "create-ml-connector",
@@ -740,7 +746,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _name_solr_in_descriptions(output_dir)
     _sort_indexes(output_dir, issues, source_dir)
     _write_tasks_per_collection(output_dir)
-    _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues)
+    _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues, skipped)
     _drop_snapshot_branch(output_dir, issues)
     _drop_left_out_branches(output_dir, issues)
     _remove_empty_operation_files(output_dir)
@@ -2745,11 +2751,14 @@ _PIPELINE_REASON = ("its tasks pass a search pipeline and the operations that cr
 _INLINE_TASK = re.compile(r'\{\s*"operation"\s*:\s*\{\s*"operation-type"\s*:\s*"([^"]+)"')
 
 
-def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
+def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, skipped: list = None):
     """Take the schedule tasks that run a skipped operation, and the procedures that exist only for one, out of the
     test procedures. Textual, like the renaming: a procedure Jinja2 cannot parse is copied as text."""
     names = sorted(_excluded_operations, key=len, reverse=True)
     task = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in names)) if names else None
+    # a task that names an operation type no operation defines ("operation": "deploy-ml-model") runs that type as it is
+    bare_types = sorted(_UNSUPPORTED_OPS | _NO_RUNNER_OPS, key=len, reverse=True)
+    bare = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in bare_types))
     procedures = {name: why for (workload, name), why in _EXCLUDED_PROCEDURES.items() if workload == workload_name}
     procedures.update(_excluded_procedures)
     removed_files = set()
@@ -2777,6 +2786,13 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list):
                     dropped_refs.extend((root, ref) for ref in _collected_parts(text[start:end]))
                 elif task and (hit := task.search(head)):
                     cuts[(start, end)] = f"task of '{hit.group(1)}' in {entry}"
+                elif (named := bare.match(text[start:end]) or bare.match(text[start:end].lstrip("{ \n\t"))) and not text[start:end].count('"schedule"'):
+                    # a task that names an operation type no operation of the workload defines
+                    kind = named.group(1)
+                    _skip_reasons.setdefault(kind, _OP_REASONS.get(kind) or f"operation type '{kind}' has no Solr counterpart")
+                    if skipped is not None and kind not in skipped:
+                        skipped.append(kind)
+                    cuts[(start, end)] = f"task of type '{kind}' in {entry}"
                 elif (inline := _INLINE_TASK.match(text[start:end])) and (inline.group(1) in _UNSUPPORTED_OPS or inline.group(1) in _NO_RUNNER_OPS):
                     # a task that defines its operation in place, with no name to be matched by
                     cuts[(start, end)] = f"inline task of type '{inline.group(1)}' in {entry}"
