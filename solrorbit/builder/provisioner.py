@@ -192,7 +192,7 @@ class BareProvisioner:
 
     def prepare(self, binary):
         self.os_installer.install(binary["solr"])
-        # we need to immediately delete it as plugins may copy their configuration during installation.
+        # we need to immediately delete it
         self.os_installer.delete_pre_bundled_configuration()
 
         # determine after installation because some variables will depend on the install directory
@@ -250,8 +250,7 @@ class NodeInstaller:
         self.data_paths = self._data_paths()
 
     def delete_pre_bundled_configuration(self):
-        # Solr doesn't have a pre-bundled config directory like OpenSearch
-        # Configuration is managed through configsets in server/solr/configsets/
+        # Solr has no pre-bundled config directory. Configuration is managed through configsets in server/solr/configsets/
         config_path = os.path.join(self.os_home_path, "config")
         if os.path.exists(config_path):
             self.logger.info("Deleting pre-bundled configuration at [%s]", config_path)
@@ -276,9 +275,9 @@ class NodeInstaller:
             "data_paths": self.data_paths,
             "log_path": self.node_log_dir,
             "heap_dump_path": self.heap_dump_dir,
-            # this is the node's IP address as specified by the user when invoking OSB
+            # this is the node's IP address as specified by the user when invoking Solr Orbit
             "node_ip": self.node_ip,
-            # this is the IP address that the node will be bound to. OSB will bind to the node's IP address (but not to 0.0.0.0). The
+            # this is the IP address that the node will be bound to. Solr Orbit will bind to the node's IP address (but not to 0.0.0.0). The
             "network_host": network_host,
             "http_port": str(self.http_port),
             "zookeeper_port": str(self.http_port + 1000),
