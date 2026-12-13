@@ -1554,6 +1554,28 @@ class TestWorkloadDrivenByParameters(unittest.TestCase):
         dst, _ = self._convert(self.PARAMS)
         self.assertIn("knn_text_to_vector", self._text(dst, "configsets/docs/solrconfig.xml"))
 
+    def test_the_one_collection_of_a_list_is_named_as_a_string(self):
+        dst, _ = self._convert(self.PARAMS)
+        operations = self._text(dst, "operations/default.json")
+        self.assertNotIn('"collection": [', operations)
+        self.assertIn('"collection": "{{ collection_name }}"', operations)
+
+    def test_a_parameter_nothing_reads_is_left_out_of_the_parameter_files(self):
+        src_params = dict(self.PARAMS, default_ingest_pipeline="nlp", index_knn=True)
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        os.makedirs(os.path.join(src, "operations"))
+        os.makedirs(os.path.join(src, "indices"))
+        os.makedirs(os.path.join(src, "params"))
+        for name, text in (("workload.json", self.WORKLOAD), ("operations/default.json", self.OPERATIONS), ("indices/docs.json", self.INDEX),
+                           ("params/run.json", json.dumps(src_params))):
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        result = convert_opensearch_workload(src, dst, self.PARAMS)
+        with open(os.path.join(dst, "params", "run.json"), encoding="utf-8") as f:
+            kept = json.load(f)
+        self.assertEqual({"collection_name", "k"}, set(kept))
+        self.assertTrue(any("index_knn" in issue and "left out" in issue for issue in result["issues"]))
+
     def test_without_parameters_nothing_is_decided_for_the_workload(self):
         dst, _ = self._convert(None)
         self.assertFalse(os.path.isdir(os.path.join(dst, "configsets", "docs")))

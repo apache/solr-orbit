@@ -356,6 +356,14 @@ _field_types = {}
 # Procedures left out because their index sort cannot be carried over, by name, with the reason; filled by _sort_indexes
 _excluded_procedures = {}
 
+_ONLY_INDEXES = "with the search left out it would only index, under a name that promises a %s search"
+_NEURAL_HY = ("its search is a `hybrid` query (a score-normalised combination of a match and a neural query), which the converter does not "
+              "translate; " + _ONLY_INDEXES % "hybrid")
+_NEURAL_SP = ("its search is a `neural_sparse` query over a sparse-encoding model of the cluster, which the converter does not translate; "
+              + _ONLY_INDEXES % "sparse")
+_NEURAL_MM = ("its search is a `neural` query whose text and image a model behind a remote connector (Bedrock) embeds, which the converter "
+              "does not translate; " + _ONLY_INDEXES % "multimodal")
+
 # Test procedures that exist only for something Solr cannot do, by (the workload's collection, procedure name)
 _EXCLUDED_PROCEDURES = {
     ("nyc_taxis", "searchable-snapshot"):
@@ -375,7 +383,29 @@ _EXCLUDED_PROCEDURES = {
         "its settings are OpenSearch index settings that Solr does not read (six shards, a 30 s refresh interval, a translog size) and "
         "the setup it runs appends only, since upstream's index-append has no conflict parameters, so it would measure what "
         "append-no-conflicts-index-only measures under a name that promises more",
+    ("neural_search", "hybrid-search"): _NEURAL_HY,
+    ("neural_search", "hybrid-search-create-resources-and-index-document"): _NEURAL_HY,
+    ("neural_search", "hybrid-search-query-only"): _NEURAL_HY,
+    ("neural_search", "sparse-search"): _NEURAL_SP,
+    ("neural_search", "sparse-search-create-resources-and-index-document"): _NEURAL_SP,
+    ("neural_search", "multimodal-search"): _NEURAL_MM,
+    ("neural_search", "multimodal-search-create-resources-and-index-document"): _NEURAL_MM,
+    ("neural_search", "neural-search-with-semantic-field-search-only"):
+        "its search is a `neural` query on a `semantic` field, a field type that embeds its text itself; Solr has no such field type "
+        "and the converter does not translate the query",
 }
+
+# Operations that exist only for a procedure left out above, by (the workload's folder, operation name): their translation would be a
+# search the procedure no longer runs, and for a `semantic` field one that asks a text field for vectors
+_LEFT_OUT_OPERATIONS = {
+    ("neural_search", "hybrid-search-bool"):
+        "it belongs to the hybrid procedures, which are left out",
+    ("neural_search", "create-index-with-semantic-field"):
+        "it creates an index with a `semantic` field, a field type Solr has no counterpart of",
+    ("neural_search", "neural-search-semantic-field"):
+        "it queries a `semantic` field, a field type Solr has no counterpart of",
+}
+_source_name = [""]
 
 # Collections that only a left-out operation fills, by (workload, collection name): left undeclared, so no procedure creates them
 _UNUSED_COLLECTIONS = {
@@ -668,6 +698,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     """
     _template_vars.clear()
     _template_vars.update(workload_params or {})
+    _source_name[0] = os.path.basename(os.path.abspath(source_dir))
     _renamed_operations.clear()
     _renamed_operations.update(_METRICS_OPERATIONS)
     _excluded_operations.clear()
@@ -768,7 +799,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _name_solr_in_descriptions(output_dir)
     _sort_indexes(output_dir, issues, source_dir)
     _write_tasks_per_collection(output_dir)
-    _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues, skipped)
+    _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues, skipped,
+                           os.path.basename(os.path.abspath(source_dir)))
     _add_model_upload(output_dir, issues)
     _drop_snapshot_branch(output_dir, issues)
     _drop_left_out_branches(output_dir, issues)
@@ -779,6 +811,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     todos = _workload_py_todos(output_dir, skipped, issues)
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
+    if workload_params:
+        _drop_unused_parameters(output_dir, issues)
     _write_converted_marker(output_dir, source_dir, skipped, issues, todos)
 
     logger.info(
@@ -2922,7 +2956,7 @@ _PIPELINE_REASON = ("its tasks pass a search pipeline and the operations that cr
 _INLINE_TASK = re.compile(r'\{\s*"operation"\s*:\s*\{\s*"operation-type"\s*:\s*"([^"]+)"')
 
 
-def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, skipped: list = None):
+def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, skipped: list = None, source_name: str = None):
     """Take the schedule tasks that run a skipped operation, and the procedures that exist only for one, out of the
     test procedures. Textual, like the renaming: a procedure Jinja2 cannot parse is copied as text."""
     names = sorted(_excluded_operations, key=len, reverse=True)
@@ -2930,7 +2964,8 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
     # a task that names an operation type no operation defines ("operation": "deploy-ml-model") runs that type as it is
     bare_types = sorted(_UNSUPPORTED_OPS | _NO_RUNNER_OPS, key=len, reverse=True)
     bare = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in bare_types))
-    procedures = {name: why for (workload, name), why in _EXCLUDED_PROCEDURES.items() if workload == workload_name}
+    # keyed by the collection of the workload, or by its folder when the collection is a parameter of it (neural_search)
+    procedures = {name: why for (workload, name), why in _EXCLUDED_PROCEDURES.items() if workload in (workload_name, source_name)}
     procedures.update(_excluded_procedures)
     removed_files = set()
     dropped_refs = []      # (folder, path) of the fragments that a procedure which was dropped collected
@@ -3011,11 +3046,57 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
                     dropped_refs.extend((root, ref) for ref in refs)
             if cuts:
                 text, dropped = _cut_spans(text, cuts)
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(text)
+                if not re.sub(r"[\s,\[\]]", "", text):
+                    # a file with no procedure left collects to nothing, and the comma that follows it in the list would be a syntax error
+                    os.remove(path)
+                else:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(text)
                 issues.extend(f"removed {d}" for d in dropped)
     _remove_orphaned_fragments(output_dir, dropped_refs, issues)
     _name_a_default_procedure(output_dir, issues)
+
+
+def _drop_unused_parameters(output_dir: str, issues: list):
+    """Take the keys that nothing of the converted workload reads out of its parameter files.
+
+    A run refuses a parameter the workload does not use, and the parameter files of an OpenSearch workload name what
+    only OpenSearch reads (the file of the index body, the id of an ingest pipeline, the k-NN switch of the index)."""
+    used = set()
+    for folder in ("operations", "test_procedures", "common_operations"):
+        for root, _dirs, files in os.walk(os.path.join(output_dir, folder)):
+            for entry in files:
+                with open(os.path.join(root, entry), encoding="utf-8") as f:
+                    used.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", f.read()))
+    path = os.path.join(output_dir, "workload.json")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            used.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", f.read()))
+    # the Python of a workload reads a parameter by a quoted name
+    path = os.path.join(output_dir, "workload.py")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            used.update(re.findall(r"""["']([A-Za-z_][A-Za-z0-9_]*)["']""", f.read()))
+    for root, _dirs, files in os.walk(os.path.join(output_dir, "params")):
+        for entry in sorted(files):
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            gone = [key for key in data if key not in used]
+            if not gone:
+                continue
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({key: value for key, value in data.items() if key in used}, f, indent=2)
+                f.write("\n")
+            issues.append(f"{os.path.relpath(path, output_dir)}: {', '.join(gone)} left out, nothing of the converted workload reads "
+                          f"{'it' if len(gone) == 1 else 'them'}")
 
 
 def _name_a_default_procedure(output_dir: str, issues: list):
@@ -3152,6 +3233,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         if solr_name != upstream_name:
             op["name"] = _renamed_operations.setdefault(upstream_name, solr_name)
 
+    if (_source_name[0], op_name) in _LEFT_OUT_OPERATIONS:
+        return _exclude(op, _LEFT_OUT_OPERATIONS[(_source_name[0], op_name)], skipped)
+
     if op_type in _TRANSFORM_OPS:
         _register_transform(op)
         return _convert_transform_operation(op, issues, skipped)
@@ -3210,6 +3294,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         op["collection"] = op.pop("index")
     if "indices" in op:
         op["collection"] = op.pop("indices")
+        # the one collection of a list is named as a string: the schema of an operation takes no list
+        if isinstance(op["collection"], list) and len(op["collection"]) == 1:
+            op["collection"] = op["collection"][0]
     if not _resolve_collection_pattern(op, issues, skipped):
         return False
 
