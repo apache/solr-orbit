@@ -664,6 +664,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     set_range_fields(())
     set_unanalysed_fields(())
     set_schema_fields(())
+    _registers_embedding_model.clear()
     set_bound_defaults(_BOUND_DEFAULTS.get(os.path.basename(os.path.abspath(source_dir)), {}))
     _epoch_date_fields.clear()
     _geo_point_fields.clear()
@@ -749,6 +750,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     _sort_indexes(output_dir, issues, source_dir)
     _write_tasks_per_collection(output_dir)
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues, skipped)
+    _add_model_upload(output_dir, issues)
     _drop_snapshot_branch(output_dir, issues)
     _drop_left_out_branches(output_dir, issues)
     _remove_empty_operation_files(output_dir)
@@ -778,10 +780,15 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 
 # Fields the documents of a corpus carry that the index body does not map. OpenSearch maps them from the first document that has them (strings
 # as text), a Solr schema refuses a document with a field it does not name (HTTP 400, undefined field), so the config set names them, by
-# (workload, collection). treccovid_semantic_search: each of its documents has a `title` and a `metadata` object of two strings, the
-# mapping names only `id`, `text` and `passage_embedding`. The keyword sub-field OpenSearch adds to a string is not written: nothing reads it.
+# (workload, collection). treccovid_semantic_search: each of its documents has an `_id` (OpenSearch 3.10.0 refuses such a document: *Field [_id] is a
+# metadata field and cannot be added inside a document*), a `title` and a `metadata` object of two strings, the mapping names only `id`, `text` and
+# `passage_embedding`. The keyword sub-field OpenSearch adds to a string is not written: nothing reads it.
+# Set when an operation of the workload registers an embedding model: the Solr counterpart is an upload to the collection's model store
+_registers_embedding_model = []
+
 _UNMAPPED_DOCUMENT_FIELDS = {
     ("treccovid_semantic_search", "treccovid"): {
+        "_id": {"type": "keyword"},
         "title": {"type": "text"},
         "metadata": {"properties": {"url": {"type": "text"}, "pubmed_id": {"type": "text"}}},
     },
@@ -1023,6 +1030,65 @@ def _embedding_fields(rendered_workload: dict, index_body: dict) -> list:
                 return []
             pairs.extend((normalize_field_name(source), normalize_field_name(target)) for source, target in field_map.items())
     return pairs
+
+
+# The model an update chain of the config set names (TEXT_TO_VECTOR_MODEL) is a reference to an embedding service, uploaded to the model store of the
+# collection, which lives in the collection's config set and so goes with the collection when the procedure deletes it: the upload is a task between the
+# creation of the collection and the first task that indexes. The address of the service is the user's. The upload reaches one replica; the others
+# read the store when the collection is reloaded, and until then they refuse every document ("the model ... can't be found in the store", measured
+# with two replicas), so a reload follows.
+_MODEL_UPLOAD_TASK = (
+    '{"name": "upload-text-to-vector-model", "operation": {"operation-type": "raw-request", "method": "PUT", '
+    '"path": "/solr/%(collection)s/schema/text-to-vector-model-store", "body": {"name": "%(model)s", '
+    '"class": "dev.langchain4j.model.openai.OpenAiEmbeddingModel", "params": {'
+    '"baseUrl": "{{ embedding_base_url | default(\'http://localhost:8000/v1\') }}", '
+    '"apiKey": "{{ embedding_api_key | default(\'none\') }}", '
+    '"modelName": "{{ embedding_model_name | default(\'all-mpnet-base-v2\') }}", '
+    '"timeout": 120, "maxRetries": 1}}}}, '
+    '{"name": "reload-collection-with-the-model", "operation": {"operation-type": "raw-request", "method": "GET", '
+    '"path": "/solr/admin/collections?action=RELOAD&name=%(collection)s&wt=json"}}')
+
+
+def _add_model_upload(output_dir: str, issues: list):
+    """Put the upload of the embedding model before the first task of each procedure that indexes, when the workload registered one."""
+    collection = _setup["collection"]
+    folder = os.path.join(output_dir, "test_procedures")
+    if not _registers_embedding_model or not collection or not os.path.isdir(folder):
+        return
+    indexing = set()
+    for entry in os.listdir(os.path.join(output_dir, "operations")) if os.path.isdir(os.path.join(output_dir, "operations")) else []:
+        with open(os.path.join(output_dir, "operations", entry), encoding="utf-8") as f:
+            text = f.read()
+        for start, end in _object_spans(text).items():
+            found = re.search(r'"name"\s*:\s*"([^"]+)"', text[start:end])
+            if found and re.search(r'"operation-type"\s*:\s*"bulk-index"', text[start:end]):
+                indexing.add(found.group(1))
+    if not indexing:
+        return
+    task = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in sorted(indexing)))
+    for entry in sorted(os.listdir(folder)):
+        if not entry.endswith(".json"):
+            continue
+        path = os.path.join(folder, entry)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        first = None
+        for start, end in sorted(_object_spans(text).items()):
+            head = text[start:end]
+            head = head[:head.find("{", 1)] if "{" in head[1:] else head
+            if task.search(head):
+                first = start
+                break
+        if first is None:
+            continue
+        line_start = text.rfind("\n", 0, first) + 1
+        indent = text[line_start:first]
+        upload = _MODEL_UPLOAD_TASK % {"collection": collection, "model": TEXT_TO_VECTOR_MODEL}
+        text = text[:first] + upload + ",\n" + indent + text[first:]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        issues.append(f"{entry}: the upload of the embedding model to the collection's model store is added before the first indexing task; "
+                      f"set embedding_base_url to the address of an OpenAI-compatible embedding service (default http://localhost:8000/v1)")
 
 
 def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, output_dir: str, issues: list):
@@ -3059,6 +3125,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         logger.warning("Skipping operation '%s': %s", op_name, _PPL_REASON)
         return _exclude(op, _PPL_REASON, skipped)
 
+    if op_type == "register-ml-model":
+        _registers_embedding_model.append(op_name)
     if op_type in _UNSUPPORTED_OPS or op_type in _NO_RUNNER_OPS:
         logger.warning("Skipping unsupported operation '%s' (type: %s)", op_name, op_type)
         why = _OP_REASONS.get(op_type) or (_SNAPSHOT_REASON if op_type in _SNAPSHOT_OPS

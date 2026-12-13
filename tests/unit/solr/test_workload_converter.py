@@ -1423,6 +1423,50 @@ class TestEmbeddingChain(unittest.TestCase):
         self.assertNotIn("knn_text_to_vector", _minimal_solrconfig(flatten_documents=True))
 
 
+class TestEmbeddingModelUpload(unittest.TestCase):
+    """The model OpenSearch registers by a task is a model-store entry of the collection in Solr, and the collection is reloaded to see it."""
+
+    OPERATIONS = '[\n  {\n    "name": "index-append",\n    "operation-type": "bulk-index",\n    "bulk-size": 100\n  }\n]\n'
+    PROCEDURE = ('{\n  "name": "default",\n  "schedule": [\n'
+                 '    {"operation": "delete-collection"},\n'
+                 '    {\n      "operation": "index-append",\n      "clients": 1\n    }\n  ]\n}\n')
+
+    def _output(self):
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "operations"))
+        os.makedirs(os.path.join(out, "test_procedures"))
+        with open(os.path.join(out, "operations", "default.json"), "w", encoding="utf-8") as f:
+            f.write(self.OPERATIONS)
+        with open(os.path.join(out, "test_procedures", "default.json"), "w", encoding="utf-8") as f:
+            f.write(self.PROCEDURE)
+        return out
+
+    def _run(self, registered):
+        from unittest import mock
+        from solrorbit.conversion import workload_converter as wc
+        out, issues = self._output(), []
+        with mock.patch.object(wc, "_registers_embedding_model", [True] if registered else []), \
+                mock.patch.dict(wc._setup, {"collection": "treccovid"}):
+            wc._add_model_upload(out, issues)
+        with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+            return f.read(), issues
+
+    def test_the_upload_and_the_reload_come_before_the_first_indexing_task(self):
+        text, issues = self._run(True)
+        self.assertLess(text.index("delete-collection"), text.index("upload-text-to-vector-model"))
+        self.assertLess(text.index("upload-text-to-vector-model"), text.index("reload-collection-with-the-model"))
+        self.assertLess(text.index("reload-collection-with-the-model"), text.index('"operation": "index-append"'))
+        self.assertIn("/solr/treccovid/schema/text-to-vector-model-store", text)
+        self.assertIn("action=RELOAD&name=treccovid", text)
+        self.assertIn("embedding_base_url", issues[0])
+        self.assertIsInstance(json.loads(re.sub(r"\{\{[^}]*\}\}", "x", text)), dict)
+
+    def test_a_workload_that_registered_no_model_is_left_alone(self):
+        text, issues = self._run(False)
+        self.assertEqual(self.PROCEDURE, text)
+        self.assertEqual([], issues)
+
+
 class TestUnmappedDocumentFields(unittest.TestCase):
     """treccovid_semantic_search: the documents carry title and a metadata object the index body does not map."""
 
@@ -1442,6 +1486,7 @@ class TestUnmappedDocumentFields(unittest.TestCase):
         schema = self._convert("treccovid_semantic_search")
         for name in ("title", "metadata_url", "metadata_pubmed_id"):
             self.assertIn(f'<field name="{name}" type="text_general"', schema)
+        self.assertIn('<field name="_id" type="string"', schema)
 
     def test_another_workload_gets_no_such_field(self):
         schema = self._convert("another")
