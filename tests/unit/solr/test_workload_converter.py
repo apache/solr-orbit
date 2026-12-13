@@ -1346,6 +1346,39 @@ class TestTheIndexBodyThatIsATemplate(unittest.TestCase):
         self.assertNotIn("index_body", text)
 
 
+class TestNeuralQuery(unittest.TestCase):
+    """A neural query ends in Lucene's KnnFloatVectorQuery over the embedding of the text in both engines: Solr's knn_text_to_vector parser."""
+
+    @staticmethod
+    def _q(spec, **kw):
+        return translate_to_solr_json_dsl({"query": {"neural": {"passage_embedding": spec}}}, strict=True, **kw)["query"]
+
+    def test_a_neural_query_is_the_text_to_vector_parser_on_the_field(self):
+        self.assertEqual(
+            '_query_:"{!knn_text_to_vector model={{ text_to_vector_model | default(\'text-to-vector\') }} f=passage_embedding topK=10}rapid tests"',
+            self._q({"query_text": "rapid tests", "model_id": "", "k": 10}))
+
+    def test_a_quote_in_the_text_stays_inside_the_clause(self):
+        self.assertIn('}say \\"rapid\\" tests"', self._q({"query_text": 'say "rapid" tests', "model_id": "", "k": 3}))
+
+    def test_a_parameter_for_k_is_carried_as_it_is(self):
+        self.assertIn("topK=__J_0__}", self._q({"query_text": "t", "model_id": "", "k": "__J_0__"}))
+
+    def test_an_option_that_is_not_carried_leaves_the_query_untranslated(self):
+        for extra in ({"filter": {"term": {"a": 1}}}, {"min_score": 0.5}, {"max_distance": 3}, {"method_parameters": {"ef_search": 5}}):
+            with self.assertRaises(UntranslatableError, msg=str(extra)):
+                self._q(dict({"query_text": "t", "model_id": "", "k": 5}, **extra))
+
+    def test_a_query_without_text_or_k_is_not_translated(self):
+        for spec in ({"model_id": "", "k": 5}, {"query_text": "t", "model_id": ""}, {"query_text": "", "k": 5}):
+            with self.assertRaises(UntranslatableError, msg=str(spec)):
+                self._q(spec)
+
+    def test_outside_strict_mode_a_neural_query_is_not_match_all(self):
+        self.assertNotEqual("*:*", translate_to_solr_json_dsl(
+            {"query": {"neural": {"v": {"query_text": "t", "model_id": "", "k": 5}}}})["query"])
+
+
 class TestPrefixWildcardAndRegexp(unittest.TestCase):
     """prefix, wildcard and regexp end in Lucene's PrefixQuery, WildcardQuery and RegexpQuery over the terms of the field in both engines."""
 
