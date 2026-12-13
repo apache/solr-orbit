@@ -1423,6 +1423,32 @@ class TestEmbeddingChain(unittest.TestCase):
         self.assertNotIn("knn_text_to_vector", _minimal_solrconfig(flatten_documents=True))
 
 
+class TestUnmappedDocumentFields(unittest.TestCase):
+    """treccovid_semantic_search: the documents carry title and a metadata object the index body does not map."""
+
+    def _convert(self, workload):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        root = os.path.join(src, workload)
+        os.makedirs(root)
+        with open(os.path.join(root, "workload.json"), "w") as f:
+            json.dump({"version": 2, "indices": [{"name": "treccovid", "body": "index.json"}], "operations": [], "test_procedures": []}, f)
+        with open(os.path.join(root, "index.json"), "w") as f:
+            json.dump({"mappings": {"properties": {"id": {"type": "text"}, "text": {"type": "text"}}}}, f)
+        convert_opensearch_workload(root, dst)
+        with open(os.path.join(dst, "configsets", "treccovid", "schema.xml")) as f:
+            return f.read()
+
+    def test_the_schema_names_the_fields_the_documents_carry(self):
+        schema = self._convert("treccovid_semantic_search")
+        for name in ("title", "metadata_url", "metadata_pubmed_id"):
+            self.assertIn(f'<field name="{name}" type="text_general"', schema)
+
+    def test_another_workload_gets_no_such_field(self):
+        schema = self._convert("another")
+        self.assertNotIn('name="title"', schema)
+        self.assertNotIn("metadata_url", schema)
+
+
 class TestPrefixWildcardAndRegexp(unittest.TestCase):
     """prefix, wildcard and regexp end in Lucene's PrefixQuery, WildcardQuery and RegexpQuery over the terms of the field in both engines."""
 

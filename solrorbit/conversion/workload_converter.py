@@ -775,6 +775,17 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+# Fields the documents of a corpus carry that the index body does not map. OpenSearch maps them from the first document that has them (strings
+# as text), a Solr schema refuses a document with a field it does not name (HTTP 400, undefined field), so the config set names them, by
+# (workload, collection). treccovid_semantic_search: each of its documents has a `title` and a `metadata` object of two strings, the
+# mapping names only `id`, `text` and `passage_embedding`. The keyword sub-field OpenSearch adds to a string is not written: nothing reads it.
+_UNMAPPED_DOCUMENT_FIELDS = {
+    ("treccovid_semantic_search", "treccovid"): {
+        "title": {"type": "text"},
+        "metadata": {"properties": {"url": {"type": "text"}, "pubmed_id": {"type": "text"}}},
+    },
+}
+
 # Fields whose documents carry arrays, by collection. The mapping cannot say so (every OpenSearch field may hold several values)
 # and Solr refuses a second value in a field that is not multiValued. big5's `tags` is an array in every document, one element
 # in the sample, and no operation sorts on it (Solr cannot sort on a multiValued field).
@@ -1027,6 +1038,12 @@ def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, 
             index_body = _load_workload_json(body_abs)
             mappings = index_body.get("mappings", {})
             properties = mappings.get("properties", {})
+            unmapped = _UNMAPPED_DOCUMENT_FIELDS.get((os.path.basename(os.path.abspath(source_dir)), collection_name), {})
+            added = {name: config for name, config in unmapped.items() if name not in properties}
+            if properties and added:
+                properties = dict(properties, **added)
+                issues.append(f"configsets/{collection_name}: the schema also names {', '.join(sorted(added))}, which the documents carry "
+                              f"and the index body does not map (OpenSearch maps them from the first document)")
             if properties:
                 embeddings = _embedding_fields(rendered_workload, index_body)
                 _generate_configset(collection_name, properties, output_dir, embeddings=embeddings)
