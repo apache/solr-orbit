@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
 from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_nested_fields_present, set_nested_leaf_types,
-                    set_range_fields, set_unanalysed_fields, take_translation_notes,
+                    set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
 
 logger = logging.getLogger(__name__)
@@ -663,6 +663,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str) -> dict:
     set_nested_leaf_types({})
     set_range_fields(())
     set_unanalysed_fields(())
+    set_schema_fields(())
     set_bound_defaults(_BOUND_DEFAULTS.get(os.path.basename(os.path.abspath(source_dir)), {}))
     _epoch_date_fields.clear()
     _geo_point_fields.clear()
@@ -1222,6 +1223,7 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str,
         copy_fields.append((name, name + GEO_POINT_LATLON_SUFFIX))
     _field_types.update({(collection_name, name): definition.get("type") for name, definition in field_defs.items()})
     # a name counts as unanalysed only when it is a string field in every collection that has it
+    set_schema_fields({name for _, name in _field_types} | {"id"})
     set_unanalysed_fields({name for _, name in _field_types
                            if all(kind == "string" for (_, other), kind in _field_types.items() if other == name)})
     if range_field_names(properties):

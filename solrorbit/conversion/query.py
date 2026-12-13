@@ -578,6 +578,17 @@ def set_unanalysed_fields(names) -> None:
     _unanalysed_fields = set(names)
 
 
+def set_schema_fields(names) -> None:
+    """Say which fields the schemas of the workload being converted name, so that a ``_source`` that excludes fields can list the others."""
+    global _schema_fields
+    _schema_fields = set(names)
+
+
+_schema_fields = set()
+# The fields a schema holds that no document carries and no request returns
+_INTERNAL_FIELDS = {"_version_", "_root_", "_text_"}
+
+
 def set_range_fields(names) -> None:
     """Say which fields of the workload being converted are range fields."""
     global _range_fields
@@ -728,8 +739,13 @@ def _source_fields(source):
     names = source.get("includes") if isinstance(source, dict) else source
     excludes = source.get("excludes") if isinstance(source, dict) else None
     extra = set(source) - {"includes", "excludes"} if isinstance(source, dict) else set()
-    if (extra or excludes or not isinstance(names, list) or not names
-            or not all(isinstance(n, str) and n and "*" not in n for n in names)):
+    plain = lambda listed: isinstance(listed, list) and listed and all(isinstance(n, str) and n and "*" not in n for n in listed)  # noqa: E731
+    if excludes and names is None and not extra and plain(excludes):
+        # Solr's fl cannot leave a field out ("*,-f" is refused), so the request lists every field the schema names but the excluded ones
+        left = [n for n in sorted(_schema_fields - _INTERNAL_FIELDS) if n not in {normalize_field_name(e) for e in excludes}]
+        if left and _schema_fields:
+            return ",".join(left)
+    if (extra or excludes or not plain(names)):
         _refuse("_source %r is not a plain list of field names" % (source,))
         return None
     return ",".join(normalize_field_name(n) for n in names)

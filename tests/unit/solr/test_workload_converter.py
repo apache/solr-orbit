@@ -1449,6 +1449,33 @@ class TestUnmappedDocumentFields(unittest.TestCase):
         self.assertNotIn("metadata_url", schema)
 
 
+class TestSourceExcludes(unittest.TestCase):
+    """Solr's fl cannot leave a field out, so a _source that excludes fields lists the other fields of the schemas."""
+
+    def setUp(self):
+        from solrorbit.conversion.query import set_schema_fields
+        set_schema_fields({"id", "text", "title", "passage_embedding", "_version_", "_root_", "_text_"})
+        self.addCleanup(set_schema_fields, ())
+
+    @staticmethod
+    def _t(source):
+        return translate_to_solr_json_dsl({"_source": source, "query": {"match_all": {}}}, strict=True)
+
+    def test_the_excluded_field_is_the_only_one_left_out(self):
+        self.assertEqual("id,text,title", self._t({"excludes": ["passage_embedding"]})["fields"])
+
+    def test_a_pattern_or_an_exclusion_of_every_field_is_not_translated(self):
+        for source in ({"excludes": ["pass*"]}, {"excludes": ["id", "text", "title", "passage_embedding"]}):
+            with self.assertRaises(UntranslatableError, msg=str(source)):
+                self._t(source)
+
+    def test_without_the_schema_fields_an_exclusion_is_not_translated(self):
+        from solrorbit.conversion.query import set_schema_fields
+        set_schema_fields(())
+        with self.assertRaises(UntranslatableError):
+            self._t({"excludes": ["passage_embedding"]})
+
+
 class TestPrefixWildcardAndRegexp(unittest.TestCase):
     """prefix, wildcard and regexp end in Lucene's PrefixQuery, WildcardQuery and RegexpQuery over the terms of the field in both engines."""
 
