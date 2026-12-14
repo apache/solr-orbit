@@ -5267,9 +5267,18 @@ class TestHybridQuery(unittest.TestCase):
 
     def test_a_query_with_an_option_is_not_translated(self):
         body = json.loads(json.dumps(self.HYBRID))
-        body["query"]["hybrid"]["queries"][0]["match"]["text"]["fuzziness"] = "AUTO"
+        body["query"]["hybrid"]["queries"][0]["match"]["text"]["analyzer"] = "keyword"
         with self.assertRaises(UntranslatableError):
             translate_to_solr_json_dsl(dict(body, search_pipeline=self.RRF), strict=True)
+
+    def test_fuzziness_slop_and_boost_are_carried(self):
+        body = json.loads(json.dumps(self.HYBRID))
+        body["query"]["hybrid"]["queries"][:1] = [
+            {"match_phrase": {"text": {"query": "best science", "boost": 3.0, "slop": 2}}},
+            {"match": {"text": {"query": "best sciense projcts of", "operator": "or", "fuzziness": "AUTO", "boost": 2.0}}}]
+        translated = translate_to_solr_json_dsl(dict(body, search_pipeline=self.RRF), strict=True)
+        self.assertEqual(translated["queries"]["q0"], {"lucene": {"query": 'text:"best science"~2^3.0'}})
+        self.assertEqual(translated["queries"]["q1"], {"lucene": {"query": "text:(best~1 sciense~2 projcts~2 of)^2.0"}})
 
     def test_a_hybrid_query_with_no_pipeline_is_not_translated(self):
         with self.assertRaises(UntranslatableError):
@@ -5291,7 +5300,8 @@ class TestHybridQuery(unittest.TestCase):
                     ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}\n')
         for name in ("a_hybrid", "b_semantic"):
             with open(os.path.join(src, "test_procedures", name + ".json"), "w", encoding="utf-8") as f:
-                f.write('{"name": "%s", "default": false, "schedule": [{"operation": "o"}]}' % name.split("_")[1].replace("hybrid", "hybrid-search").replace("semantic", "semantic-search"))
+                procedure = {"a_hybrid": "hybrid-search", "b_semantic": "semantic-search"}[name]
+                f.write('{"name": "%s", "default": false, "schedule": [{"operation": "o"}]}' % procedure)
         convert_opensearch_workload(src, dst)
         with open(os.path.join(dst, "test_procedures", "b_semantic.json"), encoding="utf-8") as f:
             self.assertIn('"default": true', f.read())

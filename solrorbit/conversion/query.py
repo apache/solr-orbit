@@ -1039,19 +1039,61 @@ def _hybrid_combination(pipeline) -> dict:
     return {"combiner": True, "combiner.algorithm": "rrf", "combiner.rrf.k": constant}
 
 
+def _auto_fuzziness(term: str) -> int:
+    """The edit distance of fuzziness AUTO: none up to two characters, one up to five, two beyond."""
+    return 0 if len(term) <= 2 else 1 if len(term) <= 5 else 2
+
+
+_ANALYSED_TERM = re.compile(r"\w+(?:'\w+)*")
+
+
+def _hybrid_text_query(kind: str, field: str, spec):
+    """
+    A ``match`` or ``match_phrase`` of a hybrid query as a Lucene query string, or None. A ``match`` is the OR of the terms of its text;
+    with fuzziness ``AUTO`` each term takes the edit distance of its length (OpenSearch: 0 up to 2 characters, 1 up to 5, 2 beyond), as
+    ``term~N``. A ``match_phrase`` is the quoted text with its ``slop``. ``boost`` multiplies the score of the whole query.
+    """
+    if not isinstance(spec, dict) or not isinstance(spec.get("query"), str) or not spec["query"].split():
+        return None
+    allowed = {"query", "boost"} | ({"operator", "fuzziness"} if kind == "match" else {"slop"})
+    if set(spec) - allowed:
+        return None
+    boost = spec.get("boost")
+    if boost is not None and (isinstance(boost, bool) or not isinstance(boost, (int, float)) or boost <= 0):
+        return None
+    if kind == "match_phrase":
+        slop = spec.get("slop", 0)
+        if isinstance(slop, bool) or not isinstance(slop, int) or slop < 0:
+            return None
+        text = '%s:"%s"%s' % (field, _escape_solr_phrase(spec["query"]), "~%d" % slop if slop else "")
+    else:
+        fuzziness = spec.get("fuzziness")
+        if spec.get("operator", "or") != "or" or fuzziness not in (None, "AUTO"):
+            return None
+        if fuzziness == "AUTO":
+            terms = " ".join("%s~%d" % (_escape_solr_value(t), _auto_fuzziness(t)) if _auto_fuzziness(t) else _escape_solr_value(t)
+                             for t in _ANALYSED_TERM.findall(spec["query"]))
+        else:
+            terms = " ".join(_escape_solr_value(t) for t in spec["query"].split())
+        if not terms:
+            return None
+        text = "%s:(%s)" % (field, terms)
+    return text if boost is None else "%s^%s" % (text, boost)
+
+
 def _hybrid_sub_query(node) -> object:
     """One query of a hybrid query as a sub-query of Solr's combiner: a JSON query object, or a local-params string."""
     if isinstance(node, dict) and set(node) == {"neural"} and _neural_text(node["neural"]) is not None:
         (field, spec), = node["neural"].items()
         return _knn_text_to_vector(field, spec["k"], spec["query_text"])
-    if isinstance(node, dict) and set(node) == {"match"} and isinstance(node["match"], dict) and len(node["match"]) == 1:
-        (field, spec), = node["match"].items()
-        # a bare match is the OR of the terms of its text; an option (operator, fuzziness, boost, ...) changes that and is not carried
-        if isinstance(spec, dict) and set(spec) == {"query"} and isinstance(spec["query"], str) and spec["query"].split():
-            terms = " ".join(_escape_solr_value(t) for t in spec["query"].split())
-            return {"lucene": {"query": "%s:(%s)" % (normalize_field_name(field), terms)}}
-    raise UntranslatableError("a query of a hybrid query that is not a `match` of a text with no option, or a `neural` query of a vector "
-                              "field, is not translated")
+    for kind in ("match", "match_phrase"):
+        if isinstance(node, dict) and set(node) == {kind} and isinstance(node[kind], dict) and len(node[kind]) == 1:
+            (field, spec), = node[kind].items()
+            text = _hybrid_text_query(kind, normalize_field_name(field), spec)
+            if text is not None:
+                return {"lucene": {"query": text}}
+    raise UntranslatableError("a query of a hybrid query that is not a `match` (operator or, fuzziness AUTO, boost), a `match_phrase` (slop, boost) "
+                              "or a `neural` query of a vector field is not translated")
 
 
 def _hybrid_request(body: dict) -> dict:

@@ -395,8 +395,6 @@ _EXCLUDED_PROCEDURES = {
 _LEFT_OUT_OPERATIONS = {
     ("neural_search", "hybrid-search-bool"):
         "no procedure runs it: a `bool` of the match and the neural query adds their scores, which is not a hybrid query",
-    ("neural_search", "hybrid-search-complex-with-search-pipeline"):
-        "its match queries carry a slop, a fuzziness and a boost that the translation of a hybrid query does not carry",
     ("neural_search", "create-index-with-semantic-field"):
         "it creates an index with a `semantic` field, a field type Solr has no counterpart of",
     ("neural_search", "neural-search-semantic-field"):
