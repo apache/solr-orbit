@@ -76,7 +76,7 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         )
 
     def test_knn_vector_space_types_map_to_similarity_functions(self):
-        for space, similarity in (("l2", "euclidean"), ("cosinesimil", "cosine"), ("innerproduct", "dot_product")):
+        for space, similarity in (("l2", "euclidean"), ("cosinesimil", "cosine"), ("innerproduct", "maximum_inner_product")):
             field_defs, _ = translate_opensearch_mapping(
                 {"v": {"type": "knn_vector", "dimension": 4, "method": {"space_type": space}}})
             self.assertEqual(similarity, field_defs["v"]["fieldType"]["similarityFunction"], space)
@@ -87,6 +87,43 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
             field_defs, _ = translate_opensearch_mapping({"v": config})
             self.assertEqual("string", field_defs["v"]["type"])
             self.assertNotIn("fieldType", field_defs["v"])
+
+    def test_knn_vector_encoders_pick_the_quantized_field_types(self):
+        method = lambda encoder=None: {"space_type": "l2", "parameters": ({"encoder": encoder} if encoder else {})}
+        cases = (
+            ({"method": method({"name": "sq", "parameters": {"bits": 7}})}, "solr.ScalarQuantizedDenseVectorField", 7, "hnsw"),
+            ({"method": method({"name": "sq", "parameters": {"bits": 4}})}, "solr.ScalarQuantizedDenseVectorField", 4, "hnsw"),
+            ({"method": method({"name": "sq", "parameters": {"bits": 1}})}, "solr.BinaryQuantizedDenseVectorField", None, "hnsw"),
+            ({"method": method(), "compression_level": "4x"}, "solr.ScalarQuantizedDenseVectorField", 7, "hnsw"),
+            ({"method": method(), "compression_level": "8x"}, "solr.ScalarQuantizedDenseVectorField", 4, "hnsw"),
+            ({"method": method(), "mode": "on_disk"}, "solr.BinaryQuantizedDenseVectorField", None, "hnsw"),
+            ({"method": method({"name": "flat"}), "mode": "on_disk"}, "solr.DenseVectorField", None, "flat"),
+        )
+        for config, field_class, bits, algorithm in cases:
+            with self.subTest(config=config):
+                field_defs, _ = translate_opensearch_mapping({"v": {"type": "knn_vector", "dimension": 4, **config}})
+                definition = field_defs["v"]["fieldType"]
+                self.assertEqual(field_class, definition["class"])
+                self.assertEqual(bits, definition.get("bits"))
+                self.assertEqual(algorithm, definition["knnAlgorithm"])
+
+    def test_knn_vector_with_a_form_solr_lacks_keeps_the_fallback(self):
+        for config in ({"method": {"space_type": "l2", "parameters": {"encoder": {"name": "sq", "parameters": {"bits": 2}}}}},
+                       {"method": {"space_type": "l2"}, "compression_level": "16x"},
+                       {"method": {"space_type": "l2"}, "data_type": "byte"},
+                       {"method": {"space_type": "l2", "engine": "faiss"}},
+                       {"method": {"space_type": "l2", "engine": "nmslib"}}):
+            with self.subTest(config=config):
+                field_defs, _ = translate_opensearch_mapping({"v": {"type": "knn_vector", "dimension": 4, **config}})
+                self.assertEqual("string", field_defs["v"]["type"])
+
+    def test_quantized_and_flat_types_do_not_share_a_type_name(self):
+        names = set()
+        for extra in ({}, {"compression_level": "4x"}, {"compression_level": "8x"}, {"compression_level": "32x"}):
+            field_defs, _ = translate_opensearch_mapping(
+                {"v": {"type": "knn_vector", "dimension": 4, "method": {"space_type": "l2"}, **extra}})
+            names.add(field_defs["v"]["type"])
+        self.assertEqual(4, len(names))
 
     def test_schema_declares_each_dense_vector_type_once(self):
         mapping = {"type": "knn_vector", "dimension": 8, "method": {"space_type": "l2"}}

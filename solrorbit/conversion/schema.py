@@ -130,11 +130,18 @@ def range_field_names(properties: Dict[str, Any], _path_prefix: str = "") -> lis
 
 # OpenSearch k-NN space types that Lucene's HNSW also scores. The others (l1, linf, hamming) have no
 # DenseVectorField similarity function, so such a field stays unsupported rather than being scored differently.
+# innerproduct is the maximum inner product of Lucene, which scores vectors of any length; Solr's dot_product is
+# Lucene's DOT_PRODUCT, which its Reference Guide restricts to vectors of unit length (the guide lists only
+# euclidean, dot_product and cosine, but DenseVectorField reads the name with VectorSimilarityFunction.valueOf).
 _KNN_SPACE_TO_SIMILARITY = {
     "l2": "euclidean",
     "cosinesimil": "cosine",
-    "innerproduct": "dot_product",
+    "innerproduct": "maximum_inner_product",
 }
+
+# The bits of OpenSearch's Lucene "sq" encoder that Solr stores as well: 7 and 4 bits by ScalarQuantizedDenseVectorField,
+# 1 bit by BinaryQuantizedDenseVectorField. The 2 bit form has no Solr field type.
+_KNN_COMPRESSION_BITS = {"4x": 7, "8x": 4, "32x": 1}
 
 
 def _dense_vector_type(field_name: str, field_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -155,13 +162,36 @@ def _dense_vector_type(field_name: str, field_config: Dict[str, Any]) -> Optiona
         )
         return None
 
+    if method.get("engine") in ("faiss", "nmslib"):
+        logger.warning(
+            f"Field '{field_name}' is a knn_vector of the {method['engine']} engine, a native library of the OpenSearch k-NN "
+            f"plugin; Solr's vectors are Lucene's, which only the lucene engine of OpenSearch shares"
+        )
+        return None
+    parameters = method.get("parameters") or {}
+    encoder = parameters.get("encoder") or {}
+    bits = (encoder.get("parameters") or {}).get("bits") if encoder.get("name") == "sq" else None
+    if bits is None and encoder.get("name") != "flat":
+        # on_disk mode without a level compresses 32 times
+        level = field_config.get("compression_level") or ("32x" if field_config.get("mode") == "on_disk" else None)
+        bits = _KNN_COMPRESSION_BITS.get(str(level))
+    level_known = bits is not None or not field_config.get("compression_level") or encoder.get("name") == "flat"
+    if bits not in (None, 1, 4, 7) or not level_known or field_config.get("data_type", "float") != "float":
+        logger.warning(
+            f"Field '{field_name}' is a knn_vector with {bits!r} bit quantization and data_type "
+            f"{field_config.get('data_type', 'float')!r}, which has no Solr field type"
+        )
+        return None
+
     definition = {
-        "class": "solr.DenseVectorField",
+        "class": {None: "solr.DenseVectorField", 1: "solr.BinaryQuantizedDenseVectorField"}.get(
+            bits, "solr.ScalarQuantizedDenseVectorField"),
         "vectorDimension": dimension,
         "similarityFunction": similarity,
-        "knnAlgorithm": "hnsw",
+        "knnAlgorithm": "flat" if encoder.get("name") == "flat" else "hnsw",
     }
-    parameters = method.get("parameters") or {}
+    if bits in (4, 7):
+        definition["bits"] = bits
     if "m" in parameters:
         definition["hnswMaxConnections"] = parameters["m"]
     if "ef_construction" in parameters:
@@ -170,7 +200,10 @@ def _dense_vector_type(field_name: str, field_config: Dict[str, Any]) -> Optiona
 
 
 def _dense_vector_type_name(definition: Dict[str, Any]) -> str:
-    return f"knn_vector_{definition['vectorDimension']}_{definition['similarityFunction']}"
+    kind = {"solr.DenseVectorField": "", "solr.BinaryQuantizedDenseVectorField": "_binary"}.get(
+        definition["class"], f"_sq{definition.get('bits')}")
+    flat = "_flat" if definition["knnAlgorithm"] == "flat" else ""
+    return f"knn_vector_{definition['vectorDimension']}_{definition['similarityFunction']}{kind}{flat}"
 
 
 def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str = "",
