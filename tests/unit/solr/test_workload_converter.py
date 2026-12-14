@@ -2895,7 +2895,7 @@ class TestWorkloadsTasks(unittest.TestCase):
 
 
     def test_vectorsearch_keeps_the_procedures_whose_parameter_source_and_scheduler_it_carries(self):
-        # corpus-search needs a parameter source and shaped-search a scheduler, both registered by the workload of Solr; train-test is not carried
+        # corpus-search and the random-vector procedures need parameter sources and shaped-search a scheduler, all registered by the workload of Solr; train-test is not carried
         root = tempfile.mkdtemp()
         src, dst = os.path.join(root, "vectorsearch"), tempfile.mkdtemp()
         os.makedirs(os.path.join(src, "test_procedures"))
@@ -2904,6 +2904,10 @@ class TestWorkloadsTasks(unittest.TestCase):
         with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
             f.write('[{"name": "corpus-search", "schedule": [{"operation": {"name": "q", "operation-type": "vector-search"}}]},\n'
                     ' {"name": "shaped-search", "schedule": [{"operation": {"name": "s", "operation-type": "vector-search"}, "schedule": "shape"}]},\n'
+                    ' {"name": "random-vector-index-only", "schedule": [{"operation": {"name": "r", "operation-type": "bulk", '
+                    '"param-source": "random-vector-bulk-param-source"}}]},\n'
+                    ' {"name": "random-vector-search-only", "schedule": [{"operation": {"name": "q", "operation-type": "search", '
+                    '"param-source": "random-vector-search-param-source"}}]},\n'
                     ' {"name": "train-test", "schedule": [{"operation": {"name": "t", "operation-type": "train-knn-model"}}]}]')
         convert_opensearch_workload(src, dst)
         with open(os.path.join(dst, "test_procedures", "default.json")) as f:
@@ -2911,6 +2915,8 @@ class TestWorkloadsTasks(unittest.TestCase):
         self.assertIn('"name": "corpus-search"', out)
         self.assertIn('"name": "shaped-search"', out)
         self.assertIn('"schedule": "shape"', out)
+        self.assertIn('"name": "random-vector-index-only"', out)
+        self.assertIn('"name": "random-vector-search-only"', out)
         self.assertNotIn("train-test", out)
 
 

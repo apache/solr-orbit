@@ -383,16 +383,6 @@ _EXCLUDED_PROCEDURES = {
     ("vectorsearch", "snapshot-restore"):
         "it restores the index from a snapshot of an OpenSearch repository; a Solr collection is backed up and restored by another API "
         "that a benchmark cannot address without the repository of the node",
-    ("vectorsearch", "random-vector-index-merge-search"):
-        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
-    ("vectorsearch", "random-vector-index-search"):
-        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
-    ("vectorsearch", "random-vector-index-only"):
-        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
-    ("vectorsearch", "random-vector-index-with-merge-only"):
-        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
-    ("vectorsearch", "random-vector-search-only"):
-        "its queries are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
     ("nyc_taxis", "searchable-snapshot"):
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
     ("http_logs", "grpc-append-no-conflicts-index-only"):
