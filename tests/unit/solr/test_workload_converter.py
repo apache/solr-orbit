@@ -2894,8 +2894,8 @@ class TestWorkloadsTasks(unittest.TestCase):
         self.assertEqual([], issues)
 
 
-    def test_vectorsearch_keeps_the_corpus_search_procedure_and_leaves_out_the_shaped_one(self):
-        # the corpus-search parameter source is carried by the vectorsearch workload of Solr; the load-shape scheduler is not
+    def test_vectorsearch_keeps_the_procedures_whose_parameter_source_and_scheduler_it_carries(self):
+        # corpus-search needs a parameter source and shaped-search a scheduler, both registered by the workload of Solr; train-test is not carried
         root = tempfile.mkdtemp()
         src, dst = os.path.join(root, "vectorsearch"), tempfile.mkdtemp()
         os.makedirs(os.path.join(src, "test_procedures"))
@@ -2903,12 +2903,15 @@ class TestWorkloadsTasks(unittest.TestCase):
             json.dump({"indices": [{"name": "c"}], "operations": [], "challenges": []}, f)
         with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
             f.write('[{"name": "corpus-search", "schedule": [{"operation": {"name": "q", "operation-type": "vector-search"}}]},\n'
-                    ' {"name": "shaped-search", "schedule": [{"operation": {"name": "s", "operation-type": "vector-search"}}]}]')
+                    ' {"name": "shaped-search", "schedule": [{"operation": {"name": "s", "operation-type": "vector-search"}, "schedule": "shape"}]},\n'
+                    ' {"name": "train-test", "schedule": [{"operation": {"name": "t", "operation-type": "train-knn-model"}}]}]')
         convert_opensearch_workload(src, dst)
         with open(os.path.join(dst, "test_procedures", "default.json")) as f:
             out = f.read()
         self.assertIn('"name": "corpus-search"', out)
-        self.assertNotIn("shaped-search", out)
+        self.assertIn('"name": "shaped-search"', out)
+        self.assertIn('"schedule": "shape"', out)
+        self.assertNotIn("train-test", out)
 
 
 class TestMetricsOperationNames(unittest.TestCase):
