@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_nested_fields_present, set_nested_leaf_types,
+from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
 
@@ -357,8 +357,6 @@ _field_types = {}
 _excluded_procedures = {}
 
 _ONLY_INDEXES = "with the search left out it would only index, under a name that promises a %s search"
-_NEURAL_HY = ("its search is a `hybrid` query (a score-normalised combination of a match and a neural query), which the converter does not "
-              "translate; " + _ONLY_INDEXES % "hybrid")
 _NEURAL_SP = ("its search is a `neural_sparse` query over a sparse-encoding model of the cluster, which the converter does not translate; "
               + _ONLY_INDEXES % "sparse")
 _NEURAL_MM = ("its search is a `neural` query whose text and image a model behind a remote connector (Bedrock) embeds, which the converter "
@@ -383,9 +381,6 @@ _EXCLUDED_PROCEDURES = {
         "its settings are OpenSearch index settings that Solr does not read (six shards, a 30 s refresh interval, a translog size) and "
         "the setup it runs appends only, since upstream's index-append has no conflict parameters, so it would measure what "
         "append-no-conflicts-index-only measures under a name that promises more",
-    ("neural_search", "hybrid-search"): _NEURAL_HY,
-    ("neural_search", "hybrid-search-create-resources-and-index-document"): _NEURAL_HY,
-    ("neural_search", "hybrid-search-query-only"): _NEURAL_HY,
     ("neural_search", "sparse-search"): _NEURAL_SP,
     ("neural_search", "sparse-search-create-resources-and-index-document"): _NEURAL_SP,
     ("neural_search", "multimodal-search"): _NEURAL_MM,
@@ -399,13 +394,19 @@ _EXCLUDED_PROCEDURES = {
 # search the procedure no longer runs, and for a `semantic` field one that asks a text field for vectors
 _LEFT_OUT_OPERATIONS = {
     ("neural_search", "hybrid-search-bool"):
-        "it belongs to the hybrid procedures, which are left out",
+        "no procedure runs it: a `bool` of the match and the neural query adds their scores, which is not a hybrid query",
+    ("neural_search", "hybrid-search-complex-with-search-pipeline"):
+        "its match queries carry a slop, a fuzziness and a boost that the translation of a hybrid query does not carry",
     ("neural_search", "create-index-with-semantic-field"):
         "it creates an index with a `semantic` field, a field type Solr has no counterpart of",
     ("neural_search", "neural-search-semantic-field"):
         "it queries a `semantic` field, a field type Solr has no counterpart of",
 }
 _source_name = [""]
+# The bodies of the search pipelines the workload creates, by id: a hybrid query's request names one
+_search_pipeline_bodies = {}
+# whether a file of the workload holds a hybrid query, which the handler of the config set answers
+_hybrid_workload = [False]
 
 # Collections that only a left-out operation fills, by (workload, collection name): left undeclared, so no procedure creates them
 _UNUSED_COLLECTIONS = {
@@ -702,6 +703,9 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _renamed_operations.clear()
     _renamed_operations.update(_METRICS_OPERATIONS)
     _excluded_operations.clear()
+    _search_pipeline_bodies.clear()
+    _hybrid_workload[0] = _has_hybrid_query(source_dir)
+    set_search_pipelines({})
     _transforms.clear()
     _transform_waits.clear()
     _skip_reasons.clear()
@@ -1399,7 +1403,8 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str,
     has_objects = _has_objects(properties)
     if has_objects:
         _collections_with_objects.add(collection_name)
-    solrconfig_xml = _minimal_solrconfig(flatten_documents=has_objects, embeddings=embeddings)
+    solrconfig_xml = _minimal_solrconfig(flatten_documents=has_objects, embeddings=embeddings,
+                                         combiner=_hybrid_workload[0])
     with open(os.path.join(configset_dir, "solrconfig.xml"), "w", encoding="utf-8") as f:
         f.write(solrconfig_xml)
 
@@ -2386,9 +2391,10 @@ def _is_opensearch_body(body):
     """A search body written in OpenSearch DSL: a dict whose `query`, if it has one, is an object.
 
     A body with no `query` at all (only `aggs`, or only `size`) is still OpenSearch DSL and must be
-    translated; a `query` that is already a string is Solr's and is left alone.
+    translated; a `query` that is already a string is Solr's and is left alone, and so is a body of `queries`
+    (the combiner's request, which OpenSearch's DSL has no top-level key for).
     """
-    return isinstance(body, dict) and (("query" not in body) or isinstance(body["query"], dict))
+    return isinstance(body, dict) and "queries" not in body and (("query" not in body) or isinstance(body["query"], dict))
 
 
 # --- transforms -----------------------------------------------------------------------------------------------------------
@@ -3259,6 +3265,10 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         logger.warning("Skipping operation '%s': %s", op_name, _PPL_REASON)
         return _exclude(op, _PPL_REASON, skipped)
 
+    if op_type == "create-search-pipeline" and op.get("id") and isinstance(op.get("body"), dict):
+        _search_pipeline_bodies[op["id"]] = op["body"]
+        set_search_pipelines(_search_pipeline_bodies)
+
     if op_type == "register-ml-model":
         _registers_embedding_model.append(op_name)
     if op_type in _UNSUPPORTED_OPS or op_type in _NO_RUNNER_OPS:
@@ -3356,7 +3366,13 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         body = op.get("body")
         if _is_opensearch_body(body):
             try:
-                op["body"] = translate_to_solr_json_dsl(body, strict=True)
+                # a hybrid query is combined by the search pipeline the request names; Solr's request carries the combination itself
+                pipeline = (op.get("request-params") or {}).get("search_pipeline")
+                op["body"] = translate_to_solr_json_dsl(body, strict=True, search_pipeline=pipeline)
+                if pipeline is not None:
+                    op["request-params"].pop("search_pipeline")
+                    if not op["request-params"]:
+                        del op["request-params"]
             except ValueError as exc:  # UntranslatableError, or a terms list that no separator fits
                 logger.warning("Skipping operation '%s': %s", op.get("name", "?"), exc)
                 return _exclude(op, f"not translated: {exc}", skipped, label=f"{op.get('name', '?')} (not translated: {exc})")
@@ -3727,13 +3743,34 @@ Re-running `convert-workload` with `--force` will overwrite this directory.
         f.write(content)
 
 
-def _minimal_solrconfig(flatten_documents: bool = False, embeddings=()) -> str:
+def _has_hybrid_query(source_dir: str) -> bool:
+    """Whether a file of the workload holds a ``hybrid`` query, which Solr's combiner answers."""
+    pattern = re.compile(r'"hybrid"\s*:')
+    for root, _dirs, files in os.walk(source_dir):
+        for entry in files:
+            if entry.endswith(".json"):
+                try:
+                    with open(os.path.join(root, entry), encoding="utf-8") as f:
+                        if pattern.search(f.read()):
+                            return True
+                except (OSError, UnicodeDecodeError):
+                    continue
+    return False
+
+
+def _minimal_solrconfig(flatten_documents: bool = False, embeddings=(), combiner: bool = False) -> str:
     """Return a minimal solrconfig.xml suitable for benchmark workloads.
 
     With *flatten_documents* the update chain renames the dots that /update/json/docs puts in the names of flattened leaves.
     With *embeddings*, a list of (input field, output field), the default update chain also embeds each input field with the model
     of the collection's text-to-vector store, and the knn_text_to_vector parser is registered."""
     config = _MINIMAL_SOLRCONFIG
+    if combiner:
+        # the handler of the JSON requests answers a request with `combiner=true` by running each of its queries and merging the lists;
+        # a request without it is answered as the plain handler does
+        config = config.replace('<requestHandler name="/query" class="solr.SearchHandler">',
+                                '<searchComponent class="solr.CombinedQueryComponent" name="combined_query"/>\n'
+                                '  <requestHandler name="/query" class="solr.CombinedQuerySearchHandler">')
     if embeddings:
         return config.replace("</config>", _EMBEDDING_PARSER + _embedding_chain(embeddings, flatten_documents) + "</config>")
     return config.replace("</config>", _FLATTEN_CHAIN + "</config>") if flatten_documents else config

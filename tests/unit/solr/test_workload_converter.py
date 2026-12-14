@@ -48,6 +48,7 @@ from solrorbit.conversion.query import (
     UntranslatableError,
     set_nested_fields_present,
     set_nested_leaf_types,
+    set_search_pipelines,
     set_unanalysed_fields,
     take_translation_notes,
     translate_to_solr_json_dsl,
@@ -5228,3 +5229,54 @@ class TestAnInlineTaskAndTheDefaultProcedure(unittest.TestCase):
         with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
             self.assertIn('"default": true', f.read())
         self.assertTrue(any("'dsl' is the default" in i for i in issues), issues)
+
+
+class TestHybridQuery(unittest.TestCase):
+    """A hybrid query and the search pipeline that combines it become a request of Solr's combiner."""
+
+    HYBRID = {"size": 20, "query": {"hybrid": {"queries": [
+        {"match": {"text": {"query": "science projects?"}}},
+        {"neural": {"passage_embedding": {"query_text": "science projects?", "model_id": "", "k": 20}}}]}}}
+    RRF = {"phase_results_processors": [{"score-ranker-processor": {"combination": {"technique": "rrf", "rank_constant": 40}}}]}
+    MIN_MAX = {"phase_results_processors": [{"normalization-processor": {"normalization": {"technique": "min_max"},
+                                                                          "combination": {"technique": "arithmetic_mean"}}}]}
+
+    def test_the_rrf_pipeline_is_the_combiner_with_the_window_of_the_size(self):
+        body = translate_to_solr_json_dsl(dict(self.HYBRID, search_pipeline=self.RRF), strict=True)
+        self.assertEqual(body["params"], {"combiner": True, "combiner.algorithm": "rrf", "combiner.rrf.k": 40,
+                                          "combiner.query": ["q0", "q1"], "shards.rows": 20})
+        self.assertEqual(body["limit"], 20)
+        self.assertEqual(body["queries"]["q0"], {"lucene": {"query": "text:(science projects\\?)"}})
+        self.assertEqual(body["queries"]["q1"], "{!knn_text_to_vector model=text-to-vector f=passage_embedding topK=20}science projects?")
+        self.assertNotIn("query", body)
+
+    def test_the_pipeline_a_request_names_is_the_one_the_workload_created(self):
+        set_search_pipelines({"p": self.RRF})
+        try:
+            body = translate_to_solr_json_dsl(self.HYBRID, strict=True, search_pipeline="p")
+            self.assertEqual(body["params"]["combiner.rrf.k"], 40)
+            with self.assertRaises(UntranslatableError):
+                translate_to_solr_json_dsl(self.HYBRID, strict=True, search_pipeline="other")
+        finally:
+            set_search_pipelines({})
+
+    def test_a_normalisation_pipeline_is_not_translated(self):
+        with self.assertRaises(UntranslatableError) as caught:
+            translate_to_solr_json_dsl(dict(self.HYBRID, search_pipeline=self.MIN_MAX), strict=True)
+        self.assertIn("normalization-processor", str(caught.exception))
+
+    def test_a_query_with_an_option_is_not_translated(self):
+        body = json.loads(json.dumps(self.HYBRID))
+        body["query"]["hybrid"]["queries"][0]["match"]["text"]["fuzziness"] = "AUTO"
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl(dict(body, search_pipeline=self.RRF), strict=True)
+
+    def test_a_hybrid_query_with_no_pipeline_is_not_translated(self):
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl(self.HYBRID, strict=True)
+
+    def test_the_config_set_of_a_workload_with_a_hybrid_query_runs_the_combiner(self):
+        config = convert_module._minimal_solrconfig(combiner=True)
+        self.assertIn('<searchComponent class="solr.CombinedQueryComponent" name="combined_query"/>', config)
+        self.assertIn('name="/query" class="solr.CombinedQuerySearchHandler"', config)
+        self.assertIn('name="/query" class="solr.SearchHandler"', convert_module._minimal_solrconfig())

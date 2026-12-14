@@ -655,7 +655,7 @@ def _nested_clause(conf) -> str:
     return "{!parent which=$pw v=$%s}" % name
 
 
-def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
+def translate_to_solr_json_dsl(body: dict, strict: bool = False, search_pipeline=None) -> dict:
     """
     Translate an OpenSearch query body to Solr JSON Query DSL format.
 
@@ -668,6 +668,8 @@ def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
         strict: raise ``UntranslatableError`` for a query type or aggregation with no translation, instead of
                 falling back to ``*:*`` or dropping the aggregation (which leaves an operation that measures
                 something else).
+        search_pipeline: the search pipeline the request names (its id or its body), which combines the results of a
+                ``hybrid`` query; a body that carries its own ``search_pipeline`` takes that one.
 
     Returns:
         Solr JSON Query DSL dict with keys:
@@ -679,6 +681,7 @@ def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
     """
     token = _strict.set(strict)
     nested_token = _nested_request.set({"params": {}, "fields": None, "no_result_cache": False})
+    pipeline_token = _request_pipeline.set(search_pipeline)
     try:
         result = _translate_to_solr_json_dsl(body)
         request = _nested_request.get()
@@ -695,6 +698,7 @@ def translate_to_solr_json_dsl(body: dict, strict: bool = False) -> dict:
             result["filter"] = list(result.get("filter", [])) + ["-_nest_path_:*"]
         return result
     finally:
+        _request_pipeline.reset(pipeline_token)
         _nested_request.reset(nested_token)
         _strict.reset(token)
 
@@ -755,6 +759,9 @@ def _source_fields(source):
 def _translate_to_solr_json_dsl(body: dict) -> dict:
     if not body or not isinstance(body, dict):
         return {"query": "*:*"}
+
+    if isinstance(body.get("query"), dict) and "hybrid" in body["query"]:
+        return _hybrid_request(body)
 
     if _strict.get() and set(body) - _CARRIED_BODY_KEYS:
         raise UntranslatableError("the request body key(s) %s are not translated" % sorted(set(body) - _CARRIED_BODY_KEYS))
@@ -977,7 +984,107 @@ def _neural_text(conf):
     text, k = spec.get("query_text"), spec.get("k")
     if not isinstance(text, str) or not text or k is None or isinstance(k, bool) or not isinstance(k, (int, str)):
         return None
-    return _nested_query("{!knn_text_to_vector model=%s f=%s topK=%s}%s" % (TEXT_TO_VECTOR_MODEL, normalize_field_name(field), k, text))
+    return _nested_query(_knn_text_to_vector(field, k, text))
+
+
+def _knn_text_to_vector(field, k, text) -> str:
+    """The knn_text_to_vector parser, with its local parameters, in front of the text it embeds."""
+    return "{!knn_text_to_vector model=%s f=%s topK=%s}%s" % (TEXT_TO_VECTOR_MODEL, normalize_field_name(field), k, text)
+
+
+# The search pipeline a request names, for a hybrid query: its id, or its body. Set per request by translate_to_solr_json_dsl.
+_request_pipeline = contextvars.ContextVar("solr_orbit_request_pipeline", default=None)
+# The bodies of the search pipelines a workload creates, by id (set_search_pipelines)
+_search_pipelines: dict = {}
+
+
+def set_search_pipelines(pipelines: dict) -> None:
+    """The bodies of the search pipelines the workload creates, by id: a request names one in its ``search_pipeline`` parameter."""
+    _search_pipelines.clear()
+    _search_pipelines.update(pipelines or {})
+
+
+def _is_template_value(value) -> bool:
+    """A value the workload's template fills in when it runs (the converter keeps it as a placeholder until it writes the file)."""
+    return isinstance(value, str) and re.fullmatch(r"__J_\d+__", value) is not None
+
+
+def _hybrid_combination(pipeline) -> dict:
+    """
+    The Solr parameters of the combination a search pipeline applies to the results of a hybrid query. OpenSearch's
+    ``score-ranker-processor`` with technique ``rrf`` is Solr's ``combiner.algorithm=rrf``, and ``rank_constant`` is ``combiner.rrf.k``.
+    The ``normalization-processor`` (min_max or l2 normalisation of each list, then a mean) has no Solr counterpart:
+    ``combiner.algorithm`` takes ``rrf`` unless a plugin class is installed on the server.
+    """
+    if isinstance(pipeline, str):
+        if pipeline not in _search_pipelines:
+            raise UntranslatableError("the hybrid query names the search pipeline '%s', which the workload does not create" % pipeline)
+        pipeline = _search_pipelines[pipeline]
+    processors = pipeline.get("phase_results_processors") if isinstance(pipeline, dict) else None
+    if not isinstance(processors, list) or len(processors) != 1 or not isinstance(processors[0], dict) or len(processors[0]) != 1:
+        raise UntranslatableError("a hybrid query without one phase results processor to combine its results is not translated")
+    (name, spec), = processors[0].items()
+    if name != "score-ranker-processor":
+        raise UntranslatableError("the %s of the search pipeline of a hybrid query normalises each result list and averages the scores, "
+                                  "which Solr's combiner does not do (it takes rrf)" % name)
+    combination = spec.get("combination") if isinstance(spec, dict) else None
+    if set(spec) != {"combination"} or not isinstance(combination, dict) or combination.get("technique") != "rrf" \
+            or set(combination) - {"technique", "rank_constant"}:
+        raise UntranslatableError("a score-ranker-processor that is not a plain rrf (technique, rank_constant) is not translated")
+    constant = combination.get("rank_constant", 60)
+    if _is_template_value(constant):
+        return {"combiner": True, "combiner.algorithm": "rrf", "combiner.rrf.k": constant}
+    if isinstance(constant, bool) or not isinstance(constant, int) or constant < 1:
+        raise UntranslatableError("the rank_constant %r of a hybrid query is not a positive whole number" % (constant,))
+    return {"combiner": True, "combiner.algorithm": "rrf", "combiner.rrf.k": constant}
+
+
+def _hybrid_sub_query(node) -> object:
+    """One query of a hybrid query as a sub-query of Solr's combiner: a JSON query object, or a local-params string."""
+    if isinstance(node, dict) and set(node) == {"neural"} and _neural_text(node["neural"]) is not None:
+        (field, spec), = node["neural"].items()
+        return _knn_text_to_vector(field, spec["k"], spec["query_text"])
+    if isinstance(node, dict) and set(node) == {"match"} and isinstance(node["match"], dict) and len(node["match"]) == 1:
+        (field, spec), = node["match"].items()
+        # a bare match is the OR of the terms of its text; an option (operator, fuzziness, boost, ...) changes that and is not carried
+        if isinstance(spec, dict) and set(spec) == {"query"} and isinstance(spec["query"], str) and spec["query"].split():
+            terms = " ".join(_escape_solr_value(t) for t in spec["query"].split())
+            return {"lucene": {"query": "%s:(%s)" % (normalize_field_name(field), terms)}}
+    raise UntranslatableError("a query of a hybrid query that is not a `match` of a text with no option, or a `neural` query of a vector "
+                              "field, is not translated")
+
+
+def _hybrid_request(body: dict) -> dict:
+    """
+    A ``hybrid`` query and the search pipeline that combines it, as a request of Solr's combiner (``CombinedQuerySearchHandler``: each
+    query runs by itself and ``combiner.algorithm`` merges the lists). Each query takes ``shards.rows`` documents from every shard, the
+    window OpenSearch gives it: the ``size`` of the request, when the query has no ``pagination_depth``.
+    """
+    allowed = {"query", "size", "_source", "search_pipeline"}
+    if set(body) - allowed:
+        raise UntranslatableError("the request body key(s) %s next to a hybrid query are not translated" % sorted(set(body) - allowed))
+    hybrid = body["query"]["hybrid"]
+    if set(body["query"]) != {"hybrid"} or not isinstance(hybrid, dict) or set(hybrid) != {"queries"}:
+        raise UntranslatableError("a hybrid query with anything but `queries` (pagination_depth, filter) is not translated")
+    queries = hybrid["queries"]
+    if not isinstance(queries, list) or not 2 <= len(queries) <= 5:
+        raise UntranslatableError("a hybrid query takes two to five queries")
+    pipeline = body.get("search_pipeline", _request_pipeline.get())
+    if pipeline is None:
+        raise UntranslatableError("a hybrid query with no search pipeline is combined by OpenSearch's default normalization-processor")
+    params = _hybrid_combination(pipeline)
+    size = body.get("size", 10)
+    if not _is_template_value(size) and (isinstance(size, bool) or not isinstance(size, int) or size < 1):
+        raise UntranslatableError("a hybrid query whose size is not a positive whole number is not translated")
+    names = ["q%d" % i for i in range(len(queries))]
+    params["combiner.query"] = names
+    params["shards.rows"] = size
+    result = {"queries": {name: _hybrid_sub_query(q) for name, q in zip(names, queries)}, "limit": size, "params": params}
+    if "_source" in body:
+        fields = _source_fields(body["_source"])
+        if fields:
+            result["fields"] = fields
+    return result
 
 
 def _multi_term_text(kind: str, conf):
