@@ -30,8 +30,8 @@
       {% raw -%}"ignore-response-error-level": "{{ error_level | default('non-fatal') }}"
     {% endraw -%}},
     {
-      "name": "refresh-after-index",
-      "operation": "refresh"
+      "name": "commit-after-index",
+      "operation": "commit"
     },
     {
       "operation": {
@@ -42,8 +42,8 @@
       }
     },
     {
-      "name": "refresh-after-force-merge",
-      "operation": "refresh"
+      "name": "commit-after-force-merge",
+      "operation": "commit"
     },
     {
       "operation": "wait-until-merges-finish"

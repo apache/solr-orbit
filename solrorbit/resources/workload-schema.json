@@ -331,22 +331,33 @@
         ]
       }
     },
-    "indices": {
+    "collections": {
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
       "items": {
-        "title": "Index",
+        "title": "Collection",
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "description": "Name of the index to create."
+            "description": "Name of the collection to create."
           },
-          "types": {
-            "type": "array",
-            "minItems": 1,
-            "uniqueItems": true
+          "configset": {
+            "type": "string",
+            "description": "Name of the config set the collection is created from (default: the name of the collection)."
+          },
+          "configset-path": {
+            "type": "string",
+            "description": "Directory with the config set to upload, relative to the workload."
+          },
+          "num-shards": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "replication-factor": {
+            "type": "integer",
+            "minimum": 1
           }
         },
         "required": [
@@ -401,9 +412,9 @@
             "type": "boolean",
             "description": "Whether or not the source file already contains an action-and-meta-data line (default: false)."
           },
-          "target-index": {
+          "target-collection": {
             "type": "string",
-            "description": "The name of the associated index (if any)."
+            "description": "The name of the associated collection (if any)."
           },
           "target-data-stream": {
             "type": "string",
@@ -480,9 +491,9 @@
                   "minimum": 1,
                   "description": "The size in bytes of the documents file after decompression."
                 },
-                "target-index": {
+                "target-collection": {
                   "type": "string",
-                  "description": "The name of the associated index (if any)."
+                  "description": "The name of the associated collection (if any)."
                 },
                 "target-type": {
                   "type": "string",
@@ -570,9 +581,9 @@
             "type": "boolean",
             "description": "[Only for type 'search']: Whether to use the query request cache. By default, Solr Orbit will define no value thus the default depends on the benchmark candidate settings and Solr version."
           },
-          "index": {
+          "collection": {
             "type": "string",
-            "description": "[Only for type 'search']: The index or index pattern against which the query should be executed. This property is only necessary if there is more than one index or the index contains more than one type. Otherwise, Solr Orbit will derive the index and type by itself."
+            "description": "[Only for type 'search']: The collection, or comma-separated collections, the query is executed against. This property is only necessary if the workload has more than one collection."
           },
           "type": {
             "type": "string",

@@ -54,6 +54,49 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         field_defs, _copy_fields = translate_opensearch_mapping({"tip_amount": {"type": "half_float"}})
         self.assertEqual("pdouble", field_defs["tip_amount"]["type"])
 
+    def test_knn_vector_becomes_dense_vector_field(self):
+        field_defs, _copy_fields = translate_opensearch_mapping({
+            "passage_embedding": {
+                "type": "knn_vector",
+                "dimension": 768,
+                "method": {"name": "hnsw", "space_type": "l2", "parameters": {"m": 16, "ef_construction": 100}},
+            },
+        })
+        self.assertEqual("knn_vector_768_euclidean", field_defs["passage_embedding"]["type"])
+        self.assertEqual(
+            {
+                "class": "solr.DenseVectorField",
+                "vectorDimension": 768,
+                "similarityFunction": "euclidean",
+                "knnAlgorithm": "hnsw",
+                "hnswMaxConnections": 16,
+                "hnswBeamWidth": 100,
+            },
+            field_defs["passage_embedding"]["fieldType"],
+        )
+
+    def test_knn_vector_space_types_map_to_similarity_functions(self):
+        for space, similarity in (("l2", "euclidean"), ("cosinesimil", "cosine"), ("innerproduct", "dot_product")):
+            field_defs, _ = translate_opensearch_mapping(
+                {"v": {"type": "knn_vector", "dimension": 4, "method": {"space_type": space}}})
+            self.assertEqual(similarity, field_defs["v"]["fieldType"]["similarityFunction"], space)
+
+    def test_knn_vector_without_a_matching_solr_form_keeps_the_fallback(self):
+        for config in ({"type": "knn_vector"},
+                       {"type": "knn_vector", "dimension": 4, "method": {"space_type": "hamming"}}):
+            field_defs, _ = translate_opensearch_mapping({"v": config})
+            self.assertEqual("string", field_defs["v"]["type"])
+            self.assertNotIn("fieldType", field_defs["v"])
+
+    def test_schema_declares_each_dense_vector_type_once(self):
+        mapping = {"type": "knn_vector", "dimension": 8, "method": {"space_type": "l2"}}
+        field_defs, copy_fields = translate_opensearch_mapping({"a": dict(mapping), "b": dict(mapping)})
+        schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields)
+        self.assertEqual(1, schema_xml.count('<fieldType name="knn_vector_8_euclidean"'))
+        self.assertIn('class="solr.DenseVectorField" vectorDimension="8" similarityFunction="euclidean"', schema_xml)
+        self.assertIn('<field name="a" type="knn_vector_8_euclidean"', schema_xml)
+        self.assertIn('<field name="b" type="knn_vector_8_euclidean"', schema_xml)
+
     def test_keyword_field_has_docvalues(self):
         """Test that keyword fields get docValues=True."""
         properties = {
@@ -139,8 +182,84 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         self.assertIn(("title", "title_sort"), copy_fields)
 
 
+class TestObjectMappings(unittest.TestCase):
+    """An object is not a field; its leaves are (big5 declares agent, aws, cloud and the rest this way)."""
+
+    MAPPING = {
+        "@timestamp": {"type": "date"},
+        "aws": {"properties": {"cloudwatch": {"properties": {"log_stream": {"type": "keyword", "ignore_above": 1024}}}}},
+        "agent": {"type": "object", "properties": {"id": {"type": "keyword"}}},
+        "log.file.path": {"type": "keyword"},
+        "host": {"type": "object"},
+        "message": {"type": "match_only_text"},
+    }
+
+    def test_the_leaves_of_an_object_are_fields_named_by_their_path(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual("string", fields["aws_cloudwatch_log_stream"]["type"])
+        self.assertTrue(fields["aws_cloudwatch_log_stream"]["docValues"])
+        self.assertEqual("string", fields["agent_id"]["type"])
+        self.assertEqual("string", fields["log_file_path"]["type"])
+
+    def test_the_object_itself_is_not_a_field(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        for name in ("aws", "aws_cloudwatch", "agent"):
+            self.assertNotIn(name, fields)
+
+    def test_an_object_without_properties_is_one_dynamic_field(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertTrue(fields["host_*"]["dynamic"])
+        self.assertNotIn("host", fields)
+        schema = generate_schema_xml(fields)
+        self.assertIn('<dynamicField name="host_*" type="string"', schema)
+        self.assertNotIn('<field name="host_*"', schema)
+
+    def test_match_only_text_is_analysed_text(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual("text_general", fields["message"]["type"])
+
+    def test_a_multi_field_inside_an_object_keeps_its_path(self):
+        fields, copies = translate_opensearch_mapping(
+            {"geo": {"properties": {"name": {"type": "text", "fields": {"raw": {"type": "keyword"}}}}}})
+        self.assertIn("geo_name_raw", fields)
+        self.assertIn(("geo_name", "geo_name_raw"), copies)
+
+
+class TestMultiValuedFields(unittest.TestCase):
+    """A mapping never says that a field holds arrays; the fields that do are named by the caller."""
+
+    MAPPING = {"tags": {"type": "keyword"}, "process": {"properties": {"name": {"type": "keyword"}}}}
+
+    def test_only_the_named_field_is_multivalued(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING, multi_valued=("tags",))
+        self.assertTrue(fields["tags"]["multiValued"])
+        self.assertNotIn("multiValued", fields["process_name"])
+
+    def test_the_name_is_the_flattened_name_of_a_leaf(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING, multi_valued=("process_name",))
+        self.assertTrue(fields["process_name"]["multiValued"])
+        self.assertNotIn("multiValued", fields["tags"])
+
+    def test_the_schema_says_so(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING, multi_valued=("tags",))
+        schema = generate_schema_xml(fields)
+        self.assertRegex(schema, r'<field name="tags" [^>]*multiValued="true"')
+        self.assertNotRegex(schema, r'<field name="process_name" [^>]*multiValued')
+
+
 class TestGenerateSchemaXML(unittest.TestCase):
     """Test schema.xml generation."""
+
+    def test_the_schema_is_named_after_the_collection_when_one_is_given(self):
+        fields = {"title": {"type": "text_general", "indexed": True, "stored": True}}
+        self.assertIn('<schema name="geonames" version="1.6">', generate_schema_xml(fields, name="geonames"))
+        self.assertIn('<schema name="auto-generated" version="1.6">', generate_schema_xml(fields))
+
+    def test_a_name_with_xml_characters_leaves_the_schema_well_formed(self):
+        import xml.etree.ElementTree as ET
+        fields = {"title": {"type": "text_general", "indexed": True, "stored": True}}
+        root = ET.fromstring(generate_schema_xml(fields, name='a&b"c'))
+        self.assertEqual('a&b"c', root.get("name"))
 
     def test_simple_schema_generation(self):
         """Test basic schema generation without multi-fields."""
@@ -207,3 +326,60 @@ class TestGenerateSchemaXML(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDocumentsWithoutAValueSortLast(unittest.TestCase):
+    """OpenSearch sorts a document that has no value last in both directions; Solr does the same for a type that says sortMissingLast
+    (measured on Solr 10.1.0 with a point type: a document without a value comes last, ascending and descending)."""
+
+    def test_every_type_that_can_be_sorted_says_sort_missing_last(self):
+        import re
+        xml = generate_schema_xml({"n": {"type": "pint", "indexed": True, "stored": True}})
+        for name in ("string", "boolean", "pint", "plong", "pfloat", "pdouble", "pdate"):
+            line = re.search(r'<fieldType name="%s"[^>]*>' % name, xml).group(0)
+            self.assertIn('sortMissingLast="true"', line, name)
+
+    def test_a_text_type_does_not(self):
+        import re
+        xml = generate_schema_xml({"t": {"type": "text_general", "indexed": True, "stored": True}})
+        self.assertNotIn("sortMissingLast", re.search(r'<fieldType name="text_general"[^>]*>', xml).group(0))
+
+
+class TestNestedField(unittest.TestCase):
+    """A nested field's objects are child documents, which Solr names by the leaf: `answers.date` is the child's `date`."""
+
+    MAPPING = {"user": {"type": "keyword"}, "tag": {"type": "keyword"},
+               "answers": {"type": "nested", "properties": {"user": {"type": "keyword"}, "date": {"type": "date"}}}}
+
+    def test_the_leaves_are_fields_under_their_own_names_and_the_path_is_marked(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual("pdate", fields["date"]["type"])
+        self.assertEqual("string", fields["user"]["type"])
+        self.assertEqual("_nest_path_", fields["_nest_path_"]["type"])
+        self.assertNotIn("answers_date", fields)
+
+    def test_the_name_of_the_nested_field_holds_nothing(self):
+        # a question with no answer has `"answers": []`, which Solr reads as a field of that name
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual({"type": "ignored", "indexed": False, "stored": False, "multiValued": True}, fields["answers"])
+
+    def test_the_schema_declares_the_types_that_the_fields_name(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        xml = generate_schema_xml(fields)
+        self.assertIn('<fieldType name="_nest_path_" class="solr.NestPathField" />', xml)
+        self.assertIn('<fieldType name="ignored"', xml)
+
+    def test_a_schema_without_a_nested_field_declares_neither(self):
+        fields, _ = translate_opensearch_mapping({"user": {"type": "keyword"}})
+        xml = generate_schema_xml(fields)
+        self.assertNotIn("_nest_path_", xml)
+        self.assertNotIn('name="ignored"', xml)
+
+    def test_a_leaf_that_the_parent_declares_differently_is_refused(self):
+        mapping = {"date": {"type": "keyword"}, "answers": {"type": "nested", "properties": {"date": {"type": "date"}}}}
+        with self.assertRaises(ValueError):
+            translate_opensearch_mapping(mapping)
+
+    def test_a_leaf_that_the_parent_declares_the_same_way_is_one_field(self):
+        fields, _ = translate_opensearch_mapping(self.MAPPING)
+        self.assertEqual(1, [name for name in fields].count("user"))

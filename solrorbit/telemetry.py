@@ -532,27 +532,6 @@ def store_node_attribute_metadata(metrics_store, nodes_info):
             metrics_store.add_meta_info(metrics.MetaInfoScope.cluster, None, k, next(iter(v)))
 
 
-def store_plugin_metadata(metrics_store, nodes_info):
-    # push up all plugins to cluster level iff all nodes have the same ones
-    all_nodes_plugins = []
-    all_same = False
-
-    for node in nodes_info:
-        plugins = [p["name"] for p in extract_value(node, ["plugins"], fallback=[]) if "name" in p]
-        if not all_nodes_plugins:
-            all_nodes_plugins = plugins.copy()
-            all_same = True
-        else:
-            # order does not matter so we do a set comparison
-            all_same = all_same and set(all_nodes_plugins) == set(plugins)
-
-        if plugins:
-            metrics_store.add_meta_info(metrics.MetaInfoScope.node, node["name"], "plugins", plugins)
-
-    if all_same and all_nodes_plugins:
-        metrics_store.add_meta_info(metrics.MetaInfoScope.cluster, None, "plugins", all_nodes_plugins)
-
-
 def extract_value(node, path, fallback="unknown"):
     value = node
     try:
