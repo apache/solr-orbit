@@ -364,6 +364,39 @@ _NEURAL_MM = ("its search is a `neural` query whose text and image a model behin
 
 # Test procedures that exist only for something Solr cannot do, by (the workload's collection, procedure name)
 _EXCLUDED_PROCEDURES = {
+    ("vectorsearch", "grpc-no-train-test"):
+        "it searches over OpenSearch's gRPC transport (the proto-search operation); Solr has no gRPC search endpoint",
+    ("vectorsearch", "grpc-no-train-test-index-only"):
+        "it indexes over OpenSearch's gRPC transport (the proto-bulk operation); Solr has no gRPC indexing endpoint",
+    ("vectorsearch", "grpc-cbor-no-train-test-index-only"):
+        "it indexes over OpenSearch's gRPC transport (the proto-bulk operation); Solr has no gRPC indexing endpoint",
+    ("vectorsearch", "no-train-test-aoss"):
+        "it runs against Amazon OpenSearch Serverless, whose collection and endpoint operations have no Solr counterpart",
+    ("vectorsearch", "timed-search-aoss"):
+        "it runs against Amazon OpenSearch Serverless, whose collection and endpoint operations have no Solr counterpart",
+    ("vectorsearch", "train-test"):
+        "it trains a k-NN model (train-knn-model) for a faiss IVF or PQ index; a Solr vector index is a graph that needs no training",
+    ("vectorsearch", "combined-engine-test"):
+        "it compares the faiss and lucene engines of OpenSearch in one run; faiss is a native library of the k-NN plugin and Solr has only Lucene's",
+    ("vectorsearch", "index-settings"):
+        "its one task puts OpenSearch index settings to a live index; Solr has no setting of a collection that a request changes",
+    ("vectorsearch", "snapshot-restore"):
+        "it restores the index from a snapshot of an OpenSearch repository; a Solr collection is backed up and restored by another API "
+        "that a benchmark cannot address without the repository of the node",
+    ("vectorsearch", "shaped-search"):
+        "it follows a load shape (steps, ramp, burst, sine) through a scheduler of the upstream workload that is not ported to Solr",
+    ("vectorsearch", "corpus-search"):
+        "its queries are sampled from the indexed vectors by a parameter source of the upstream workload that is not ported to Solr",
+    ("vectorsearch", "random-vector-index-merge-search"):
+        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
+    ("vectorsearch", "random-vector-index-search"):
+        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
+    ("vectorsearch", "random-vector-index-only"):
+        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
+    ("vectorsearch", "random-vector-index-with-merge-only"):
+        "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
+    ("vectorsearch", "random-vector-search-only"):
+        "its queries are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
     ("nyc_taxis", "searchable-snapshot"):
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
     ("http_logs", "grpc-append-no-conflicts-index-only"):
@@ -412,6 +445,16 @@ _hybrid_workload = [False]
 
 # Collections that only a left-out operation fills, by (workload, collection name): left undeclared, so no procedure creates them
 _UNUSED_COLLECTIONS = {
+    ("vectorsearch", "train_index"):
+        "only the training of a k-NN model fills it, and the training is left out",
+    ("vectorsearch", "faiss_fp32_index"):
+        "only the combined-engine procedure uses it, and that procedure compares the faiss engine, which Solr does not have",
+    ("vectorsearch", "faiss_sq_index"):
+        "only the combined-engine procedure uses it, and that procedure compares the faiss engine, which Solr does not have",
+    ("vectorsearch", "lucene_fp32_index"):
+        "only the combined-engine procedure uses it, and that procedure is left out",
+    ("vectorsearch", "lucene_sq_index"):
+        "only the combined-engine procedure uses it, and that procedure is left out",
     ("http_logs", "reindexed-logs"):
         "only the reindex fills it and the reindex is left out (REINDEXCOLLECTION takes one source and creates its own target), "
         "so it would stay empty",
@@ -419,7 +462,7 @@ _UNUSED_COLLECTIONS = {
 
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
 # and shard and replica counts a run can override (num_shards, replication_factor). Filled per workload.
-_setup = {"collection": None, "shards": 1, "replicas": 1, "sorted": False}
+_setup = {"collection": None, "shards": 1, "replicas": 0, "sorted": False}
 
 # Date fields whose mapping accepts an epoch number, with the unit: {field: "epoch_second" | "epoch_millis"}.
 # `pdate` takes only ISO-8601, so a bulk operation carries this for the runner to convert those numbers.
@@ -462,7 +505,7 @@ def _index_default(text: str, setting: str):
     return int(m.group(1) or m.group(2)) if m else None
 
 
-def _setup_operation(op_type: str, collection: str = None):
+def _setup_operation(op_type: str, collection: str = None, configset: str = None):
     """The setup step solr-orbit-workloads writes for delete-index, create-index or a bare refresh; None without one collection."""
     c = collection or _setup["collection"]
     if not c:
@@ -479,7 +522,7 @@ def _setup_operation(op_type: str, collection: str = None):
     if op_type == "create-index":
         # a procedure that sorts the index names its own config set in `configset_path`
         path = ("configsets/%s{{ configset_suffix | default('') }}" if several else "{{ configset_path | default('configsets/%s') }}") % c \
-            if _setup["sorted"] else f"configsets/{c}"
+            if _setup["sorted"] else f"configsets/{configset or c}"
         return {"operation-type": "create-collection", "collection": c, **name, "configset-path": path,
                 "num-shards": _raw("{{ num_shards | default(%d) }}" % _setup["shards"]),
                 "replication-factor": _raw("{{ replication_factor | default(%d) }}" % (_setup["replicas"] + 1))}
@@ -713,7 +756,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _skip_reasons.clear()
     _field_types.clear()
     _excluded_procedures.clear()
-    _setup.update(collection=None, shards=1, replicas=1, sorted=_declares_index_sort(source_dir))
+    _setup.update(collection=None, shards=1, replicas=0, sorted=_declares_index_sort(source_dir))
     _collections_with_objects.clear()
     set_nested_fields_present(False)
     set_nested_leaf_types({})
@@ -1239,7 +1282,9 @@ def _write_converted_workload_json(
             )
             # a body that names a template variable ("{{ index_body }}") is the same file, once for each index
             # the name too can be a variable of the parameters the conversion was given, when the workload has the one index
-            named = rf'(?:{re.escape(name)}|\{{\{{[^"]*\}}\}})' if len(rendered_workload.get("indices", [])) == 1 else re.escape(name)
+            # with several, a name that is a template counts when it holds the rendered name as its default: "{{ n | default('target_index') }}"
+            named = (rf'(?:{re.escape(name)}|\{{\{{[^"]*\}}\}})' if len(rendered_workload.get("indices", [])) == 1
+                     else rf'(?:{re.escape(name)}|\{{\{{[^"}}]*default\(\s*[\'"]{re.escape(name)}[\'"]\s*\)[^"}}]*\}}\}})')
             converted_text = re.sub(
                 rf'("name"\s*:\s*"{named}"\s*,\s*)"body"\s*:\s*"\{{\{{[^"]*\}}\}}"',
                 lambda m: f'{m.group(1)}"configset-path": "{configset_path}"',
@@ -1288,6 +1333,34 @@ def _apply_inline_conversions(text: str, rendered_workload: dict, issues: list, 
     except Exception as exc:
         issues.append(f"Inline conversion failed, falling back to text-only: {exc}")
         return text
+
+
+def _convert_task_items(ops_list: list, tokens: list, issues: list, skipped: list, defined=frozenset()):
+    """Convert the tasks of a fragment that is a list of schedule tasks, in place: the operation each one names or defines.
+
+    A string that is the name of an operation the workload defines (*defined*) refers to it and is left as it is; any other
+    string is an operation type of OpenSearch Benchmark and is renamed."""
+    for item in ops_list:
+        if not isinstance(item, dict):
+            continue
+        op = item.get("operation")
+        was_refresh = _is_refresh(op)
+        if isinstance(op, str):
+            setup = _setup_operation(op)
+            if setup:
+                item["operation"] = setup
+            else:
+                new_op = _OP_MAP.get(op)
+                if new_op and new_op != op and op not in defined:
+                    item["operation"] = new_op
+        elif isinstance(op, dict):
+            held = re.fullmatch(r"__J_(\d+)__", str(op.get("index", "")))
+            if op.get("operation-type") in ("delete-index", "create-index") and held and tokens[int(held.group(1))][1]:
+                # the collection a setup step names by a template is read as that template, not as its placeholder
+                op["index"] = tokens[int(held.group(1))][0]
+            _convert_operation(op, issues, skipped, "", "")
+        if was_refresh and "name" in item:
+            item["name"] = _commit_task_name(item["name"])
 
 
 def _process_collected_files(source_dir: str, output_dir: str, issues: list, skipped: list):
@@ -1345,6 +1418,16 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
             if subdir == "test_procedures":
                 _setup_in_place(ops_list)
                 ops_list = _convert_procedures(ops_list, {}, source_dir, output_dir, issues, skipped)
+                # a fragment of schedule tasks (test_procedures/common/*.json, named by benchmark.collect) holds tasks, not procedures
+                if any(isinstance(i, dict) and "operation" in i and "schedule" not in i for i in ops_list):
+                    defined = set()
+                    ops_dir = os.path.join(source_dir, "operations")
+                    for root, _dirs, entries in os.walk(ops_dir):
+                        for entry in entries:
+                            if entry.endswith(".json"):
+                                with open(os.path.join(root, entry), encoding="utf-8") as f:
+                                    defined.update(re.findall(r'"name"\s*:\s*"([^"]+)"', f.read()))
+                    _convert_task_items(ops_list, tokens, issues, skipped, defined)
 
             # Convert each operation in the fragment; filter out skipped ones
             if subdir == "operations":
@@ -3019,8 +3102,13 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
                     cuts[(start, end)] = f"inline task of type '{inline.group(1)}' in {entry}"
                 elif found and found.group(1) in _excluded_operations and '"operation-type"' in text[start:end] \
                         and '"schedule"' not in text[start:end]:
-                    # a definition kept as text, because Jinja2 inside a string kept the file from being parsed
-                    cuts[(start, end)] = f"operation '{found.group(1)}' in {entry}"
+                    # a definition kept as text, because Jinja2 inside a string kept the file from being parsed;
+                    # one that is the value of a task's "operation" takes the task with it, or the key would be left with no value
+                    span = (start, end)
+                    if re.search(r'"operation"\s*:\s*$', text[:start]):
+                        span = min(((s, e) for s, e in _object_spans(text).items() if s < start and e >= end),
+                                   key=lambda se: se[1] - se[0], default=span)
+                    cuts[span] = f"operation '{found.group(1)}' in {entry}"
             if not cuts:
                 continue
             text, dropped = _cut_spans(text, cuts)
@@ -3181,6 +3269,13 @@ def _fragment_inside(output_dir: str, path: str) -> bool:
             and os.path.commonpath([root, real]) == root)
 
 
+def _same_path_by_glob(path: str, pattern: str) -> bool:
+    """Whether *path* is one a glob *pattern* names: a ``*`` stands for part of one name and never crosses a folder
+    (``fnmatch`` lets it, so ``test_procedures/*.json`` would name every fragment in the folders below)."""
+    path_parts, pattern_parts = path.split(os.sep), pattern.split(os.sep)
+    return len(path_parts) == len(pattern_parts) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(path_parts, pattern_parts))
+
+
 def _remove_orphaned_fragments(output_dir: str, dropped_refs: list, issues: list):
     """Delete a fragment file that only a procedure that was dropped collected: nothing runs it, and it would be shipped as dead weight.
     A fragment that a remaining file collects, by its path or by a pattern, stays."""
@@ -3212,7 +3307,7 @@ def _remove_orphaned_fragments(output_dir: str, dropped_refs: list, issues: list
         for ref in refs:
             target = os.path.normpath(os.path.join(os.path.dirname(path), ref))
             for c in candidates:
-                if c not in kept and fnmatch.fnmatch(c, target):
+                if c not in kept and _same_path_by_glob(c, target):
                     kept.add(c)
                     stack.append(c)
     for path in sorted(candidates - kept):
@@ -3342,6 +3437,17 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     if op_type in ("delete-index", "create-index"):
         setup = _setup_operation(op_type)
+        named_by = op.get("index") if isinstance(op.get("index"), str) else op.get("collection")
+        if not setup and isinstance(named_by, str):
+            # a step that names its own index, by a template whose default is one of the declared collections:
+            # "{{ target_index_name | default('target_index') }}" -> that collection, and the config set of its default name
+            named = re.search(r"default\(\s*['\"]([^'\"]+)['\"]\s*\)", named_by)
+            declared = named.group(1) if named else named_by
+            if declared in _declared_collections:
+                setup = _setup_operation(op_type, named_by, configset=declared)
+                if setup:
+                    for key in ("index", "only-if-exists"):
+                        op.pop(key, None)
         if setup:
             op.update(setup)
 
@@ -3546,23 +3652,7 @@ def _process_external_collected_files(source_dir: str, output_dir: str, issues: 
         """
         try:
             ops_list, tokens = _parse_jinja_fragment(raw, wrap_array=True)
-            for item in ops_list:
-                if not isinstance(item, dict):
-                    continue
-                op = item.get("operation")
-                was_refresh = _is_refresh(op)
-                if isinstance(op, str):
-                    setup = _setup_operation(op)
-                    if setup:
-                        item["operation"] = setup
-                    else:
-                        new_op = _OP_MAP.get(op)
-                        if new_op and new_op != op:
-                            item["operation"] = new_op
-                elif isinstance(op, dict):
-                    _convert_operation(op, issues, skipped, "", "")
-                if was_refresh and "name" in item:
-                    item["name"] = _commit_task_name(item["name"])
+            _convert_task_items(ops_list, tokens, issues, skipped)
             return _serialise_jinja_fragment(_setup_per_collection(ops_list), tokens, wrap_array=True)
         except ValueError:
             # Complex Jinja2 — fall back to text substitution for known op-type strings

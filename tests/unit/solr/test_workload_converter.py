@@ -3413,6 +3413,24 @@ class TestEmptySchedules(unittest.TestCase):
             self.assertEqual(["deploy-ml-model"], skipped)
             self.assertTrue(any("deploy-ml-model" in i for i in issues), issues)
 
+    def test_a_left_out_operation_written_inside_its_task_takes_the_task_with_it(self):
+        # Jinja2 control tags inside the definition keep the fragment from being parsed, so it is cut as text
+        fragment = (
+            '{\n  "operation": {\n    "name": "gone",\n    "operation-type": "search"\n    {% if x is defined %}\n    ,"y": 1\n'
+            '    {% endif %}\n  },\n  "clients": 1\n},\n{\n  "operation": "kept",\n  "clients": 1\n}')
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "f.json")
+            with open(path, "w") as f:
+                f.write(fragment)
+            _excluded_operations.clear()
+            _excluded_operations["gone"] = "no Solr translation"
+            _remove_excluded_tasks(out, "w", [])
+            with open(path) as f:
+                left = f.read()
+        self.assertNotIn('"gone"', left)
+        self.assertEqual([{"operation": "kept", "clients": 1}], json.loads("[" + left.strip().strip(",") + "]"))
+
     def test_a_task_named_like_a_supported_type_is_kept(self):
         with tempfile.TemporaryDirectory() as out:
             os.makedirs(os.path.join(out, "test_procedures"))
@@ -3423,6 +3441,81 @@ class TestEmptySchedules(unittest.TestCase):
             _remove_excluded_tasks(out, "w", [], [])
             with open(path) as f:
                 self.assertEqual(2, len(json.load(f)[0]["schedule"]))
+
+
+class TestVectorWorkloadWithSchedulesInFragments(unittest.TestCase):
+    """A workload whose collections are named by templates and whose steps sit in fragments of test_procedures/common."""
+
+    WORKLOAD = (
+        '{% import "benchmark.helpers" as benchmark with context %}\n'
+        '{"version": 2, "description": "d",\n'
+        ' "indices": [{"name": "{{ target_index_name | default(\'target_index\') }}", "body": "{{ target_index_body }}"},\n'
+        '             {"name": "{{ other_index_name | default(\'other_index\') }}", "body": "{{ other_index_body }}"}],\n'
+        ' "operations": [{{ benchmark.collect(parts="operations/*.json") }}],\n'
+        ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}\n')
+    OPERATIONS = ('{"name": "force-merge", "operation-type": "force-merge", "mode": "polling", '
+                  '"index": "{{ target_index_name | default(\'target_index\') }}", "max-num-segments": 1}')
+    PROCEDURES = ('{"name": "load", "default": true, "schedule": [{{ benchmark.collect(parts="common/load.json") }}]},\n'
+                  '{"name": "other", "default": false, "schedule": [{{ benchmark.collect(parts="common/other.json") }}]}')
+    LOAD = ('{"operation": {"name": "drop", "operation-type": "delete-index", "only-if-exists": true, '
+            '"index": "{{ target_index_name | default(\'target_index\') }}"}},\n'
+            '{"operation": {"name": "make", "operation-type": "create-index", '
+            '"index": "{{ target_index_name | default(\'target_index\') }}"}},\n'
+            '{"name": "merge", "operation": "force-merge"}')
+    OTHER = '{"name": "train", "operation": "train-knn-model"}'
+    INDEX = ('{"mappings": {"properties": {"v": {"type": "knn_vector", "dimension": 4, '
+             '"method": {"name": "hnsw", "space_type": "innerproduct", "engine": "lucene"}}}}}')
+
+    def _convert(self):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        for name, text in (("workload.json", self.WORKLOAD), ("operations/default.json", self.OPERATIONS),
+                           ("test_procedures/default.json", self.PROCEDURES), ("test_procedures/common/load.json", self.LOAD),
+                           ("test_procedures/common/other.json", self.OTHER), ("indices/a.json", self.INDEX)):
+            os.makedirs(os.path.dirname(os.path.join(src, name)), exist_ok=True)
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst, {"target_index_body": "indices/a.json"})
+        return dst
+
+    def _text(self, dst, name):
+        with open(os.path.join(dst, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_collection_named_by_a_template_gets_its_config_set(self):
+        workload = self._text(self._convert(), "workload.json")
+        self.assertIn('"configset-path": "configsets/target_index"', workload)
+        self.assertNotIn("target_index_body", workload)
+
+    def test_the_setup_steps_of_a_fragment_become_collection_steps_of_the_templated_collection(self):
+        load = self._text(self._convert(), "test_procedures/common/load.json")
+        self.assertIn('"operation-type": "delete-collection"', load)
+        self.assertIn('"operation-type": "create-collection"', load)
+        self.assertEqual(2, load.count("\"collection\": \"{{ target_index_name | default('target_index') }}\""))
+        self.assertIn('"configset-path": "configsets/target_index"', load)
+        self.assertNotIn("delete-index", load)
+
+    def test_a_task_that_names_a_defined_operation_keeps_the_name(self):
+        load = self._text(self._convert(), "test_procedures/common/load.json")
+        self.assertIn('"operation": "force-merge"', load)
+        self.assertNotIn('"operation": "optimize"', load)
+
+    def test_a_fragment_only_a_dropped_procedure_collected_goes_though_a_glob_names_the_folder_above(self):
+        from solrorbit.conversion.workload_converter import _remove_orphaned_fragments
+        with tempfile.TemporaryDirectory() as out:
+            procedures = os.path.join(out, "test_procedures")
+            os.makedirs(os.path.join(procedures, "common"))
+            for name, text in (("workload.json", '{{ benchmark.collect(parts="test_procedures/*.json") }}'),
+                               ("test_procedures/default.json", "[]"), ("test_procedures/common/gone.json", "[]")):
+                with open(os.path.join(out, name), "w") as f:
+                    f.write(text)
+            _remove_orphaned_fragments(out, [(procedures, "common/gone.json")], [])
+            self.assertFalse(os.path.exists(os.path.join(procedures, "common", "gone.json")))
+            self.assertTrue(os.path.exists(os.path.join(procedures, "default.json")))
+
+    def test_a_fragment_is_not_kept_by_a_glob_that_names_only_the_folder_above(self):
+        from solrorbit.conversion.workload_converter import _same_path_by_glob
+        self.assertFalse(_same_path_by_glob("/o/test_procedures/common/x.json", "/o/test_procedures/*.json"))
+        self.assertTrue(_same_path_by_glob("/o/test_procedures/x.json", "/o/test_procedures/*.json"))
 
 
 class TestFieldTypes(unittest.TestCase):
