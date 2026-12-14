@@ -5280,3 +5280,20 @@ class TestHybridQuery(unittest.TestCase):
         self.assertIn('<searchComponent class="solr.CombinedQueryComponent" name="combined_query"/>', config)
         self.assertIn('name="/query" class="solr.CombinedQuerySearchHandler"', config)
         self.assertIn('name="/query" class="solr.SearchHandler"', convert_module._minimal_solrconfig())
+
+    def test_the_default_procedure_of_a_workload_that_names_none_is_the_preferred_one(self):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "neural_search")
+        src = os.path.join(src, "neural_search")
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "workload.json"), "w", encoding="utf-8") as f:
+            f.write('{% import "benchmark.helpers" as benchmark with context %}\n{"version": 2, "indices": [], "corpora": [],\n'
+                    ' "operations": [{"name": "o", "operation-type": "search", "index": "i", "body": {"query": {"match_all": {}}}}],\n'
+                    ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}\n')
+        for name in ("a_hybrid", "b_semantic"):
+            with open(os.path.join(src, "test_procedures", name + ".json"), "w", encoding="utf-8") as f:
+                f.write('{"name": "%s", "default": false, "schedule": [{"operation": "o"}]}' % name.split("_")[1].replace("hybrid", "hybrid-search").replace("semantic", "semantic-search"))
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "b_semantic.json"), encoding="utf-8") as f:
+            self.assertIn('"default": true', f.read())
+        with open(os.path.join(dst, "test_procedures", "a_hybrid.json"), encoding="utf-8") as f:
+            self.assertIn('"default": false', f.read())

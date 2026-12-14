@@ -403,6 +403,8 @@ _LEFT_OUT_OPERATIONS = {
         "it queries a `semantic` field, a field type Solr has no counterpart of",
 }
 _source_name = [""]
+# The procedure that is the default of a workload whose upstream marks none, by the workload's folder (the first one left otherwise)
+_DEFAULT_PROCEDURES = {"neural_search": "semantic-search"}
 # The bodies of the search pipelines the workload creates, by id: a hybrid query's request names one
 _search_pipeline_bodies = {}
 # whether a file of the workload holds a hybrid query, which the handler of the config set answers
@@ -3129,7 +3131,9 @@ def _name_a_default_procedure(output_dir: str, issues: list):
     found = [(path, m) for path in files for m in flag.finditer(texts[path])]
     if not found or any(m.group(3) == "true" for _path, m in found):
         return
-    path, m = found[0]
+    # a workload whose upstream names no default: the one its README presents first, else the first left
+    preferred = _DEFAULT_PROCEDURES.get(_source_name[0])
+    path, m = next(((p, hit) for p, hit in found if hit.group(2) == preferred), found[0])
     text = texts[path]
     with open(path, "w", encoding="utf-8") as f:
         f.write(text[:m.start(3)] + "true" + text[m.end(3):])
