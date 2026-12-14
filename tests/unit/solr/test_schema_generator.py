@@ -93,7 +93,9 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         cases = (
             ({"method": method({"name": "sq", "parameters": {"bits": 7}})}, "solr.ScalarQuantizedDenseVectorField", 7, "hnsw"),
             ({"method": method({"name": "sq", "parameters": {"bits": 4}})}, "solr.ScalarQuantizedDenseVectorField", 4, "hnsw"),
+            ({"method": method({"name": "sq", "parameters": {"bits": 2}})}, "solr.ScalarQuantizedDenseVectorField", 2, "hnsw"),
             ({"method": method({"name": "sq", "parameters": {"bits": 1}})}, "solr.BinaryQuantizedDenseVectorField", None, "hnsw"),
+            ({"method": method(), "compression_level": "16x"}, "solr.ScalarQuantizedDenseVectorField", 2, "hnsw"),
             ({"method": method(), "compression_level": "4x"}, "solr.ScalarQuantizedDenseVectorField", 7, "hnsw"),
             ({"method": method(), "compression_level": "8x"}, "solr.ScalarQuantizedDenseVectorField", 4, "hnsw"),
             ({"method": method(), "mode": "on_disk"}, "solr.BinaryQuantizedDenseVectorField", None, "hnsw"),
@@ -108,8 +110,8 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
                 self.assertEqual(algorithm, definition["knnAlgorithm"])
 
     def test_knn_vector_with_a_form_solr_lacks_keeps_the_fallback(self):
-        for config in ({"method": {"space_type": "l2", "parameters": {"encoder": {"name": "sq", "parameters": {"bits": 2}}}}},
-                       {"method": {"space_type": "l2"}, "compression_level": "16x"},
+        for config in ({"method": {"space_type": "l2", "parameters": {"encoder": {"name": "sq", "parameters": {"bits": 3}}}}},
+                       {"method": {"space_type": "l2"}, "compression_level": "64x"},
                        {"method": {"space_type": "l2"}, "data_type": "byte"},
                        {"method": {"space_type": "l2", "engine": "faiss"}},
                        {"method": {"space_type": "l2", "engine": "nmslib"}}):
@@ -119,11 +121,11 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
 
     def test_quantized_and_flat_types_do_not_share_a_type_name(self):
         names = set()
-        for extra in ({}, {"compression_level": "4x"}, {"compression_level": "8x"}, {"compression_level": "32x"}):
+        for extra in ({}, {"compression_level": "4x"}, {"compression_level": "8x"}, {"compression_level": "16x"}, {"compression_level": "32x"}):
             field_defs, _ = translate_opensearch_mapping(
                 {"v": {"type": "knn_vector", "dimension": 4, "method": {"space_type": "l2"}, **extra}})
             names.add(field_defs["v"]["type"])
-        self.assertEqual(4, len(names))
+        self.assertEqual(5, len(names))
 
     def test_schema_declares_each_dense_vector_type_once(self):
         mapping = {"type": "knn_vector", "dimension": 8, "method": {"space_type": "l2"}}

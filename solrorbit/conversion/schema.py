@@ -139,9 +139,10 @@ _KNN_SPACE_TO_SIMILARITY = {
     "innerproduct": "maximum_inner_product",
 }
 
-# The bits of OpenSearch's Lucene "sq" encoder that Solr stores as well: 7 and 4 bits by ScalarQuantizedDenseVectorField,
-# 1 bit by BinaryQuantizedDenseVectorField. The 2 bit form has no Solr field type.
-_KNN_COMPRESSION_BITS = {"4x": 7, "8x": 4, "32x": 1}
+# The bits of OpenSearch's Lucene "sq" encoder that Solr stores as well: 7, 4 and 2 bits by ScalarQuantizedDenseVectorField,
+# 1 bit by BinaryQuantizedDenseVectorField. (Solr 10.1.0 documents 4 and 7; the field passes `bits` to Lucene 10.4.0's
+# ScalarEncoding, which has a 2 bit form, and a schema with bits="2" was loaded, indexed and searched on 10.1.0.)
+_KNN_COMPRESSION_BITS = {"4x": 7, "8x": 4, "16x": 2, "32x": 1}
 
 
 def _dense_vector_type(field_name: str, field_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -176,7 +177,7 @@ def _dense_vector_type(field_name: str, field_config: Dict[str, Any]) -> Optiona
         level = field_config.get("compression_level") or ("32x" if field_config.get("mode") == "on_disk" else None)
         bits = _KNN_COMPRESSION_BITS.get(str(level))
     level_known = bits is not None or not field_config.get("compression_level") or encoder.get("name") == "flat"
-    if bits not in (None, 1, 4, 7) or not level_known or field_config.get("data_type", "float") != "float":
+    if bits not in (None, 1, 2, 4, 7) or not level_known or field_config.get("data_type", "float") != "float":
         logger.warning(
             f"Field '{field_name}' is a knn_vector with {bits!r} bit quantization and data_type "
             f"{field_config.get('data_type', 'float')!r}, which has no Solr field type"
@@ -190,7 +191,7 @@ def _dense_vector_type(field_name: str, field_config: Dict[str, Any]) -> Optiona
         "similarityFunction": similarity,
         "knnAlgorithm": "flat" if encoder.get("name") == "flat" else "hnsw",
     }
-    if bits in (4, 7):
+    if bits in (2, 4, 7):
         definition["bits"] = bits
     if "m" in parameters:
         definition["hnswMaxConnections"] = parameters["m"]
