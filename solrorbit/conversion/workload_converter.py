@@ -386,8 +386,10 @@ _EXCLUDED_PROCEDURES = {
     ("neural_search", "multimodal-search"): _NEURAL_MM,
     ("neural_search", "multimodal-search-create-resources-and-index-document"): _NEURAL_MM,
     ("neural_search", "neural-search-with-semantic-field-search-only"):
-        "its search is a `neural` query on a `semantic` field, a field type that embeds its text itself; Solr has no such field type "
-        "and the converter does not translate the query",
+        "its search is a `neural` query on a `semantic` field, a field the neural-search plugin fills with the embedding of its text "
+        "(and with a sparse model, a field of token weights); with a dense model and no chunking the same primitives are the embedding "
+        "chain and the knn_text_to_vector query of the semantic-search procedure, and with a sparse model they are the sparse search, "
+        "which is not carried",
 }
 
 # Operations that exist only for a procedure left out above, by (the workload's folder, operation name): their translation would be a
@@ -396,9 +398,9 @@ _LEFT_OUT_OPERATIONS = {
     ("neural_search", "hybrid-search-bool"):
         "no procedure runs it: a `bool` of the match and the neural query adds their scores, which is not a hybrid query",
     ("neural_search", "create-index-with-semantic-field"):
-        "it creates an index with a `semantic` field, a field type Solr has no counterpart of",
+        "it creates an index with a `semantic` field; its dense form is the collection of the semantic-search procedure",
     ("neural_search", "neural-search-semantic-field"):
-        "it queries a `semantic` field, a field type Solr has no counterpart of",
+        "it queries a `semantic` field; its dense form is the query of the semantic-search procedure",
 }
 _source_name = [""]
 # The procedure that is the default of a workload whose upstream marks none, by the workload's folder (the first one left otherwise)
