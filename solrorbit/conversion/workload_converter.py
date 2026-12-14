@@ -376,8 +376,6 @@ _EXCLUDED_PROCEDURES = {
         "it runs against Amazon OpenSearch Serverless, whose collection and endpoint operations have no Solr counterpart",
     ("vectorsearch", "train-test"):
         "it trains a k-NN model (train-knn-model) for a faiss IVF or PQ index; a Solr vector index is a graph that needs no training",
-    ("vectorsearch", "combined-engine-test"):
-        "it compares the faiss and lucene engines of OpenSearch in one run; faiss is a native library of the k-NN plugin and Solr has only Lucene's",
     ("vectorsearch", "index-settings"):
         "its one task puts OpenSearch index settings to a live index; Solr has no setting of a collection that a request changes",
     ("vectorsearch", "snapshot-restore"):
@@ -421,6 +419,15 @@ _LEFT_OUT_OPERATIONS = {
     ("neural_search", "neural-search-semantic-field"):
         "it queries a `semantic` field; its dense form is the query of the semantic-search procedure",
 }
+# The operations of the combined-engine procedure that build, merge and search a faiss index: faiss is a native library of the k-NN
+# plugin and Solr has only Lucene's, so the procedure keeps its lucene phases
+_FAISS_OPERATIONS = (
+    [f"{verb}-faiss-{kind}" for kind in ("fp32", "sq")
+     for verb in ("delete-index", "create-index", "custom-vector-bulk", "refresh-index", "force-merge", "warmup-indices", "prod-queries")]
+    + ["radial-queries-faiss-max-distance", "radial-queries-faiss-min-score"])
+_LEFT_OUT_OPERATIONS.update({
+    ("vectorsearch", name): "it builds or searches a faiss index, and faiss is a native library of the k-NN plugin that Solr does not have"
+    for name in _FAISS_OPERATIONS})
 _source_name = [""]
 # The procedure that is the default of a workload whose upstream marks none, by the workload's folder (the first one left otherwise)
 _DEFAULT_PROCEDURES = {"neural_search": "semantic-search"}
@@ -434,13 +441,9 @@ _UNUSED_COLLECTIONS = {
     ("vectorsearch", "train_index"):
         "only the training of a k-NN model fills it, and the training is left out",
     ("vectorsearch", "faiss_fp32_index"):
-        "only the combined-engine procedure uses it, and that procedure compares the faiss engine, which Solr does not have",
+        "only the faiss phases of the combined-engine procedure use it, and Solr does not have the faiss engine",
     ("vectorsearch", "faiss_sq_index"):
-        "only the combined-engine procedure uses it, and that procedure compares the faiss engine, which Solr does not have",
-    ("vectorsearch", "lucene_fp32_index"):
-        "only the combined-engine procedure uses it, and that procedure is left out",
-    ("vectorsearch", "lucene_sq_index"):
-        "only the combined-engine procedure uses it, and that procedure is left out",
+        "only the faiss phases of the combined-engine procedure use it, and Solr does not have the faiss engine",
     ("http_logs", "reindexed-logs"):
         "only the reindex fills it and the reindex is left out (REINDEXCOLLECTION takes one source and creates its own target), "
         "so it would stay empty",
@@ -465,6 +468,8 @@ _EPOCH_UNITS = ("epoch_second", "epoch_millis")
 # Filled per workload, like `_setup`.
 _declared_collections = []
 _unused_collections = []
+# the entries of the "indices" of the rendered workload before the unused ones are taken out, in the order of the file
+_all_indices = []
 _PATTERN_READ_OPS = ("search", "paginated-search", "scroll-search")
 _RAW = "__RAW__"
 
@@ -742,6 +747,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _skip_reasons.clear()
     _field_types.clear()
     _excluded_procedures.clear()
+    _all_indices.clear()
     _setup.update(collection=None, shards=1, replicas=0, sorted=_declares_index_sort(source_dir))
     _collections_with_objects.clear()
     set_nested_fields_present(False)
@@ -781,6 +787,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     for name, why in unused.items():
         if any(index.get("name") == name for index in rendered_workload.get("indices", [])):
             issues.append(f"collection '{name}' is not declared: {why}")
+    _all_indices[:] = rendered_workload.get("indices", [])
     rendered_workload["indices"] = [i for i in rendered_workload.get("indices", []) if i.get("name") not in unused]
     indices = rendered_workload["indices"]
     _unused_collections[:] = list(unused)
@@ -1227,6 +1234,59 @@ def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, 
             issues.append(f"Could not generate schema for collection '{collection_name}': {exc}")
 
 
+def _rewrite_collection_entries(text: str):
+    """The text with each entry of the "collections" array read by its position: an unused one cut, the body of the others replaced by the
+    config set of its rendered name; None when the entries of the text are not the entries of the rendered workload.
+
+    Matching an entry by its name fails when the name is a template whose value the conversion was given ("{{ n | default('x') }}" with n set),
+    and a body that two entries share would give both the config set of the first."""
+    array = re.search(r'"collections"\s*:\s*\[', text)
+    if not array or not _all_indices:
+        return None
+    # the array ends at its own "]", skipping strings and template tags
+    depth, i, n = 1, array.end(), len(text)
+    while i < n and depth:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "{" and i + 1 < n and text[i + 1] in "{%#":
+            close = {"{": "}}", "%": "%}", "#": "#}"}[text[i + 1]]
+            end = text.find(close, i + 2)
+            i = n if end == -1 else end + 1
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+        i += 1
+    array_end = i
+    spans = _object_spans(text)
+    entries, last_end = [], array.end()
+    for start in sorted(s0 for s0 in spans if array.end() <= s0 < array_end):
+        if start >= last_end:
+            entries.append((start, spans[start]))
+            last_end = spans[start]
+    if len(entries) != len(_all_indices):
+        return None
+    cuts, edits = {}, []
+    for (start, end), index in zip(entries, _all_indices):
+        name = index.get("name")
+        if name in _unused_collections:
+            cuts[(start, end)] = f"collection '{name}'"
+            continue
+        body = re.search(r'"body"\s*:\s*"[^"]*"', text[start:end])
+        if name and index.get("body") and body:
+            edits.append((start + body.start(), start + body.end(), f'"configset-path": "configsets/{name}"'))
+    for a, b, new in sorted(edits, reverse=True):
+        text = text[:a] + new + text[b:]
+        shift = len(new) - (b - a)
+        cuts = {(cs + (shift if cs > a else 0), ce + (shift if cs > a else 0)): why for (cs, ce), why in cuts.items()}
+    if cuts:
+        text, _ = _cut_spans(text, cuts)
+    return text
+
+
 def _write_converted_workload_json(
     workload_path: str, rendered_workload: dict, output_dir: str, issues: list, skipped: list
 ):
@@ -1242,7 +1302,10 @@ def _write_converted_workload_json(
     # 1. Rename "indices": → "collections":  (top-level key rename)
     #    Use word-boundary to avoid false matches like "field_indices"
     converted_text = re.sub(r'(?m)^(\s*)"indices"\s*:', r'\1"collections":', raw_text)
-    if _unused_collections:
+    by_position = _rewrite_collection_entries(converted_text)
+    if by_position is not None:
+        converted_text = by_position
+    elif _unused_collections:
         cuts = {}
         for start, end in _object_spans(converted_text).items():
             head = converted_text[start:end]
@@ -1255,7 +1318,7 @@ def _write_converted_workload_json(
     # 2. Replace "body": "<index_file>" → "configset-path": "configsets/<name>" for each index.
     #    Index specs use "body" as a string file path; operation "body" fields are dicts/objects,
     #    so a string-value match is safe here.
-    for index in rendered_workload.get("indices", []):
+    for index in ([] if by_position is not None else rendered_workload.get("indices", [])):
         name = index.get("name")
         body_file = index.get("body")
         if name and body_file:

@@ -2920,6 +2920,59 @@ class TestWorkloadsTasks(unittest.TestCase):
         self.assertNotIn("train-test", out)
 
 
+class TestVectorsearchCollections(unittest.TestCase):
+    """Several collections declared by templates: each keeps its own config set whatever name the conversion is given, the unused
+    ones are cut, and the faiss tasks of the combined-engine procedure go while its lucene tasks stay."""
+
+    INDEX = ('{"settings": {"index": {"knn": true}}, "mappings": {"properties": {"v": {"type": "knn_vector", "dimension": 4, '
+             '"method": {"name": "hnsw", "space_type": "l2", "engine": "lucene"%s}}}}}')
+
+    def _convert(self, params):
+        root = tempfile.mkdtemp()
+        src, dst = os.path.join(root, "vectorsearch"), tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "indices"))
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "indices", "plain.json"), "w") as f:
+            f.write(self.INDEX % "")
+        with open(os.path.join(src, "indices", "quantized.json"), "w") as f:
+            f.write(self.INDEX % ', "parameters": {"encoder": {"name": "sq", "parameters": {"bits": 1}}}')
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write('''{% import "benchmark.helpers" as benchmark with context %}
+{"version": 2, "description": "d",
+  "indices": [
+    {"name": "{{ target_index_name | default('target_index') }}", "body": "{{ target_index_body }}"},
+    {"name": "{{ faiss_fp32_index_name | default('faiss_fp32_index') }}", "body": "indices/plain.json"},
+    {"name": "{{ lucene_sq_index_name | default('lucene_sq_index') }}", "body": "indices/quantized.json"}
+  ],
+  "operations": [],
+  "test_procedures": [{"name": "combined-engine-test", "schedule": [
+    {"operation": {"name": "delete-index-faiss-fp32", "operation-type": "delete-index", "index": "faiss_fp32_index"}},
+    {"operation": {"name": "delete-index-lucene-sq", "operation-type": "delete-index", "index": "lucene_sq_index"}}]}]}''')
+        convert_opensearch_workload(src, dst, params)
+        with open(os.path.join(dst, "workload.json")) as f:
+            workload = f.read()
+        return dst, workload
+
+    def test_each_collection_keeps_its_own_config_set_under_given_names(self):
+        params = {"target_index_name": "mine", "target_index_body": "indices/plain.json", "lucene_sq_index_name": "sq"}
+        dst, workload = self._convert(params)
+        self.assertIn('"configset-path": "configsets/mine"', workload)
+        self.assertIn('"configset-path": "configsets/sq"', workload)
+        self.assertNotIn("faiss_fp32_index", workload)
+        self.assertNotIn('"body"', workload)
+        with open(os.path.join(dst, "configsets", "sq", "schema.xml")) as f:
+            self.assertIn("BinaryQuantizedDenseVectorField", f.read())
+        with open(os.path.join(dst, "configsets", "mine", "schema.xml")) as f:
+            self.assertNotIn("Quantized", f.read())
+
+    def test_the_faiss_tasks_go_and_the_lucene_tasks_stay(self):
+        params = {"target_index_name": "mine", "target_index_body": "indices/plain.json"}
+        _, workload = self._convert(params)
+        self.assertNotIn("delete-index-faiss-fp32", workload)
+        self.assertIn("delete-index-lucene-sq", workload)
+        self.assertIn('"name": "combined-engine-test"', workload)
+
+
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
 
