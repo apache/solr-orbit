@@ -385,8 +385,6 @@ _EXCLUDED_PROCEDURES = {
         "that a benchmark cannot address without the repository of the node",
     ("vectorsearch", "shaped-search"):
         "it follows a load shape (steps, ramp, burst, sine) through a scheduler of the upstream workload that is not ported to Solr",
-    ("vectorsearch", "corpus-search"):
-        "its queries are sampled from the indexed vectors by a parameter source of the upstream workload that is not ported to Solr",
     ("vectorsearch", "random-vector-index-merge-search"):
         "its vectors are drawn by a parameter source of the upstream workload (random vectors in clusters) that is not ported to Solr",
     ("vectorsearch", "random-vector-index-search"):

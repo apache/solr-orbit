@@ -2894,6 +2894,23 @@ class TestWorkloadsTasks(unittest.TestCase):
         self.assertEqual([], issues)
 
 
+    def test_vectorsearch_keeps_the_corpus_search_procedure_and_leaves_out_the_shaped_one(self):
+        # the corpus-search parameter source is carried by the vectorsearch workload of Solr; the load-shape scheduler is not
+        root = tempfile.mkdtemp()
+        src, dst = os.path.join(root, "vectorsearch"), tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "c"}], "operations": [], "challenges": []}, f)
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write('[{"name": "corpus-search", "schedule": [{"operation": {"name": "q", "operation-type": "vector-search"}}]},\n'
+                    ' {"name": "shaped-search", "schedule": [{"operation": {"name": "s", "operation-type": "vector-search"}}]}]')
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+            out = f.read()
+        self.assertIn('"name": "corpus-search"', out)
+        self.assertNotIn("shaped-search", out)
+
+
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
 
