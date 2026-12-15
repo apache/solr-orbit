@@ -387,7 +387,8 @@ _EXCLUDED_PROCEDURES = {
     ("vectorsearch", "train-test"):
         "it trains a k-NN model (train-knn-model) for a faiss IVF or PQ index; a Solr vector index is a graph that needs no training",
     ("vectorsearch", "index-settings"):
-        "its one task puts OpenSearch index settings to a live index; Solr has no setting of a collection that a request changes",
+        "its one task puts OpenSearch index settings to a live index; the Config API does change a collection's settings by request, "
+        "but with Solr's own keys, not OpenSearch's, and a change is written to the config set the collection shares",
     ("nyc_taxis", "searchable-snapshot"):
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
     ("http_logs", "grpc-append-no-conflicts-index-only"):
