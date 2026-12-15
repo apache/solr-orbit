@@ -5260,9 +5260,11 @@ class TestHybridQuery(unittest.TestCase):
         finally:
             set_search_pipelines({})
 
-    def test_a_normalisation_pipeline_is_not_translated(self):
+    def test_an_l2_normalisation_pipeline_is_not_translated(self):
+        l2 = {"phase_results_processors": [{"normalization-processor": {"normalization": {"technique": "l2"},
+                                                                         "combination": {"technique": "arithmetic_mean"}}}]}
         with self.assertRaises(UntranslatableError) as caught:
-            translate_to_solr_json_dsl(dict(self.HYBRID, search_pipeline=self.MIN_MAX), strict=True)
+            translate_to_solr_json_dsl(dict(self.HYBRID, search_pipeline=l2), strict=True)
         self.assertIn("normalization-processor", str(caught.exception))
 
     def test_a_query_with_an_option_is_not_translated(self):
@@ -5295,6 +5297,33 @@ class TestHybridQuery(unittest.TestCase):
                      {"range": {"temperature": {"gte": 0, "relation": "within"}}}):
             with self.assertRaises(UntranslatableError):
                 translate_to_solr_json_dsl({"size": 10, "query": {"hybrid": {"queries": [node]}}, "search_pipeline": self.RRF}, strict=True)
+
+    def test_a_min_max_pipeline_is_written_as_rrf_and_says_so(self):
+        take_translation_notes()
+        body = translate_to_solr_json_dsl(dict(self.HYBRID, search_pipeline=self.MIN_MAX), strict=True)
+        self.assertEqual(body["params"]["combiner.algorithm"], "rrf")
+        self.assertEqual(body["params"]["combiner.rrf.k"], 60)
+        self.assertTrue(any("min_max" in note and "rrf" in note for note in take_translation_notes()))
+
+    def test_a_normalization_processor_with_weights_or_l2_is_not_translated(self):
+        for processor in ({"normalization": {"technique": "l2"}, "combination": {"technique": "arithmetic_mean"}},
+                          {"normalization": {"technique": "min_max"},
+                           "combination": {"technique": "arithmetic_mean", "parameters": {"weights": [0.3, 0.7]}}},
+                          {"normalization": {"technique": "min_max"}, "combination": {"technique": "geometric_mean"}}):
+            with self.assertRaises(UntranslatableError):
+                translate_to_solr_json_dsl(dict(self.HYBRID, search_pipeline={"phase_results_processors": [{"normalization-processor": processor}]}),
+                                           strict=True)
+
+    def test_a_sort_next_to_a_hybrid_query_is_carried(self):
+        body = translate_to_solr_json_dsl({"size": 100, "query": {"hybrid": {"queries": self.WEATHER}}, "search_pipeline": self.RRF,
+                                           "sort": [{"PRCP": {"order": "desc"}}, {"date": {"order": "asc"}}]}, strict=True)
+        self.assertEqual(body["sort"], "PRCP desc, date asc")
+
+    def test_a_hybrid_query_sorted_by_score_is_not_translated(self):
+        for sort in ([{"_score": {"order": "asc"}}], [{"_score": {"order": "desc"}}], [{"_score": "asc"}, {"date": "asc"}]):
+            with self.assertRaises(UntranslatableError):
+                translate_to_solr_json_dsl({"size": 10, "query": {"hybrid": {"queries": self.WEATHER}}, "search_pipeline": self.RRF, "sort": sort},
+                                           strict=True)
 
     def test_fuzziness_slop_and_boost_are_carried(self):
         body = json.loads(json.dumps(self.HYBRID))

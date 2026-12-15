@@ -1009,6 +1009,15 @@ def _is_template_value(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"__J_\d+__", value) is not None
 
 
+def _is_plain_min_max_mean(spec) -> bool:
+    """A normalization-processor with min_max normalisation and an arithmetic_mean combination, and no weights or other parameters."""
+    if not isinstance(spec, dict) or set(spec) - {"normalization", "combination"}:
+        return False
+    normalization, combination = spec.get("normalization"), spec.get("combination")
+    return (isinstance(normalization, dict) and normalization == {"technique": "min_max"}
+            and isinstance(combination, dict) and combination in ({"technique": "arithmetic_mean"}, {"technique": "arithmetic_mean", "parameters": {}}))
+
+
 def _hybrid_combination(pipeline) -> dict:
     """
     The Solr parameters of the combination a search pipeline applies to the results of a hybrid query. OpenSearch's
@@ -1024,6 +1033,13 @@ def _hybrid_combination(pipeline) -> dict:
     if not isinstance(processors, list) or len(processors) != 1 or not isinstance(processors[0], dict) or len(processors[0]) != 1:
         raise UntranslatableError("a hybrid query without one phase results processor to combine its results is not translated")
     (name, spec), = processors[0].items()
+    if name == "normalization-processor" and _is_plain_min_max_mean(spec):
+        # Solr's combiner takes rrf only (apache/solr CombinedQueryComponent), so the pipeline's ranking is replaced, and CONVERTED.md says so:
+        # the benchmark then times Solr's combiner on the same sub-queries, and its lists are fused by rank, not by normalised score
+        _TRANSLATION_NOTES.add("the search pipeline's normalization-processor (min_max, arithmetic_mean) is written as Solr's rrf combiner "
+                               "(rank_constant 60): Solr's combiner takes rrf only, so the fused order of a hybrid query is not the one "
+                               "the min_max pipeline gives")
+        return {"combiner": True, "combiner.algorithm": "rrf", "combiner.rrf.k": 60}
     if name != "score-ranker-processor":
         raise UntranslatableError("the %s of the search pipeline of a hybrid query normalises each result list and averages the scores, "
                                   "which Solr's combiner does not do (it takes rrf)" % name)
@@ -1112,7 +1128,7 @@ def _hybrid_request(body: dict) -> dict:
     query runs by itself and ``combiner.algorithm`` merges the lists). Each query takes ``shards.rows`` documents from every shard, the
     window OpenSearch gives it: the ``size`` of the request, when the query has no ``pagination_depth``.
     """
-    allowed = {"query", "size", "_source", "search_pipeline"}
+    allowed = {"query", "size", "_source", "search_pipeline", "sort"}
     if set(body) - allowed:
         raise UntranslatableError("the request body key(s) %s next to a hybrid query are not translated" % sorted(set(body) - allowed))
     hybrid = body["query"]["hybrid"]
@@ -1136,6 +1152,15 @@ def _hybrid_request(body: dict) -> dict:
         fields = _source_fields(body["_source"])
         if fields:
             result["fields"] = fields
+    if "sort" in body:
+        # a sort by `_score` is dropped by the plain translator (it is the default order); next to a hybrid query a descending one is the
+        # fused order and an ascending one is refused by OpenSearch itself (3.10.0, HTTP 400), so neither is carried
+        if "_score" in str(body["sort"]):
+            raise UntranslatableError("a hybrid query sorted by `_score` is not translated")
+        sort = extract_sort_parameter(body)
+        if not sort:
+            raise UntranslatableError("the sort %r of a hybrid query is not translated" % (body["sort"],))
+        result["sort"] = sort
     return result
 
 
