@@ -1205,6 +1205,16 @@ def _translate_index_settings(output_dir: str):
 _LEADING_LOOP_COMMA = re.compile(r'\A(\s*\{%-?\s*for\b[^%]*?\bin\s+([^%|]*?)(?:\s*\|[^%]*)?%\})\s*,')
 
 
+_WHOLLY_CONDITIONAL_PROCEDURE = re.compile(
+    r'(\{\s*"name"\s*:\s*"[^"]+"(?:(?!\{\s*"name").)*?"schedule"\s*:\s*\[\s*)\{% if ([^%]*?) %\}(\{\{[^}]*\}\})\{% endif %\}(\s*\]\s*\})(\s*,)',
+    re.DOTALL)
+
+
+def _drop_with_list(match):
+    head, listed, collect, tail, comma = match.groups()
+    return "{% if " + listed + " %}" + head + collect + tail + comma + "{% endif %}"
+
+
 def _open_loop_comma(output_dir: str):
     folder = os.path.join(output_dir, "test_procedures")
     if not os.path.isdir(folder):
@@ -1235,6 +1245,8 @@ def _open_loop_comma(output_dir: str):
                 call = r'\{\{\s*benchmark\.collect\(\s*parts\s*=\s*"' + re.escape(part) + r'"\s*\)\s*\}\}'
                 changed = re.sub(r'(,\s*)?(' + call + ')',
                                  lambda m, listed=listed: "{% if " + listed + " %}" + (m.group(1) or "") + m.group(2) + "{% endif %}", changed)
+            # a procedure with nothing in its schedule but that collect would have an empty schedule, which a workload may not have: it goes too
+            changed = _WHOLLY_CONDITIONAL_PROCEDURE.sub(_drop_with_list, changed)
             if changed != text:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(changed)

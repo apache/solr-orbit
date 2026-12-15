@@ -5688,3 +5688,17 @@ class TestVectorsearchFilterPercentageLoop(unittest.TestCase):
         self.assertIn('{% if filter_percentages %},\n  {{ benchmark.collect(parts="common/sweep.json") }}{% endif %}]', text)
         self.assertIn('"schedule": [{% if filter_percentages %}{{ benchmark.collect(parts="common/sweep.json") }}{% endif %}]', text)
         self.assertIn('{{ benchmark.collect(parts="common/other.json") }}', text)
+
+    def test_a_procedure_with_nothing_but_the_loop_is_dropped_with_no_list(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures", "common"))
+            with open(os.path.join(out, "test_procedures", "common", "sweep.json"), "w") as f:
+                f.write("\n{%- for pct in filter_percentages | default([]) %},\n{\"operation\": {}}\n{%- endfor %}\n")
+            path = os.path.join(out, "test_procedures", "default.json")
+            with open(path, "w") as f:
+                f.write('[{"name": "only", "schedule": [\n  {{ benchmark.collect(parts="common/sweep.json") }}\n  ]},\n {"name": "next", "schedule": [{"operation": "x"}]}]')
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                text = f.read()
+        self.assertTrue(text.startswith('[{% if filter_percentages %}{"name": "only"'), text)
+        self.assertIn('{% endif %}\n {"name": "next"', text)
