@@ -192,7 +192,10 @@ def _resolve_parameter_conditions(text: str) -> str:
     if not _template_vars or "{%" not in text:
         return text
     import jinja2
-    protected = re.sub(r"\{\{.*?\}\}", lambda m: "{% raw %}" + m.group(0) + "{% endraw %}", text, flags=re.S)
+    # A loop runs over a parameter of the run (``filter_percentages``), and its variable is only known then: it is kept as text,
+    # as its ``{{ ... }}`` are, or the conversion would run it once with the variable undefined and write the body that many times.
+    protected = re.sub(r"\{%-?\s*for\b.*?\{%-?\s*endfor\s*-?%\}|\{\{.*?\}\}",
+                       lambda m: "{% raw %}" + m.group(0) + "{% endraw %}", text, flags=re.S)
     return jinja2.Environment(keep_trailing_newline=True).from_string(protected).render(**_template_vars)
 
 
@@ -848,6 +851,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _write_tasks_per_collection(output_dir)
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues, skipped,
                            os.path.basename(os.path.abspath(source_dir)))
+    _open_loop_comma(output_dir)
     _add_model_upload(output_dir, issues)
     _translate_index_settings(output_dir)
     _drop_snapshot_branch(output_dir, issues)
@@ -1190,6 +1194,26 @@ def _translate_index_settings(output_dir: str):
                     "PUT index_settings to the target index's _settings. Dynamic settings only; static settings need a closed index.",
                     "POST index_settings, with Solr's keys, as a set-property command to the Config API of the target collection. "
                     "The change is written to the config set the collection shares.")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(changed)
+
+
+# A fragment of tasks that opens with a loop (``{% for pct in ... %},{task}{% endfor %}``) has the comma that joined the loop to the task
+# before it. When that task was left out, the fragment starts with the comma; the loop then writes it between its own iterations.
+_LEADING_LOOP_COMMA = re.compile(r'\A(\s*\{%-?\s*for\b[^%]*%\})\s*,')
+
+
+def _open_loop_comma(output_dir: str):
+    folder = os.path.join(output_dir, "test_procedures")
+    for root, _dirs, files in os.walk(folder) if os.path.isdir(folder) else []:
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            changed = _LEADING_LOOP_COMMA.sub(lambda m: m.group(1) + "{% if not loop.first %},{% endif %}", text)
+            if changed != text:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(changed)
 

@@ -5617,3 +5617,57 @@ class TestVectorsearchIndexSettings(unittest.TestCase):
         self.assertIn('"set-property": {{ index_settings | default({}) | tojson }}', text)
         self.assertNotIn("_settings\"", text)
         self.assertNotIn("PUT index_settings", text)
+
+
+class TestVectorsearchFilterPercentageLoop(unittest.TestCase):
+    """A loop over a parameter of the run stays a loop in the fragment, and the comma that joined it to a left-out task goes."""
+
+    FRAGMENT = (
+        '{"name": "warmup-indices", "operation": "warmup-indices", "index": "t"}\n'
+        '{%- for pct in filter_percentages | default([]) %},\n'
+        '{"operation": {"name": "prod-queries-{{ pct }}", "operation-type": "vector-search", "index": "t", "k": 5, '
+        '"filter_body": {"term": {"filter{{ pct }}": "true"}}, "filter_percentage": "{{ pct }}"}, "clients": 1}\n'
+        '{%- endfor %}\n')
+
+    def _convert(self, params):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "vectorsearch")
+            os.makedirs(os.path.join(src, "test_procedures", "common"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "operations": [{"name": "warmup-indices", "operation-type": "warmup-indices"}], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "common", "sweep.json"), "w") as f:
+                f.write(self.FRAGMENT)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(json.dumps([{"name": "sweep", "default": False, "schedule": ["BENCH"]}]).replace(
+                    '"BENCH"', '{{ benchmark.collect(parts="common/sweep.json") }}'))
+            convert_opensearch_workload(src, dst, params)
+            with open(os.path.join(dst, "test_procedures", "common", "sweep.json")) as f:
+                return f.read()
+
+    def test_the_loop_is_kept_for_the_run(self):
+        text = self._convert({"filter_percentages": ["1pct", "10pct"], "k": 5})
+        self.assertIn("for pct in filter_percentages", text)
+        self.assertEqual(text.count("prod-queries-"), 1)
+        self.assertNotIn("raw", text)
+
+    def test_the_comma_before_the_loop_goes_with_the_task_that_was_left_out(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures", "common"))
+            path = os.path.join(out, "test_procedures", "common", "sweep.json")
+            with open(path, "w") as f:
+                f.write("\n{%- for pct in filter_percentages | default([]) %},\n{\"operation\": {}}\n{%- endfor %}\n")
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                text = f.read()
+        self.assertEqual(text.split("%}")[0] + "%}", "\n{%- for pct in filter_percentages | default([]) %}")
+        self.assertTrue(text.split("\n", 1)[1].startswith("{%- for pct in filter_percentages | default([]) %}{% if not loop.first %},{% endif %}"))
+        # a loop that follows a task in the same fragment keeps its comma
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "p.json")
+            keep = '{"a": 1}\n{%- for pct in x %},\n{"b": 2}\n{%- endfor %}\n'
+            with open(path, "w") as f:
+                f.write(keep)
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                self.assertEqual(f.read(), keep)
