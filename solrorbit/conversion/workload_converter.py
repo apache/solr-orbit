@@ -2889,7 +2889,7 @@ def _convert_backup_operation(op, op_type):
     op["operation-type"] = _COLLECTION_BACKUP_OPS[op_type]
     op["collection"] = op.pop("index", None) or body.get("indices")
     op["backup-name"] = op.pop("snapshot")
-    op["location"] = "{{ snapshot_repository_settings.location }}"
+    op["location"] = "{{ (snapshot_repository_settings | default({})).location }}"
     for key in ("repository", "wait-for-completion", "completion-recheck-wait-period", "include-in-reporting"):
         op.pop(key, None)
 

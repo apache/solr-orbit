@@ -3039,7 +3039,11 @@ class TestVectorsearchBackup(unittest.TestCase):
         self.assertIn('"operation-type": "backup-collection"', text)
         self.assertIn('"operation-type": "restore-collection"', text)
         self.assertIn('"backup-name": "{{ snapshot_name }}"', text)
-        self.assertIn('"location": "{{ snapshot_repository_settings.location }}"', text)
+        # a workload run without the parameter must still load: Jinja2 raises on an attribute of an undefined name
+        self.assertIn('"location": "{{ (snapshot_repository_settings | default({})).location }}"', text)
+        import jinja2
+        rendered = jinja2.Environment().from_string(text).render()
+        self.assertIn('"location": ""', rendered)
         for gone in ("create-snapshot-repository", "wait-for-snapshot-create", "wait-for-recovery", "register-snapshot-repository"):
             self.assertNotIn(gone, text)
 
