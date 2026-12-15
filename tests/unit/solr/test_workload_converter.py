@@ -5616,3 +5616,4 @@ class TestVectorsearchIndexSettings(unittest.TestCase):
         self.assertIn("/solr/{{ target_index_name | default('target_index') }}/config", text)
         self.assertIn('"set-property": {{ index_settings | default({}) | tojson }}', text)
         self.assertNotIn("_settings\"", text)
+        self.assertNotIn("PUT index_settings", text)

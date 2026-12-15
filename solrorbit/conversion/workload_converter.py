@@ -1186,6 +1186,10 @@ def _translate_index_settings(output_dir: str):
             changed = _INDEX_SETTINGS_TASK.sub(
                 lambda m: '%s"POST"%ssolr/%s/config"%s{"set-property": %s}' % (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)), text)
             if changed != text:
+                changed = changed.replace(
+                    "PUT index_settings to the target index's _settings. Dynamic settings only; static settings need a closed index.",
+                    "POST index_settings, with Solr's keys, as a set-property command to the Config API of the target collection. "
+                    "The change is written to the config set the collection shares.")
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(changed)
 
