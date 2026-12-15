@@ -265,6 +265,16 @@ _NO_RUNNER_OPS = {"produce-stream-message", "proto-bulk", "proto-search"}
 # (solr.xml, with the paths it may use), so a benchmark cannot create one, and searchable snapshots have no counterpart at all
 _SNAPSHOT_OPS = {"wait-for-snapshot-create", "restore-snapshot", "create-snapshot", "delete-snapshot",
                  "delete-snapshot-repository", "create-snapshot-repository"}
+# vectorsearch backs a collection up and restores it by the Collections API: the default repository writes to a path the node allows,
+# so the two operations that do the work are renamed (the workload's runners ask for the backup and the restore and wait for each
+# to finish) and the three that only register or wait are left out, with the reason each one is not needed
+_COLLECTION_BACKUP_OPS = {"create-snapshot": "backup-collection", "restore-snapshot": "restore-collection"}
+_COLLECTION_BACKUP_DROPPED = {
+    "create-snapshot-repository":
+        "Solr writes a backup to the location the backup operation names, through the node's default repository: nothing is registered",
+    "wait-for-snapshot-create": "the backup operation returns when the backup is complete",
+    "wait-for-recovery": "the restore operation returns when the collection can be searched",
+}
 _SNAPSHOT_REASON = ("snapshots need a repository that Solr declares in the node's configuration (a backup repository), "
                     "which a benchmark cannot set up; searchable snapshots have no Solr counterpart")
 
@@ -378,9 +388,6 @@ _EXCLUDED_PROCEDURES = {
         "it trains a k-NN model (train-knn-model) for a faiss IVF or PQ index; a Solr vector index is a graph that needs no training",
     ("vectorsearch", "index-settings"):
         "its one task puts OpenSearch index settings to a live index; Solr has no setting of a collection that a request changes",
-    ("vectorsearch", "snapshot-restore"):
-        "it restores the index from a snapshot of an OpenSearch repository; a Solr collection is backed up and restored by another API "
-        "that a benchmark cannot address without the repository of the node",
     ("nyc_taxis", "searchable-snapshot"):
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
     ("http_logs", "grpc-append-no-conflicts-index-only"):
@@ -2866,6 +2873,27 @@ def _convert_transform_operation(op, issues, skipped):
     return True
 
 
+def _unsupported_ops():
+    """The operation types with no counterpart, less the two a vectorsearch workload turns into a backup and a restore."""
+    if _source_name[0] == "vectorsearch":
+        return (_UNSUPPORTED_OPS - set(_COLLECTION_BACKUP_OPS)) | (set(_COLLECTION_BACKUP_DROPPED) - _NO_RUNNER_OPS)
+    return _UNSUPPORTED_OPS
+
+
+def _convert_backup_operation(op, op_type):
+    """``create-snapshot`` -> ``backup-collection`` and ``restore-snapshot`` -> ``restore-collection``, on the collection the body names.
+
+    The snapshot is the backup's name; the location is the ``location`` of the snapshot repository settings of the run, which has no
+    default because the path a node allows is the node's."""
+    body = op.pop("body", None) or {}
+    op["operation-type"] = _COLLECTION_BACKUP_OPS[op_type]
+    op["collection"] = op.pop("index", None) or body.get("indices")
+    op["backup-name"] = op.pop("snapshot")
+    op["location"] = "{{ snapshot_repository_settings.location }}"
+    for key in ("repository", "wait-for-completion", "completion-recheck-wait-period", "include-in-reporting"):
+        op.pop(key, None)
+
+
 def _exclude(op, reason, skipped, label=None):
     """Leave an operation out of the output and remember why; a stub that measures something else is worse."""
     name = op.get("name")
@@ -3110,7 +3138,7 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
     names = sorted(_excluded_operations, key=len, reverse=True)
     task = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in names)) if names else None
     # a task that names an operation type no operation defines ("operation": "deploy-ml-model") runs that type as it is
-    bare_types = sorted(_UNSUPPORTED_OPS | _NO_RUNNER_OPS, key=len, reverse=True)
+    bare_types = sorted(_unsupported_ops() | _NO_RUNNER_OPS, key=len, reverse=True)
     bare = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in bare_types))
     # keyed by the collection of the workload, or by its folder when the collection is a parameter of it (neural_search)
     procedures = {name: why for (workload, name), why in _EXCLUDED_PROCEDURES.items() if workload in (workload_name, source_name)}
@@ -3147,7 +3175,7 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
                     if skipped is not None and kind not in skipped:
                         skipped.append(kind)
                     cuts[(start, end)] = f"task of type '{kind}' in {entry}"
-                elif (inline := _INLINE_TASK.match(text[start:end])) and (inline.group(1) in _UNSUPPORTED_OPS or inline.group(1) in _NO_RUNNER_OPS):
+                elif (inline := _INLINE_TASK.match(text[start:end])) and (inline.group(1) in _unsupported_ops() or inline.group(1) in _NO_RUNNER_OPS):
                     # a task that defines its operation in place, with no name to be matched by
                     cuts[(start, end)] = f"inline task of type '{inline.group(1)}' in {entry}"
                 elif found and found.group(1) in _excluded_operations and '"operation-type"' in text[start:end] \
@@ -3453,10 +3481,15 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     if op_type == "register-ml-model":
         _registers_embedding_model.append(op_name)
-    if op_type in _UNSUPPORTED_OPS or op_type in _NO_RUNNER_OPS:
+    if _source_name[0] == "vectorsearch" and op_type in _COLLECTION_BACKUP_OPS:
+        _convert_backup_operation(op, op_type)
+        return True
+    if op_type in _unsupported_ops() or op_type in _NO_RUNNER_OPS:
         logger.warning("Skipping unsupported operation '%s' (type: %s)", op_name, op_type)
         why = _OP_REASONS.get(op_type) or (_SNAPSHOT_REASON if op_type in _SNAPSHOT_OPS
                                            else f"operation type '{op_type}' has no Solr counterpart")
+        if _source_name[0] == "vectorsearch" and op_type in _COLLECTION_BACKUP_DROPPED:
+            why = _COLLECTION_BACKUP_DROPPED[op_type]
         return _exclude(op, why, skipped)
 
     # auto_date_histogram chooses its bucket interval from the matched data while it runs. A range facet takes the interval in

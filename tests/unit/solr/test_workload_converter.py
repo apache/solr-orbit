@@ -3006,6 +3006,49 @@ class TestVectorsearchEfSearch(unittest.TestCase):
         self.assertEqual(text.count('"ef_search"'), 2)
 
 
+class TestVectorsearchBackup(unittest.TestCase):
+    """vectorsearch backs a collection up and restores it by the Collections API; the register and wait steps go, and another workload still leaves snapshots out."""
+
+    PROCEDURES = """[
+  {"name": "snapshot-create", "default": false, "schedule": [
+    {"operation": {"name": "register-snapshot-repository", "operation-type": "create-snapshot-repository", "repository": "r",
+                   "body": {"type": "s3", "settings": {{ snapshot_repository_settings | default({}) | tojson }}}}},
+    {"operation": {"name": "create-snapshot", "operation-type": "create-snapshot", "repository": "r", "snapshot": "{{ snapshot_name }}",
+                   "wait-for-completion": false, "body": {"indices": "{{ target_index_name | default('t') }}", "include_global_state": false}}},
+    {"operation": {"name": "wait-for-snapshot", "operation-type": "wait-for-snapshot-create", "repository": "r", "snapshot": "{{ snapshot_name }}"}}]},
+  {"name": "snapshot-restore", "default": true, "schedule": [
+    {"operation": {"name": "restore-snapshot", "operation-type": "restore-snapshot", "repository": "r", "snapshot": "{{ snapshot_name }}",
+                   "body": {"indices": "{{ target_index_name | default('t') }}"}}},
+    {"operation": {"name": "wait-for-restore-recovery", "operation-type": "wait-for-recovery", "index": "{{ target_index_name | default('t') }}"}}]}
+]"""
+
+    def _convert(self, folder):
+        root = tempfile.mkdtemp()
+        src, dst = os.path.join(root, folder), tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [], "challenges": []}, f)
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write(self.PROCEDURES)
+        convert_opensearch_workload(src, dst, {"snapshot_name": "s"})
+        with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+            return f.read()
+
+    def test_the_backup_and_the_restore_are_kept_and_the_register_and_wait_steps_go(self):
+        text = self._convert("vectorsearch")
+        self.assertIn('"operation-type": "backup-collection"', text)
+        self.assertIn('"operation-type": "restore-collection"', text)
+        self.assertIn('"backup-name": "{{ snapshot_name }}"', text)
+        self.assertIn('"location": "{{ snapshot_repository_settings.location }}"', text)
+        for gone in ("create-snapshot-repository", "wait-for-snapshot-create", "wait-for-recovery", "register-snapshot-repository"):
+            self.assertNotIn(gone, text)
+
+    def test_another_workload_still_leaves_snapshots_out(self):
+        text = self._convert("geonames")
+        self.assertNotIn("backup-collection", text)
+        self.assertNotIn("restore-collection", text)
+
+
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
 
