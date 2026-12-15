@@ -823,6 +823,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     todos = _workload_py_todos(output_dir, skipped, issues)
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
+    _leave_out_parameter_files_without_counterpart(output_dir, skipped)
     if workload_params:
         _drop_unused_parameters(output_dir, issues)
     _write_converted_marker(output_dir, source_dir, skipped, issues, todos)
@@ -3084,6 +3085,32 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
                 issues.extend(f"removed {d}" for d in dropped)
     _remove_orphaned_fragments(output_dir, dropped_refs, issues)
     _name_a_default_procedure(output_dir, issues)
+
+
+# parameters of an OpenSearch workload that name a switch Solr does not have
+_PARAMETERS_WITHOUT_COUNTERPART = ("concurrent_segment_search_enabled",)
+
+
+def _leave_out_parameter_files_without_counterpart(output_dir: str, skipped: list):
+    """Take a parameter file out of the output when it exists to set a switch Solr does not have.
+
+    The four files of noaa_semantic_search are named after concurrent segment search (``..._no_concurrent_segment_search.json``,
+    ``..._with_concurrent_segment_search.json``); without that key each pair is two copies of one file under names that say the opposite.
+    The keys they also set (shards, replicas, segments, clients, throughput) are documented, not shipped, as the one switch they were for is not."""
+    for root, _dirs, files in os.walk(os.path.join(output_dir, "params")):
+        for entry in sorted(files):
+            path = os.path.join(root, entry)
+            if not entry.endswith(".json"):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except ValueError:
+                continue
+            gone = [key for key in _PARAMETERS_WITHOUT_COUNTERPART if isinstance(data, dict) and key in data]
+            if gone:
+                os.remove(path)
+                skipped.append(f"{os.path.relpath(path, output_dir)} (not shipped: it sets {', '.join(gone)}, which Solr has no counterpart for)")
 
 
 def _drop_unused_parameters(output_dir: str, issues: list):

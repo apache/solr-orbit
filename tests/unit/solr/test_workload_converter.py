@@ -369,6 +369,24 @@ class TestRenameReachesOnlyReferences(unittest.TestCase):
             self.assertNotIn("cluster-health\"", written.replace("check-cluster-health-before-index-creation", ""))
 
 
+    def test_a_parameter_file_that_sets_a_switch_solr_does_not_have_is_left_out(self):
+        from solrorbit.conversion import workload_converter as wc
+        import tempfile
+        with tempfile.TemporaryDirectory() as out:
+            folder = os.path.join(out, "params")
+            os.makedirs(folder)
+            for name, content in (("with_switch.json", '{"number_of_shards": 6, "concurrent_segment_search_enabled": "true"}'),
+                                  ("plain.json", '{"search_clients": 8}'), ("not_json.json", "{")):
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                    f.write(content)
+            skipped = []
+            wc._leave_out_parameter_files_without_counterpart(out, skipped)
+            self.assertEqual(["not_json.json", "plain.json"], sorted(os.listdir(folder)))
+            self.assertEqual(1, len(skipped))
+            self.assertIn("params/with_switch.json", skipped[0])
+            self.assertIn("concurrent_segment_search_enabled", skipped[0])
+
+
 class TestWorkloadPyTodos(unittest.TestCase):
     """The sources a copied workload.py registers are marked in the file and listed in CONVERTED.md."""
 
