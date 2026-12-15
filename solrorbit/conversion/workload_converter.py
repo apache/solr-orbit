@@ -386,9 +386,6 @@ _EXCLUDED_PROCEDURES = {
         "it runs against Amazon OpenSearch Serverless, whose collection and endpoint operations have no Solr counterpart",
     ("vectorsearch", "train-test"):
         "it trains a k-NN model (train-knn-model) for a faiss IVF or PQ index; a Solr vector index is a graph that needs no training",
-    ("vectorsearch", "index-settings"):
-        "its one task puts OpenSearch index settings to a live index; the Config API does change a collection's settings by request, "
-        "but with Solr's own keys, not OpenSearch's, and a change is written to the config set the collection shares",
     ("nyc_taxis", "searchable-snapshot"):
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
     ("http_logs", "grpc-append-no-conflicts-index-only"):
@@ -852,6 +849,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues, skipped,
                            os.path.basename(os.path.abspath(source_dir)))
     _add_model_upload(output_dir, issues)
+    _translate_index_settings(output_dir)
     _drop_snapshot_branch(output_dir, issues)
     _drop_left_out_branches(output_dir, issues)
     _remove_empty_operation_files(output_dir)
@@ -1166,6 +1164,30 @@ _MODEL_UPLOAD_TASK = (
     '"timeout": 120, "maxRetries": 1}}}}, '
     '{"name": "reload-collection-with-the-model", "operation": {"operation-type": "raw-request", "method": "GET", '
     '"path": "/solr/admin/collections?action=RELOAD&name=%(collection)s&wt=json"}}')
+
+
+# The request of the vectorsearch `index-settings` procedure: OpenSearch's PUT <index>/_settings takes the user's `index_settings`. Solr's request
+# for a collection's settings is the Config API, POST /solr/<collection>/config, whose `set-property` command takes Solr's own keys (the
+# user's `index_settings` are then Solr's, e.g. {"updateHandler.autoSoftCommit.maxTime": 31000}), and which writes the change to the config set
+# the collection shares, so it applies to every collection made from that config set.
+_INDEX_SETTINGS_TASK = re.compile(r'("method"\s*:\s*)"PUT"(\s*,\s*"path"\s*:\s*"/)(\{\{.*?\}\})/_settings"(\s*,\s*"body"\s*:\s*)(\{\{.*?\}\})')
+
+
+def _translate_index_settings(output_dir: str):
+    """Turn the PUT of index settings of the procedures into a Config API ``set-property`` request."""
+    folder = os.path.join(output_dir, "test_procedures")
+    for root, _dirs, files in os.walk(folder) if os.path.isdir(folder) else []:
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            changed = _INDEX_SETTINGS_TASK.sub(
+                lambda m: '%s"POST"%ssolr/%s/config"%s{"set-property": %s}' % (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)), text)
+            if changed != text:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(changed)
 
 
 def _add_model_upload(output_dir: str, issues: list):

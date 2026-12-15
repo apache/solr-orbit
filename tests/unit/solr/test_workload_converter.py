@@ -5591,3 +5591,28 @@ class TestHybridQuery(unittest.TestCase):
             self.assertIn('"default": true', f.read())
         with open(os.path.join(dst, "test_procedures", "a_hybrid.json"), encoding="utf-8") as f:
             self.assertIn('"default": false', f.read())
+
+
+class TestVectorsearchIndexSettings(unittest.TestCase):
+    """The index-settings procedure puts Solr's own keys to the Config API of the collection, as a set-property command."""
+
+    def test_the_put_to_settings_becomes_a_config_api_set_property(self):
+        task = {"operation": {"name": "put-index-settings", "operation-type": "raw-request", "method": "PUT",
+                              "path": "/{{ target_index_name | default('target_index') }}/_settings",
+                              "body": "BODY"}}
+        procedure = json.dumps([{"name": "index-settings", "default": False, "schedule": [task]}]).replace(
+            '"BODY"', "{{ index_settings | default({}) | tojson }}")
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "vectorsearch")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(procedure)
+            convert_opensearch_workload(src, dst, {})
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                text = f.read()
+        self.assertIn('"method": "POST"', text)
+        self.assertIn("/solr/{{ target_index_name | default('target_index') }}/config", text)
+        self.assertIn('"set-property": {{ index_settings | default({}) | tojson }}', text)
+        self.assertNotIn("_settings\"", text)
