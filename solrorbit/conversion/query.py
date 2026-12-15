@@ -1122,13 +1122,36 @@ def _hybrid_sub_query(node) -> object:
                               "a `term` or a `range` (no options) or a `neural` query of a vector field is not translated")
 
 
+def _is_metric_or_terms_with_metrics(aggs) -> bool:
+    """Only metric aggregations (min, max, avg, sum), or a terms aggregation holding only those, under a hybrid query."""
+    metric = ("min", "max", "avg", "sum")
+    if not isinstance(aggs, dict):
+        return False
+    for definition in aggs.values():
+        if not isinstance(definition, dict):
+            return False
+        nested = definition.get("aggs") or definition.get("aggregations")
+        kinds = set(definition) - {"aggs", "aggregations"}
+        if len(kinds) != 1:
+            return False
+        (kind,) = kinds
+        if kind in metric and not nested:
+            continue
+        if kind == "terms" and isinstance(nested, dict) and all(
+                isinstance(d, dict) and len(set(d) - {"aggs", "aggregations"}) == 1 and not (d.get("aggs") or d.get("aggregations"))
+                and next(iter(set(d) - {"aggs", "aggregations"})) in metric for d in nested.values()):
+            continue
+        return False
+    return True
+
+
 def _hybrid_request(body: dict) -> dict:
     """
     A ``hybrid`` query and the search pipeline that combines it, as a request of Solr's combiner (``CombinedQuerySearchHandler``: each
     query runs by itself and ``combiner.algorithm`` merges the lists). Each query takes ``shards.rows`` documents from every shard, the
     window OpenSearch gives it: the ``size`` of the request, when the query has no ``pagination_depth``.
     """
-    allowed = {"query", "size", "_source", "search_pipeline", "sort"}
+    allowed = {"query", "size", "_source", "search_pipeline", "sort", "aggs", "aggregations"}
     if set(body) - allowed:
         raise UntranslatableError("the request body key(s) %s next to a hybrid query are not translated" % sorted(set(body) - allowed))
     hybrid = body["query"]["hybrid"]
@@ -1152,6 +1175,15 @@ def _hybrid_request(body: dict) -> dict:
         fields = _source_fields(body["_source"])
         if fields:
             result["fields"] = fields
+    aggs = body.get("aggs") or body.get("aggregations")
+    if aggs:
+        if not _is_metric_or_terms_with_metrics(aggs):
+            raise UntranslatableError("an aggregation next to a hybrid query other than a metric (min, max, avg, sum) or a terms with such "
+                                      "metrics inside is not translated")
+        result["facet"] = _convert_aggregations_to_facets(aggs, None)
+        _TRANSLATION_NOTES.add("an aggregation next to a hybrid query is computed by Solr over every document that any of the queries "
+                               "matches; OpenSearch 3.10.0 computes it over a subset that depends on the size of the request (measured: "
+                               "7,876 of 46,633 documents at size 100), so the buckets and values of the two engines are not equal")
     if "sort" in body:
         # a sort by `_score` is dropped by the plain translator (it is the default order); next to a hybrid query a descending one is the
         # fused order and an ascending one is refused by OpenSearch itself (3.10.0, HTTP 400), so neither is carried

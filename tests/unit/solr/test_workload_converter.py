@@ -5325,6 +5325,28 @@ class TestHybridQuery(unittest.TestCase):
                 translate_to_solr_json_dsl({"size": 10, "query": {"hybrid": {"queries": self.WEATHER}}, "search_pipeline": self.RRF, "sort": sort},
                                            strict=True)
 
+    def _with_aggs(self, aggs):
+        return {"size": 100, "query": {"hybrid": {"queries": self.WEATHER}}, "search_pipeline": self.RRF, "aggs": aggs}
+
+    def test_metrics_and_a_terms_with_metrics_next_to_a_hybrid_query_are_facets(self):
+        take_translation_notes()
+        body = translate_to_solr_json_dsl(self._with_aggs({"max_temp": {"max": {"field": "TMAX"}}, "avg_temp": {"avg": {"field": "TAVG"}}}), strict=True)
+        self.assertEqual(set(body["facet"]), {"max_temp", "avg_temp"})
+        body = translate_to_solr_json_dsl(self._with_aggs({"station": {"terms": {"field": "station.id", "size": 500},
+                                                                       "aggs": {"tmin": {"min": {"field": "TMIN"}}}}}), strict=True)
+        self.assertEqual(body["facet"]["station"]["type"], "terms")
+        self.assertEqual(body["facet"]["station"]["limit"], 500)
+        self.assertEqual(body["facet"]["station"]["facet"], {"tmin": "min(TMIN)"})
+        self.assertTrue(any("subset that depends on the size" in note for note in take_translation_notes()))
+
+    def test_other_aggregations_next_to_a_hybrid_query_are_not_translated(self):
+        for aggs in ({"g": {"geohash_grid": {"field": "station.location"}}},
+                     {"h": {"date_histogram": {"field": "date", "calendar_interval": "week"}}},
+                     {"s": {"significant_terms": {"field": "station.id"}}},
+                     {"t": {"terms": {"field": "station.id"}, "aggs": {"g": {"geohash_grid": {"field": "station.location"}}}}}):
+            with self.assertRaises(UntranslatableError):
+                translate_to_solr_json_dsl(self._with_aggs(aggs), strict=True)
+
     def test_fuzziness_slop_and_boost_are_carried(self):
         body = json.loads(json.dumps(self.HYBRID))
         body["query"]["hybrid"]["queries"][:1] = [
