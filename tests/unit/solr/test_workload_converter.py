@@ -3006,6 +3006,38 @@ class TestVectorsearchEfSearch(unittest.TestCase):
         self.assertEqual(text.count('"ef_search"'), 2)
 
 
+class TestVectorsearchRandomSearchBody(unittest.TestCase):
+    """A random-vector-search whose request body only names the fields a hit returns keeps its search, since the {!knn} query returns its own."""
+
+    def _convert(self, body, source="random-vector-search-param-source"):
+        procedure = json.dumps([{"name": "default", "schedule": [
+            {"operation": {"name": "random-vector-search", "operation-type": "search", "param-source": source,
+                           "k": 5, "body": body, "index_name": "t"}, "clients": 1}]}])
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(procedure)
+            convert_opensearch_workload(src, dst, {})
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                return f.read()
+
+    def test_field_selectors_do_not_remove_the_search(self):
+        text = self._convert({"docvalue_fields": ["_id"], "stored_fields": "_none_", "_source": False})
+        self.assertIn("random-vector-search", text)
+        self.assertNotIn("docvalue_fields", text)
+
+    def test_a_body_with_another_key_still_removes_the_search(self):
+        text = self._convert({"docvalue_fields": ["_id"], "post_filter": {"term": {"a": 1}}})
+        self.assertNotIn("random-vector-search", text)
+
+    def test_another_param_source_keeps_the_rule_that_an_untranslated_key_removes_the_operation(self):
+        text = self._convert({"docvalue_fields": ["_id"], "stored_fields": "_none_"}, source="some-other-source")
+        self.assertNotIn("some-other-source", text)
+
+
 class TestVectorsearchBackup(unittest.TestCase):
     """vectorsearch backs a collection up and restores it by the Collections API; the register and wait steps go, and another workload still leaves snapshots out."""
 

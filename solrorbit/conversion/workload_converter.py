@@ -3238,6 +3238,9 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
     _name_a_default_procedure(output_dir, issues)
 
 
+# The keys of a search body that choose which fields a hit returns and nothing about which hits
+_RETURNED_FIELD_KEYS = {"docvalue_fields", "stored_fields", "_source"}
+
 _VECTOR_SEARCH_TYPE = re.compile(r'("operation-type"[ \t]*:[ \t]*"vector-search"[ \t]*,)([ \t]*\n?)([ \t]*)')
 
 
@@ -3586,6 +3589,12 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
             logger.warning("Skipping operation '%s': %s", op.get("name", "?"), exc)
             return _exclude(op, f"not translated: {exc}", skipped, label=f"{op.get('name', '?')} (not translated: {exc})")
         return True
+
+    # The random-vector-search of vectorsearch sends a {!knn} query of its own, so a request body that only names the fields a hit
+    # returns (upstream's params files carry one) has nothing to translate and nothing to refuse
+    if (op_type == "search" and op.get("param-source") == "random-vector-search-param-source" and isinstance(op.get("body"), dict)
+            and op["body"] and set(op["body"]) <= _RETURNED_FIELD_KEYS):
+        op["body"] = {}
 
     # Translate search body from OpenSearch DSL to Solr JSON DSL
     if op_type in ("search", "paginated-search", "scroll-search"):
