@@ -1092,8 +1092,18 @@ def _hybrid_sub_query(node) -> object:
             text = _hybrid_text_query(kind, normalize_field_name(field), spec)
             if text is not None:
                 return {"lucene": {"query": text}}
-    raise UntranslatableError("a query of a hybrid query that is not a `match` (operator or, fuzziness AUTO, boost), a `match_phrase` (slop, boost) "
-                              "or a `neural` query of a vector field is not translated")
+    # a `term` or a `range` on one field is the same Lucene query in both engines, written by the translator that the `bool` queries use
+    # (a `double_range` field included); an option on it (boost, relation, time_zone) is not carried, so it is refused
+    if isinstance(node, dict) and set(node) == {"term"} and isinstance(node["term"], dict) and len(node["term"]) == 1:
+        (spec,) = node["term"].values()
+        if not isinstance(spec, dict) or set(spec) == {"value"}:
+            return {"lucene": {"query": _translate_query_node(node)}}
+    if isinstance(node, dict) and set(node) == {"range"} and isinstance(node["range"], dict) and len(node["range"]) == 1:
+        (bounds,) = node["range"].values()
+        if isinstance(bounds, dict) and set(bounds) <= {"gte", "gt", "lte", "lt", "format"}:
+            return {"lucene": {"query": _translate_query_node(node)}}
+    raise UntranslatableError("a query of a hybrid query that is not a `match` (operator or, fuzziness AUTO, boost), a `match_phrase` (slop, boost), "
+                              "a `term` or a `range` (no options) or a `neural` query of a vector field is not translated")
 
 
 def _hybrid_request(body: dict) -> dict:
@@ -1109,8 +1119,8 @@ def _hybrid_request(body: dict) -> dict:
     if set(body["query"]) != {"hybrid"} or not isinstance(hybrid, dict) or set(hybrid) != {"queries"}:
         raise UntranslatableError("a hybrid query with anything but `queries` (pagination_depth, filter) is not translated")
     queries = hybrid["queries"]
-    if not isinstance(queries, list) or not 2 <= len(queries) <= 5:
-        raise UntranslatableError("a hybrid query takes two to five queries")
+    if not isinstance(queries, list) or not 1 <= len(queries) <= 5:
+        raise UntranslatableError("a hybrid query takes one to five queries")
     pipeline = body.get("search_pipeline", _request_pipeline.get())
     if pipeline is None:
         raise UntranslatableError("a hybrid query with no search pipeline is combined by OpenSearch's default normalization-processor")

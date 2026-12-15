@@ -5271,6 +5271,31 @@ class TestHybridQuery(unittest.TestCase):
         with self.assertRaises(UntranslatableError):
             translate_to_solr_json_dsl(dict(body, search_pipeline=self.RRF), strict=True)
 
+    WEATHER = [{"term": {"station.country_code": "JA"}},
+               {"range": {"temperature": {"gte": 0, "lte": 30}}},
+               {"range": {"date": {"gte": "2016-06-04", "format": "yyyy-MM-dd"}}}]
+
+    def test_term_and_range_queries_are_sub_queries_of_the_combiner(self):
+        body = translate_to_solr_json_dsl({"size": 100, "query": {"hybrid": {"queries": self.WEATHER}}, "search_pipeline": self.RRF}, strict=True)
+        self.assertEqual(body["queries"], {"q0": {"lucene": {"query": "station_country_code:JA"}},
+                                           "q1": {"lucene": {"query": "temperature:[0 TO 30]"}},
+                                           "q2": {"lucene": {"query": "date:[2016-06-04T00:00:00Z TO *]"}}})
+        self.assertEqual(body["params"]["combiner.query"], ["q0", "q1", "q2"])
+
+    def test_a_hybrid_query_with_one_query_is_translated(self):
+        body = translate_to_solr_json_dsl({"size": 10, "query": {"hybrid": {"queries": self.WEATHER[:1]}}, "search_pipeline": self.RRF}, strict=True)
+        self.assertEqual(body["params"]["combiner.query"], ["q0"])
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl({"size": 10, "query": {"hybrid": {"queries": []}}, "search_pipeline": self.RRF}, strict=True)
+        with self.assertRaises(UntranslatableError):
+            translate_to_solr_json_dsl({"size": 10, "query": {"hybrid": {"queries": self.WEATHER * 2}}, "search_pipeline": self.RRF}, strict=True)
+
+    def test_a_term_or_range_with_an_option_is_not_translated(self):
+        for node in ({"term": {"station.country_code": {"value": "JA", "boost": 2.0}}},
+                     {"range": {"temperature": {"gte": 0, "relation": "within"}}}):
+            with self.assertRaises(UntranslatableError):
+                translate_to_solr_json_dsl({"size": 10, "query": {"hybrid": {"queries": [node]}}, "search_pipeline": self.RRF}, strict=True)
+
     def test_fuzziness_slop_and_boost_are_carried(self):
         body = json.loads(json.dumps(self.HYBRID))
         body["query"]["hybrid"]["queries"][:1] = [
