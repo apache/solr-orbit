@@ -332,6 +332,43 @@ class TestRenameReachesOnlyReferences(unittest.TestCase):
         _setup_in_place(tasks)
         self.assertEqual({"operation": "commit", "collection": "a"}, tasks[0])
         self.assertEqual({"operation": {"operation-type": "commit", "collection": "b"}}, tasks[1])
+    def test_a_create_index_written_out_in_a_procedure_becomes_the_create_collection_step(self):
+        from solrorbit.conversion import workload_converter as wc
+        saved = dict(wc._setup)
+        wc._setup.update(collection="w", shards=1, replicas=0, sorted=False)
+        try:
+            tasks = [{"operation": {"operation-type": "create-index", "settings": "__J_0__"}},
+                     {"operation": {"operation-type": "create-index", "index": "other", "settings": {"index.codec": "x"}}},
+                     {"operation": {"operation-type": "create-index", "mappings": {}}}]
+            wc._setup_in_place(tasks)
+            self.assertEqual("create-collection", tasks[0]["operation"]["operation-type"])
+            self.assertEqual("w", tasks[0]["operation"]["collection"])
+            self.assertNotIn("settings", tasks[0]["operation"])
+            self.assertEqual("other", tasks[1]["operation"]["collection"])
+            self.assertEqual("create-index", tasks[2]["operation"]["operation-type"])  # an option it cannot carry is left for the conversion to refuse
+        finally:
+            wc._setup.clear()
+            wc._setup.update(saved)
+
+
+    def test_a_cluster_health_task_in_a_folder_of_parts_is_written_as_the_cluster_state_read_under_its_own_name(self):
+        from solrorbit.conversion import workload_converter as wc
+        import tempfile
+        with tempfile.TemporaryDirectory() as out:
+            folder = os.path.join(out, "test_procedures", "common")
+            os.makedirs(folder)
+            part = os.path.join(folder, "create.json")
+            with open(part, "w", encoding="utf-8") as f:
+                f.write('{"name": "check-cluster-health-before-index-creation", "operation": {"operation-type": "cluster-health", '
+                        '"index": "w", "request-params": {"wait_for_status": "{{cluster_health | default(\'green\')}}"}}}')
+            issues = []
+            wc._write_workloads_tasks(out, issues)
+            written = open(part, encoding="utf-8").read()
+            self.assertIn('"name": "check-cluster-health-before-index-creation"', written)
+            self.assertIn('"operation-type": "raw-request"', written)
+            self.assertNotIn("cluster-health\"", written.replace("check-cluster-health-before-index-creation", ""))
+
+
 class TestWorkloadPyTodos(unittest.TestCase):
     """The sources a copied workload.py registers are marked in the file and listed in CONVERTED.md."""
 

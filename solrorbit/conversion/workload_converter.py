@@ -608,6 +608,12 @@ def _setup_in_place(node):
                 node["operation"] = replacement
             elif op == "refresh":
                 node["operation"] = "commit"
+        elif isinstance(op, dict) and op.get("operation-type") == "create-index" and set(op) <= {"operation-type", "settings", "index"}:
+            # a create-index written out in the procedure, with settings of its own (often a Jinja2 block, a placeholder once parsed):
+            # Solr's create-collection reads no index settings, so the step is the same one a bare create-index becomes
+            replacement = _setup_operation("create-index", op.get("index"))
+            if replacement:
+                node["operation"] = replacement
         elif was_refresh:
             op["operation-type"] = "commit"
         if was_refresh:
@@ -1899,7 +1905,8 @@ def _write_workloads_tasks(output_dir: str, issues: list):
     folder = os.path.join(output_dir, "test_procedures")
     if not os.path.isdir(folder):
         return
-    for entry in sorted(os.listdir(folder)):
+    # a part can sit in a folder of its own (test_procedures/common/schedule.json), like the fragments the conversion reads
+    for entry in sorted(os.path.relpath(os.path.join(root, name), folder) for root, _dirs, names in os.walk(folder) for name in names):
         if not entry.endswith(".json"):
             continue
         path = os.path.join(folder, entry)
@@ -1912,8 +1919,11 @@ def _write_workloads_tasks(output_dir: str, issues: list):
             head = body[:body.find("{", 1)] if "{" in body[1:] else body
             name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
             inner = any(start < s2 and e2 <= end for s2, e2 in spans.items())
-            if name and name.group(1) == "check-cluster-health" and '"operation-type": "cluster-health"' in body:
-                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK, "the check-cluster-health task"))
+            if name and (name.group(1) == "check-cluster-health" or name.group(1).startswith("check-cluster-health-")) \
+                    and '"operation-type": "cluster-health"' in body:
+                # a task named after the step it precedes (check-cluster-health-before-index-creation) keeps its name
+                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK.replace('"check-cluster-health"', '"%s"' % name.group(1), 1),
+                              "the %s task" % name.group(1)))
             elif name and name.group(1) in _AFTER_FORCE_MERGE_TASKS and ('"operation-type": "wait-for-merges"' in body
                                                                          or '"operation-type": "commit"' in body):
                 edits.append((start, end, None, f"the {name.group(1)} task"))
@@ -2031,7 +2041,8 @@ def _write_workloads_tasks(output_dir: str, issues: list):
     folder = os.path.join(output_dir, "test_procedures")
     if not os.path.isdir(folder):
         return
-    for entry in sorted(os.listdir(folder)):
+    # a part can sit in a folder of its own (test_procedures/common/schedule.json), like the fragments the conversion reads
+    for entry in sorted(os.path.relpath(os.path.join(root, name), folder) for root, _dirs, names in os.walk(folder) for name in names):
         if not entry.endswith(".json"):
             continue
         path = os.path.join(folder, entry)
@@ -2044,8 +2055,11 @@ def _write_workloads_tasks(output_dir: str, issues: list):
             head = body[:body.find("{", 1)] if "{" in body[1:] else body
             name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
             inner = any(start < s2 and e2 <= end for s2, e2 in spans.items())
-            if name and name.group(1) == "check-cluster-health" and '"operation-type": "cluster-health"' in body:
-                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK, "the check-cluster-health task"))
+            if name and (name.group(1) == "check-cluster-health" or name.group(1).startswith("check-cluster-health-")) \
+                    and '"operation-type": "cluster-health"' in body:
+                # a task named after the step it precedes (check-cluster-health-before-index-creation) keeps its name
+                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK.replace('"check-cluster-health"', '"%s"' % name.group(1), 1),
+                              "the %s task" % name.group(1)))
             elif name and name.group(1) in _AFTER_FORCE_MERGE_TASKS and ('"operation-type": "wait-for-merges"' in body
                                                                          or '"operation-type": "commit"' in body):
                 edits.append((start, end, None, f"the {name.group(1)} task"))
