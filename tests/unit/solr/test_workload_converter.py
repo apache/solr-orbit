@@ -2973,6 +2973,39 @@ class TestVectorsearchCollections(unittest.TestCase):
         self.assertIn('"name": "combined-engine-test"', workload)
 
 
+class TestVectorsearchEfSearch(unittest.TestCase):
+    """OpenSearch's ``hnsw_ef_search`` reaches every vector-search operation as ``ef_search``, which a search by parent needs for its breadth."""
+
+    PROCEDURE = """[
+  {"name": "default", "schedule": [
+    {"operation": {"name": "plain", "operation-type": "vector-search", "index": "t", "k": 5}, "clients": 1},
+    {"operation": {"name": "own", "operation-type": "vector-search", "index": "t", "k": 5, "ef_search": 7}, "clients": 1}
+  ]}
+]"""
+
+    def _convert(self, params):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(self.PROCEDURE)
+            convert_opensearch_workload(src, dst, params)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                return f.read()
+
+    def test_a_vector_search_takes_hnsw_ef_search_when_it_is_given(self):
+        text = self._convert({"hnsw_ef_search": 100})
+        self.assertEqual(text.count("{% if hnsw_ef_search is defined %}"), 1)
+        self.assertIn('{% if hnsw_ef_search is defined %}"ef_search": {{ hnsw_ef_search }}, {% endif %}', text)
+
+    def test_an_operation_that_names_ef_search_is_left_as_it_is(self):
+        text = self._convert({"hnsw_ef_search": 100})
+        self.assertIn('"ef_search": 7', text)
+        self.assertEqual(text.count('"ef_search"'), 2)
+
+
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
 

@@ -853,6 +853,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     todos = _workload_py_todos(output_dir, skipped, issues)
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
+    _pass_ef_search_to_vector_search(output_dir)
     if workload_params:
         _drop_unused_parameters(output_dir, issues)
     _write_converted_marker(output_dir, source_dir, skipped, issues, todos)
@@ -3207,6 +3208,39 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
                 issues.extend(f"removed {d}" for d in dropped)
     _remove_orphaned_fragments(output_dir, dropped_refs, issues)
     _name_a_default_procedure(output_dir, issues)
+
+
+_VECTOR_SEARCH_TYPE = re.compile(r'("operation-type"[ \t]*:[ \t]*"vector-search"[ \t]*,)([ \t]*\n?)([ \t]*)')
+
+
+def _pass_ef_search_to_vector_search(output_dir: str):
+    """Hand ``hnsw_ef_search`` to every ``vector-search`` operation as ``ef_search``.
+
+    In OpenSearch it is an index setting (``knn.algo_param.ef_search``) that Solr has no counterpart of: Solr takes the breadth of a
+    vector search with the query. Left as it was, the parameter was read by nothing and dropped, and a search by parent, whose
+    breadth is nothing but its ``topK``, looked at ``k`` vectors where OpenSearch looks at ``ef_search``. It is added the way the
+    workload adds its other optional keys, so a run that does not set it sends the query as before."""
+    for folder in ("operations", "test_procedures", "common_operations"):
+        for root, _dirs, files in os.walk(os.path.join(output_dir, folder)):
+            for entry in files:
+                if not entry.endswith(".json"):
+                    continue
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                spans = _object_spans(text)
+                converted = text
+                # last to first, so a position read from the text is still where it was; an operation that names ef_search keeps its own
+                for m in reversed(list(_VECTOR_SEARCH_TYPE.finditer(text))):
+                    inside = [start for start, end in spans.items() if start < m.start() and end > m.end()]
+                    if inside and "ef_search" in text[max(inside):spans[max(inside)]]:
+                        continue
+                    added = ('{% if hnsw_ef_search is defined %}"ef_search": {{ hnsw_ef_search }}, {% endif %}'
+                             + ("\n" + m.group(3) if m.group(2) else ""))
+                    converted = converted[:m.end()] + added + converted[m.end():]
+                if converted != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(converted)
 
 
 def _drop_unused_parameters(output_dir: str, issues: list):
