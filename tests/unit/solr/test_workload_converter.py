@@ -5671,3 +5671,20 @@ class TestVectorsearchFilterPercentageLoop(unittest.TestCase):
             convert_module._open_loop_comma(out)
             with open(path) as f:
                 self.assertEqual(f.read(), keep)
+
+    def test_a_procedure_collects_the_loop_only_when_there_is_a_list(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures", "common"))
+            with open(os.path.join(out, "test_procedures", "common", "sweep.json"), "w") as f:
+                f.write("\n{%- for pct in filter_percentages | default([]) %},\n{\"operation\": {}}\n{%- endfor %}\n")
+            path = os.path.join(out, "test_procedures", "default.json")
+            with open(path, "w") as f:
+                f.write('[{"name": "a", "schedule": [{{ benchmark.collect(parts="common/other.json") }},\n'
+                        '  {{ benchmark.collect(parts="common/sweep.json") }}]},\n'
+                        ' {"name": "b", "schedule": [{{ benchmark.collect(parts="common/sweep.json") }}]}]')
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                text = f.read()
+        self.assertIn('{% if filter_percentages %},\n  {{ benchmark.collect(parts="common/sweep.json") }}{% endif %}]', text)
+        self.assertIn('"schedule": [{% if filter_percentages %}{{ benchmark.collect(parts="common/sweep.json") }}{% endif %}]', text)
+        self.assertIn('{{ benchmark.collect(parts="common/other.json") }}', text)

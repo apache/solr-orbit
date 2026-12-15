@@ -1200,19 +1200,41 @@ def _translate_index_settings(output_dir: str):
 
 # A fragment of tasks that opens with a loop (``{% for pct in ... %},{task}{% endfor %}``) has the comma that joined the loop to the task
 # before it. When that task was left out, the fragment starts with the comma; the loop then writes it between its own iterations.
-_LEADING_LOOP_COMMA = re.compile(r'\A(\s*\{%-?\s*for\b[^%]*%\})\s*,')
+# And a procedure that collects such a fragment has a comma before the collect (or nothing but the collect), so when the list the loop
+# runs over is empty the procedure would end in a comma: the collect, with the comma, is written only when there is a list.
+_LEADING_LOOP_COMMA = re.compile(r'\A(\s*\{%-?\s*for\b[^%]*?\bin\s+([^%|]*?)(?:\s*\|[^%]*)?%\})\s*,')
 
 
 def _open_loop_comma(output_dir: str):
     folder = os.path.join(output_dir, "test_procedures")
-    for root, _dirs, files in os.walk(folder) if os.path.isdir(folder) else []:
+    if not os.path.isdir(folder):
+        return
+    opened = {}   # path of the fragment, relative to test_procedures/, and the list its loop runs over
+    for root, _dirs, files in os.walk(folder):
         for entry in files:
             if not entry.endswith(".json"):
                 continue
             path = os.path.join(root, entry)
             with open(path, encoding="utf-8") as f:
                 text = f.read()
-            changed = _LEADING_LOOP_COMMA.sub(lambda m: m.group(1) + "{% if not loop.first %},{% endif %}", text)
+            found = _LEADING_LOOP_COMMA.match(text)
+            if found:
+                opened[os.path.relpath(path, folder).replace(os.sep, "/")] = found.group(2).strip()
+                changed = _LEADING_LOOP_COMMA.sub(lambda m: m.group(1) + "{% if not loop.first %},{% endif %}", text, count=1)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(changed)
+    for root, _dirs, files in os.walk(folder):
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            changed = text
+            for part, listed in opened.items():
+                call = r'\{\{\s*benchmark\.collect\(\s*parts\s*=\s*"' + re.escape(part) + r'"\s*\)\s*\}\}'
+                changed = re.sub(r'(,\s*)?(' + call + ')',
+                                 lambda m, listed=listed: "{% if " + listed + " %}" + (m.group(1) or "") + m.group(2) + "{% endif %}", changed)
             if changed != text:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(changed)
