@@ -103,6 +103,64 @@ class TestConvertOpensearchWorkload(unittest.TestCase):
         with open(path, "w") as f:
             json.dump(workload_dict, f)
 
+    def test_python_file_importing_osbenchmark_is_not_copied(self):
+        # Solr Orbit loads every Python file of a workload, so one `import osbenchmark` stops the whole workload from loading
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self._make_source_workload(src, {"indices": [{"name": "my-index"}], "challenges": []})
+            with open(os.path.join(src, "runners.py"), "w") as f:
+                f.write("from osbenchmark import exceptions\n")
+            with open(os.path.join(src, "helpers.py"), "w") as f:
+                f.write("import math\n")
+            result = convert_opensearch_workload(src, dst)
+            self.assertFalse(os.path.exists(os.path.join(dst, "runners.py")))
+            self.assertTrue(os.path.exists(os.path.join(dst, "helpers.py")))
+            self.assertTrue(any("runners.py" in issue and "osbenchmark" in issue for issue in result["issues"]))
+
+    def test_index_parameter_of_an_unparsed_operation_becomes_collection(self):
+        # an operation holding a Jinja2 block cannot be parsed, so its parameter is renamed in place; nested keys stay
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self._make_source_workload(src, {"indices": [{"name": "my-index"}], "challenges": [
+                {"name": "c", "schedule": [{"operation": "{{ op }}"}]}]})
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "test_procedures", "frag.json"), "w") as f:
+                f.write('''{
+    "operation": {
+      "name": "q",
+      "operation-type": "vector-search",
+      {% if x is defined %}"ef_search": {{ x }}, {% endif %}
+      "index": "{{ target_index_name | default('t') }}",
+      "body": {"settings": {"index": {"k": 1}}}
+    }
+}''')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "frag.json")) as f:
+                out = f.read()
+            self.assertIn('"collection": "{{ target_index_name', out)
+            self.assertNotIn('\n      "index":', out)
+            self.assertIn('"index": {"k": 1}', out)
+
+    def test_task_with_a_named_scheduler_has_its_index_renamed(self):
+        # a task whose `schedule` is a scheduler name ("shape") is a task, not a procedure
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self._make_source_workload(src, {"indices": [{"name": "my-index"}], "challenges": []})
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "test_procedures", "frag.json"), "w") as f:
+                f.write('''{
+    "operation": {
+      "name": "q",
+      "operation-type": "vector-search",
+      "index": "my-index",
+      "k": 5
+    },
+    "clients": 1,
+    "schedule": "shape"
+}''')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "frag.json")) as f:
+                out = f.read()
+            self.assertIn('"collection": "my-index"', out)
+            self.assertNotIn('"index"', out)
+
     def test_renames_indices_to_collections(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
             self._make_source_workload(src, {

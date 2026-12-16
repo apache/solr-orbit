@@ -837,7 +837,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
         for index in rendered_workload.get("indices", [])
         if index.get("body")
     }
-    _copy_auxiliary_files(source_dir, output_dir, skip_files=index_body_files)
+    _copy_auxiliary_files(source_dir, output_dir, skip_files=index_body_files, issues=issues)
 
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
@@ -1561,7 +1561,8 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                 _setup_in_place(ops_list)
                 ops_list = _convert_procedures(ops_list, {}, source_dir, output_dir, issues, skipped)
                 # a fragment of schedule tasks (test_procedures/common/*.json, named by benchmark.collect) holds tasks, not procedures
-                if any(isinstance(i, dict) and "operation" in i and "schedule" not in i for i in ops_list):
+                # (a task's `schedule` is the name of a scheduler, as in "shape"; a procedure's is a list of tasks)
+                if any(isinstance(i, dict) and "operation" in i and not isinstance(i.get("schedule"), list) for i in ops_list):
                     defined = set()
                     ops_dir = os.path.join(source_dir, "operations")
                     for root, _dirs, entries in os.walk(ops_dir):
@@ -2606,6 +2607,10 @@ def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
             cut_any = True
         elif op is None:
             converted = re.sub(r'"max-num-segments"(\s*:)', r'"max-segments"\1', obj)
+            # the operation's own `index` parameter (a key at the depth of the object's first key) names a collection in Solr
+            first_key = re.match(r"\{\s*\n([ \t]*)", converted)
+            if first_key:
+                converted = re.sub(rf'(?m)^({first_key.group(1)})"index"(\s*:)', r'\1"collection"\2', converted)
             for old_op, new_op in _OP_MAP.items():
                 if old_op != new_op:
                     converted = re.sub(rf'("operation-type"\s*:\s*"){re.escape(old_op)}(")', rf"\1{new_op}\2", converted)
@@ -3722,7 +3727,15 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     return True
 
 
-def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = None):
+def _imports_osbenchmark(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return re.search(r"^\s*(?:from|import)\s+osbenchmark\b", f.read(), re.MULTILINE) is not None
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = None, issues: list | None = None):
     """
     Copy Python param sources and other non-JSON files from source to output.
 
@@ -3733,6 +3746,10 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
         source_dir: Source workload directory.
         output_dir: Destination workload directory.
         skip_files: Additional filenames to skip (e.g. index body files like ``index.json``).
+        issues: Where to report a Python file that was not copied.
+
+    A Python file that imports ``osbenchmark`` is not copied: Solr Orbit loads every Python file of a workload, so one such
+    import stops the whole workload from loading ("Could not load component"), including the operations that do not use it.
     """
     _skip_files = {"workload.json"} | (skip_files or set())
     # These subdirectories are handled by _process_collected_files and _generate_configsets
@@ -3749,6 +3766,11 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
             if filename in _skip_files or filename.endswith(".ppl"):   # a .ppl file is a query of a PPL operation, which is left out
                 continue
             src_path = os.path.join(root, filename)
+            if filename.endswith(".py") and _imports_osbenchmark(src_path):
+                if issues is not None:
+                    issues.append(f"{os.path.relpath(src_path, source_dir)}: imports osbenchmark, which Solr Orbit cannot load, so the file is not copied; "
+                                  f"the operations that name its param sources or runners need a Solr Orbit version of it")
+                continue
             if filename.endswith(".json") and _is_search_body(src_path):
                 if sources is None:
                     sources = _source_texts(source_dir)
