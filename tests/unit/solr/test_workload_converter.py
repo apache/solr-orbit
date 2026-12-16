@@ -2054,13 +2054,13 @@ class TestLuceneExpressions(unittest.TestCase):
         return {"function_score": fs}
 
     def test_a_clause_of_the_inner_query_that_would_be_dropped_leaves_the_operation_out(self):
-        inner = {"bool": {"must": [{"match": {"t": "a"}}, {"prefix": {"t": "b"}}]}}
+        inner = {"bool": {"must": [{"match": {"t": "a"}}, {"more_like_this": {"fields": ["t"], "like": "b"}}]}}
         _, kept, skipped = self._search("scored", {"query": self._score_query(inner)})
         self.assertFalse(kept)
         self.assertEqual(1, len(skipped))
 
     def test_an_aggregation_beside_the_expression_is_not_dropped_silently(self):
-        body = {"query": self._score_query({"match_all": {}}), "size": 0, "aggs": {"x": {"percentiles": {"field": "a"}}}}
+        body = {"query": self._score_query({"match_all": {}}), "size": 0, "aggs": {"x": {"geo_bounds": {"field": "a"}}}}
         _, kept, _skipped = self._search("scored-aggs", body)
         self.assertFalse(kept)
 
