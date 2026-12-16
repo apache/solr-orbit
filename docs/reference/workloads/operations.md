@@ -46,6 +46,7 @@ Operations can be defined inline in a schedule or in a top-level `"operations"` 
 | `collection` | (first collection in workload) | Target collection |
 | `corpora` | (all corpora) | Corpus name to index from |
 | `commit` | `false` | If `true`, issue a hard commit to Solr after each batch |
+| `update-handler` | `update` | The Solr update handler the batches are posted to. `update/json/docs` flattens a document that holds objects into one document (`aws.cloudwatch.log_stream`); the collection's update chain must rename the dots to the underscores of its schema, as the converter writes it |
 
 ### search
 
@@ -99,7 +100,7 @@ The `search` operation supports two styles.
 { "operation-type": "commit" }
 ```
 
-Issues a hard commit to Solr. Also registered as `refresh`.
+Issues a hard commit to Solr.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -198,6 +199,8 @@ Executes a cursor-paginated Solr search using Solr's `cursorMark` deep paginatio
 | `pull-replicas` | `0` | Number of pull replicas per shard |
 | `delete-configset-on-error` | `true` | Delete uploaded configset if collection creation fails |
 
+A `create-collection` task in a test procedure may name its own `configset` and `configset-path`; they replace the collection's, for that procedure only. A procedure that sorts the index uses this to upload a configset whose merge policy sorts it.
+
 ### delete-collection
 
 ```json
@@ -291,8 +294,6 @@ Any operation can be wrapped with retry logic by adding retry parameters directl
 | `retry-on-timeout` | `true` | Retry when a timeout error occurs |
 | `retry-on-error` | `false` | Retry when any other error occurs |
 
-## Backup operations
+## Backups
 
-The following backup-related operation types are registered but not yet implemented in this release:
-`create-backup`, `restore-backup`, `create-backup-repository`, `delete-backup-repository`, `wait-for-backup-create`.
-Use `raw-request` to call the [Solr Backup V2 API](https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html) directly.
+There are no operation types for backups. Use `raw-request` to call the [Solr Backup V2 API](https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html) directly. A backup repository is declared in the node's configuration (`solr.xml`), not through a request.

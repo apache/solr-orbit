@@ -115,7 +115,6 @@ Related parameter flags:
 |------|---------|
 | `--workload-params` | Jinja2 variable overrides for the workload |
 | `--cluster-config-params` | Variable overrides for the cluster configuration |
-| `--plugin-params` | Parameters passed to all configured plugins |
 | `--telemetry-params` | Parameters passed to telemetry devices |
 
 ## Examples
