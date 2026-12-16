@@ -2035,6 +2035,27 @@ def _optimize_operation(collection, timeout):
 _AFTER_FORCE_MERGE_TASKS = ("commit-after-force-merge", "refresh-after-force-merge", "wait-until-merges-finish")
 
 
+def _defined_operation_names(output_dir: str) -> set:
+    """The names of the operations the converted workload defines (its operations files and workload.json), as opposed to a task named alike."""
+    names = set()
+    paths = [os.path.join(output_dir, "workload.json")]
+    folder = os.path.join(output_dir, "operations")
+    if os.path.isdir(folder):
+        paths += [os.path.join(root, name) for root, _dirs, files in os.walk(folder) for name in files if name.endswith(".json")]
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for start, end in _object_spans(text).items():
+            head = text[start:end]
+            head = head[:head.find("{", 1)] if "{" in head[1:] else head
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+            if name and '"operation-type"' in head:
+                names.add(name.group(1))
+    return names
+
+
 def _write_workloads_tasks(output_dir: str, issues: list):
     """
     The same forms as ``_write_workloads_parts`` for the tasks a test procedure writes inline.
@@ -2045,6 +2066,7 @@ def _write_workloads_tasks(output_dir: str, issues: list):
     folder = os.path.join(output_dir, "test_procedures")
     if not os.path.isdir(folder):
         return
+    defined = _defined_operation_names(output_dir)
     # a part can sit in a folder of its own (test_procedures/common/schedule.json), like the fragments the conversion reads
     for entry in sorted(os.path.relpath(os.path.join(root, name), folder) for root, _dirs, names in os.walk(folder) for name in names):
         if not entry.endswith(".json"):
@@ -2072,7 +2094,7 @@ def _write_workloads_tasks(output_dir: str, issues: list):
                 timeout = re.search(r'"request-timeout"\s*:\s*(\d+|\{\{.*?\}\})', body)
                 edits.append((start, end, _optimize_operation(collection and collection.group(1), timeout and timeout.group(1)),
                               "the optimize operation"))
-            elif not inner and (bare := re.match(r'\{[^{}]*?("operation"\s*:\s*)"force-merge"', body)):
+            elif not inner and "force-merge" not in defined and (bare := re.match(r'\{[^{}]*?("operation"\s*:\s*)"force-merge"', body)):
                 # a task that names the operation by its type, which no workload defines: it has no request timeout of its own
                 end_of_name = bare.end()
                 edits.append((start + bare.start(1), start + end_of_name,

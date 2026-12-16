@@ -2917,6 +2917,22 @@ class TestWorkloadsTasks(unittest.TestCase):
         self.assertIn('"name": "keep"', text)
         self.assertEqual(4, len(issues))
 
+    def test_a_task_that_names_an_operation_the_workload_defines_is_not_rewritten(self):
+        # a workload that defines an operation called force-merge: a task naming it refers to it, whatever its type
+        from solrorbit.conversion import workload_converter as wc
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "test_procedures", "common"))
+        os.makedirs(os.path.join(out, "operations"))
+        with open(os.path.join(out, "operations", "default.json"), "w", encoding="utf-8") as f:
+            f.write('[{"name": "force-merge", "operation-type": "optimize", "collection": "c"}]')
+        task = '{"operation": "force-merge", "clients": 1}'
+        path = os.path.join(out, "test_procedures", "common", "load.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(task)
+        wc._write_workloads_tasks(out, [])
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(task, f.read())
+
     def test_the_collection_an_inline_force_merge_names_is_kept(self):
         text, _ = self._convert(self.PROCEDURE.replace(
             '{"operation-type": "optimize", "request-timeout"', '{"operation-type": "optimize", "collection": "osm", "request-timeout"'))
