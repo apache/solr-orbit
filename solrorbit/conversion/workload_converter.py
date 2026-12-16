@@ -42,7 +42,7 @@ import shutil
 from datetime import datetime
 
 from .detector import is_opensearch_workload
-from .query import _CARRIED_BODY_KEYS, translate_to_solr_json_dsl
+from .query import translate_to_solr_json_dsl
 
 logger = logging.getLogger(__name__)
 
@@ -1090,6 +1090,10 @@ def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
     return _without_trailing_commas(text) if cut_any else text
 
 
+# The keys of a body that a sampled search carries: the query that picks the sample, the size of the page, the aggregations over it
+_SAMPLED_BODY_KEYS = {"query", "size", "aggs", "aggregations", "track_total_hits"}
+
+
 def _sampled_search(body):
     """(sample, facet body) for a search whose only aggregation is a ``sampler`` around other aggregations, or None."""
     aggs = body.get("aggs") or body.get("aggregations")
@@ -1101,9 +1105,10 @@ def _sampled_search(body):
     if not isinstance(inner, dict) or not isinstance(sampler, dict) or set(sampler) - {"shard_size"} or \
             set(agg) - {"sampler", "aggs", "aggregations"}:
         return None
-    if set(body) - _CARRIED_BODY_KEYS:
-        # the sample is built from the query alone, so a key that narrows the hits (post_filter, min_score) would be lost
-        raise ValueError("the request body key(s) %s are not translated" % sorted(set(body) - _CARRIED_BODY_KEYS))
+    lost = set(body) - _SAMPLED_BODY_KEYS
+    if lost:
+        # the sample is built from the query and the size alone, so every other key (post_filter, min_score, collapse, sort, from) would be lost
+        raise ValueError("the request body key(s) %s are not translated" % sorted(lost))
     pick = translate_to_solr_json_dsl({"query": body["query"]} if "query" in body else {}, strict=True)
     sample = {"query": pick["query"], "size": sampler.get("shard_size", 100)}  # the sampler's default shard_size is 100
     if pick.get("filter"):

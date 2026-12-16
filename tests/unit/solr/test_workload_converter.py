@@ -2020,6 +2020,13 @@ class TestSampledSearch(unittest.TestCase):
                 "aggs": aggs or {"s": {"sampler": sampler if sampler is not None else {"shard_size": 100},
                                        "aggs": {"sig": {"significant_text": {"field": "alternatenames"}}}}}}
 
+    def test_a_body_key_the_sample_does_not_carry_leaves_the_search_out(self):
+        for key, value in (("sort", [{"a": "desc"}]), ("from", 10), ("min_score", 1)):
+            body = self._body()
+            body[key] = value
+            with self.assertRaises(ValueError):
+                _sampled_search(body)
+
     def test_a_sampler_around_significant_text_becomes_a_sample_and_the_facets(self):
         sample, facets = _sampled_search(self._body())
         self.assertEqual({"query": "alternatenames:street", "size": 100}, sample)
