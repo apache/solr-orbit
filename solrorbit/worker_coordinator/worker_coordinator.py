@@ -31,7 +31,6 @@ import concurrent.futures
 import configparser
 import datetime
 import itertools
-import json
 import logging
 import math
 import multiprocessing
@@ -52,7 +51,6 @@ from solrorbit import actor, config, exceptions, metrics, workload, client, path
 from solrorbit.worker_coordinator import runner, scheduler
 from solrorbit.workload import WorkloadProcessorRegistry, load_workload, load_workload_plugins, ingestion_manager
 from solrorbit.utils import convert, console, net
-from solrorbit.worker_coordinator.errors import parse_error
 ##################################
 #
 # Messages sent between worker_coordinators
@@ -2516,17 +2514,8 @@ async def execute_single(runner, clients, params, on_error, redline_enabled=Fals
                     raise exceptions.BenchmarkAssertionError(msg)
 
             if 'error-description' in request_meta_data:
-                try:
-                    error_metadata = json.loads(request_meta_data["error-description"])
-                    # parse error-description metadata
-                    operation_error = parse_error(error_metadata)
-                    if not redline_enabled:
-                        console.error(operation_error.get_error_message())
-                except Exception:
-                    # error-description is not a valid json so we just print it
-                    if not redline_enabled:
-                        console.error(request_meta_data["error-description"])
                 if not redline_enabled:
+                    console.error(request_meta_data["error-description"])
                     logging.getLogger(__name__).error(request_meta_data["error-description"])
     else:
         request_context_holder.on_client_request_start()

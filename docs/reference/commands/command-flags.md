@@ -98,7 +98,6 @@ Accepted by all subcommands.
 | `--revision` | string | — | Source code revision for the `from-sources` pipeline |
 | `--runtime-jdk` | integer | — | Major JDK version to use for provisioned Solr nodes (e.g., `21`) |
 | `--solr-modules` | string | — | Comma-separated Solr modules to enable (e.g., `extraction`) |
-| `--plugin-params` | string | — | Comma-separated `key:value` pairs passed to all configured plugins |
 | `--cluster-config-params` | string | — | Comma-separated `key:value` variable overrides for the cluster config |
 | `--cluster-config-repository` | string | — | Git URL for a custom cluster-config repository |
 | `--cluster-config-revision` | string | — | Git revision of the cluster-config repository |
