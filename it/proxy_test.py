@@ -40,6 +40,7 @@ HttpProxy = collections.namedtuple("HttpProxy", ["authenticated_url", "anonymous
 
 @pytest.fixture(scope="module")
 def http_proxy():
+    it.require_docker()
     config_dir = os.path.join(os.path.dirname(__file__), "resources", "squid")
 
     lines = process.run_subprocess_with_output(f"docker run --rm --name squid -d "
