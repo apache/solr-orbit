@@ -1122,10 +1122,19 @@ def _hybrid_sub_query(node) -> object:
                               "a `term` or a `range` (no options) or a `neural` query of a vector field is not translated")
 
 
-def _is_metric_or_terms_with_metrics(aggs) -> bool:
-    """Only metric aggregations (min, max, avg, sum), or a terms aggregation holding only those, under a hybrid query."""
-    metric = ("min", "max", "avg", "sum")
-    if not isinstance(aggs, dict):
+_HYBRID_METRIC_AGGS = ("min", "max", "avg", "sum")
+# the bucket aggregations that the plain translator turns into a facet and whose answer was compared with OpenSearch's over the union of the queries
+_HYBRID_BUCKET_AGGS = ("terms", "range", "significant_terms", "date_histogram", "geohash_grid")
+
+
+def _is_carried_under_hybrid(aggs) -> bool:
+    """
+    Whether every aggregation under a hybrid query is one that is carried: a metric (min, max, avg, sum) or a bucket aggregation of
+    ``_HYBRID_BUCKET_AGGS``, nested in each other to any depth. A metric holds nothing; ``geohash_grid`` holds nothing either.
+    Anything else (a pipeline aggregation, ``stats``, ``cardinality``, a sampler) is refused, because the plain translator skips
+    an aggregation it cannot translate and the request would run without it.
+    """
+    if not isinstance(aggs, dict) or not aggs:
         return False
     for definition in aggs.values():
         if not isinstance(definition, dict):
@@ -1135,13 +1144,14 @@ def _is_metric_or_terms_with_metrics(aggs) -> bool:
         if len(kinds) != 1:
             return False
         (kind,) = kinds
-        if kind in metric and not nested:
-            continue
-        if kind == "terms" and isinstance(nested, dict) and all(
-                isinstance(d, dict) and len(set(d) - {"aggs", "aggregations"}) == 1 and not (d.get("aggs") or d.get("aggregations"))
-                and next(iter(set(d) - {"aggs", "aggregations"})) in metric for d in nested.values()):
-            continue
-        return False
+        if kind in _HYBRID_METRIC_AGGS or kind == "geohash_grid":
+            if nested:
+                return False
+        elif kind in _HYBRID_BUCKET_AGGS:
+            if nested and not _is_carried_under_hybrid(nested):
+                return False
+        else:
+            return False
     return True
 
 
@@ -1177,10 +1187,20 @@ def _hybrid_request(body: dict) -> dict:
             result["fields"] = fields
     aggs = body.get("aggs") or body.get("aggregations")
     if aggs:
-        if not _is_metric_or_terms_with_metrics(aggs):
-            raise UntranslatableError("an aggregation next to a hybrid query other than a metric (min, max, avg, sum) or a terms with such "
-                                      "metrics inside is not translated")
+        if not _is_carried_under_hybrid(aggs):
+            raise UntranslatableError("an aggregation next to a hybrid query other than a metric (min, max, avg, sum) or a terms, range, "
+                                      "significant_terms, date_histogram or geohash_grid bucket aggregation is not translated")
         result["facet"] = _convert_aggregations_to_facets(aggs, None)
+        missing = [name for name in aggs if name not in result["facet"]]
+        if missing:
+            raise UntranslatableError("the aggregation(s) %s next to a hybrid query were not translated" % ", ".join(missing))
+        if _RELATEDNESS in json.dumps(result["facet"]):
+            # relatedness($fore,$back): the foreground of a significant_terms is the documents any of the queries matches, which is the
+            # set the other facets are computed over; the background is the whole collection
+            texts = [sub.get("lucene", {}).get("query") if isinstance(sub, dict) else None for sub in result["queries"].values()]
+            if not all(isinstance(text, str) for text in texts):
+                raise UntranslatableError("a significant_terms next to a hybrid query with a query that is not a Lucene query is not translated")
+            result["params"] = dict(result["params"], fore=" OR ".join("(%s)" % text for text in texts), back="*:*")
         _TRANSLATION_NOTES.add("an aggregation next to a hybrid query is computed by Solr over every document that any of the queries "
                                "matches; OpenSearch 3.10.0 computes it over a subset that depends on the size of the request (measured: "
                                "7,876 of 46,633 documents at size 100), so the buckets and values of the two engines are not equal")

@@ -35,6 +35,7 @@ The converter:
 
 import ast
 import base64
+import struct
 import fnmatch
 import json
 import logging
@@ -880,7 +881,9 @@ _ZONELESS_DATE_FIELDS = {"sonested": ("creationDate", "date")}
 # and its fixed intervals count from the epoch, so the start is a Monday that is also a multiple of 2000 days: 1997-05-19. TAVG is in tenths
 # of a degree; its buckets are 10 wide and start at a multiple of 10.
 _BOUND_DEFAULTS = {"noaa": {"date_range_start": "1997-05-19T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z",
-                            "TAVG_histogram_start": "-100", "TAVG_histogram_end": "2730"}}
+                            "TAVG_histogram_start": "-100", "TAVG_histogram_end": "2730"},
+                   # the same corpus; its histogram is monthly (calendar_interval 1M), so the first bucket starts on the first of a month
+                   "noaa_semantic_search": {"date_range_start": "1997-05-01T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z"}}
 
 # The collections whose mapping has objects: their documents are nested JSON, and Solr's /update reads an object as an atomic
 # update, while /update/json/docs flattens it into one document, with the leaves named by their path joined with a dot.
@@ -2185,11 +2188,14 @@ def _cursor_mark(values: list) -> str:
     """
     Solr's cursorMark for the given sort values: Base64 of the JavaBin of the list (CursorMark#getSerializedTotem).
 
-    Written for what was measured against Solr 10.1.0 and 11.0.0: non-negative longs (JavaBin SLONG) and strings.
+    Written for what was measured against Solr 10.1.0 and 11.0.0: non-negative longs (JavaBin SLONG) and strings, and (10.1.0) floats
+    (JavaBin FLOAT, 4 bytes: a pfloat field's comparator value is a Float).
     """
     body = bytes([0x80 | len(values)])
     for v in values:
-        if isinstance(v, str):
+        if isinstance(v, float):
+            body += bytes([8]) + struct.pack(">f", v)
+        elif isinstance(v, str):
             b = v.encode("utf-8")
             body += bytes([0x20 | len(b)]) + b if len(b) < 31 else bytes([0x20 | 31]) + _javabin_vlong(len(b)) + b
         else:
@@ -2210,6 +2216,9 @@ def _cursor_value(kind: str, value):
     """
     if isinstance(value, bool):
         return None
+    if kind == "pfloat" and isinstance(value, (int, float)):
+        # a float field is sorted by its Float value; only non-negative finite values were compared with OpenSearch
+        return float(value) if 0 <= value < 3e38 else None
     if isinstance(value, int):
         return value if 0 <= value < 2 ** 56 else None
     if kind == "pdate" and isinstance(value, str):
@@ -2233,10 +2242,14 @@ def _search_after_body(body: dict, collection: str):
     A cursor's sort must end with the uniqueKey: ``id`` in the direction of the last sort clause, with a tie-break
     value that sorts after every id (``~``) for asc and before every id (empty) for desc, so that documents equal to
     the search_after values are skipped as OpenSearch skips them. Only plong sort fields with non-negative values are
-    carried, the case measured against OpenSearch; for anything else the operation is left out, because a search that
+    carried (and pfloat, measured on 100,000 documents), the case measured against OpenSearch; for anything else the operation is left out, because a search that
     drops the values would fetch the first page again and report success.
     """
     after, sort = body.get("search_after"), body.get("sort")
+    if isinstance(body.get("query"), dict) and "hybrid" in body["query"]:
+        # Solr 10.1.0 answers a cursorMark next to the combiner with HTTP 400 ("Unsupported functionality for Combined Queries"), so the
+        # operation would run and end in an error
+        raise ValueError("search_after next to a hybrid query is not translated: Solr refuses a cursorMark with the combiner")
     known = {name for name, _ in _field_types}
     if collection not in known:
         # an operation names its collection with a template ({{ index_name | default('big5') }}), which is a placeholder while
@@ -2261,11 +2274,11 @@ def _search_after_body(body: dict, collection: str):
             break
     if (not isinstance(after, list) or not fields or len(after) != len(fields)
             or any(order not in ("asc", "desc") for _, order in fields)
-            or any(_field_types.get((collection, normalize_field_name(f))) not in ("plong", "pdate") for f, _ in fields)):
-        raise ValueError("search_after is carried for plong and pdate sort fields with non-negative values only")
+            or any(_field_types.get((collection, normalize_field_name(f))) not in ("plong", "pdate", "pfloat") for f, _ in fields)):
+        raise ValueError("search_after is carried for plong, pdate and pfloat sort fields with non-negative values only")
     after = [_cursor_value(_field_types[(collection, normalize_field_name(f))], v) for (f, _), v in zip(fields, after)]
     if any(v is None for v in after):
-        raise ValueError("search_after is carried for plong and pdate sort fields with non-negative values only")
+        raise ValueError("search_after is carried for plong, pdate and pfloat sort fields with non-negative values only")
     translated = translate_to_solr_json_dsl({k: v for k, v in body.items() if k not in ("search_after", "sort")}, strict=True)
     direction = fields[-1][1]
     translated["sort"] = ",".join(f"{normalize_field_name(f)} {order}" for f, order in fields) + f",id {direction}"

@@ -17,6 +17,7 @@
 
 """Unit tests for solrorbit/conversion/workload_converter.py"""
 
+import base64
 import json
 import jinja2
 import math
@@ -2592,6 +2593,26 @@ class TestSearchAfter(unittest.TestCase):
         self.assertEqual({"query": "*:*", "sort": "geonameid asc,id asc", "params": {"minExactCount": 1, "cursorMark": "AoJwtIkTIX4="}}, op["body"])
         op, _ = self._op({"query": {"match_all": {}}, "sort": [{"geonameid": "desc"}], "search_after": [5000000]})
         self.assertEqual({"query": "*:*", "sort": "geonameid desc,id desc", "params": {"cursorMark": "AoJwtIkTIA=="}}, op["body"])
+
+    def test_a_float_sort_value_is_a_javabin_float(self):
+        # 0x83: a list of three; 8: FLOAT, then the four bytes of 5.0; 0x62: the long 2; 0x21 0x7e: the string "~"
+        self.assertEqual(base64.b64encode(bytes([2, 0x83, 8, 0x40, 0xA0, 0, 0, 0x62, 0x21, 0x7E])).decode(), self.wc._cursor_mark([5.0, 2, "~"]))
+
+    def test_a_pfloat_and_a_pdate_sort_make_a_cursor(self):
+        self.wc._field_types[("c", "PRCP")] = "pfloat"
+        self.wc._field_types[("c", "date")] = "pdate"
+        op, _ = self._op({"query": {"match_all": {}}, "sort": [{"PRCP": "desc"}, {"date": "asc"}], "search_after": [5, 2]})
+        self.assertEqual("PRCP desc,date asc,id asc", op["body"]["sort"])
+        self.assertEqual(self.wc._cursor_mark([5.0, 2, "~"]), op["body"]["params"]["cursorMark"])
+
+    def test_a_search_after_on_the_score_or_next_to_a_hybrid_query_is_left_out(self):
+        self.wc._field_types[("c", "PRCP")] = "pfloat"
+        for body in ({"query": {"match_all": {}}, "sort": [{"_score": {"order": "asc"}}], "search_after": [5]},
+                     {"size": 100, "query": {"hybrid": {"queries": [{"term": {"n": "x"}}]}}, "sort": [{"PRCP": "desc"}], "search_after": [5],
+                      "search_pipeline": {"phase_results_processors": [{"score-ranker-processor": {"combination": {"technique": "rrf"}}}]}},
+                     {"query": {"match_all": {}}, "sort": [{"PRCP": "desc"}], "search_after": [-1]}):
+            op, _ = self._op(body)
+            self.assertNotIn("cursorMark", json.dumps(op), body)
 
     def test_the_encoding_of_small_and_large_values(self):
         self.assertEqual("AoJgIX4=", self.wc._cursor_mark([0, "~"]))
@@ -5394,11 +5415,39 @@ class TestHybridQuery(unittest.TestCase):
         self.assertEqual(body["facet"]["station"]["facet"], {"tmin": "min(TMIN)"})
         self.assertTrue(any("subset that depends on the size" in note for note in take_translation_notes()))
 
+    def test_a_range_with_significant_terms_is_a_facet_whose_foreground_is_the_union_of_the_queries(self):
+        aggs = {"tmax": {"range": {"field": "TMAX", "ranges": [{"to": -10}, {"from": -10, "to": 0}, {"from": 30}]},
+                         "aggs": {"date": {"significant_terms": {"field": "date"}}}}}
+        body = translate_to_solr_json_dsl(self._with_aggs(aggs), strict=True)
+        facet = body["facet"]["tmax"]
+        self.assertEqual(facet["type"], "range")
+        self.assertEqual(facet["facet"]["date"]["sort"], "relatedness desc")
+        self.assertEqual(facet["facet"]["date"]["facet"]["relatedness"], "relatedness($fore,$back)")
+        union = " OR ".join("(%s)" % q["lucene"]["query"] for q in body["queries"].values())
+        self.assertEqual(body["params"]["fore"], union)
+        self.assertEqual(body["params"]["back"], "*:*")
+        self.assertIn("station_country_code:JA", body["params"]["fore"])
+
+    def test_no_foreground_is_set_when_no_aggregation_asks_for_relatedness(self):
+        body = translate_to_solr_json_dsl(self._with_aggs({"m": {"max": {"field": "TMAX"}}}), strict=True)
+        self.assertNotIn("fore", body["params"])
+
+    def test_a_date_histogram_with_a_geohash_grid_is_a_range_facet_with_a_heatmap(self):
+        aggs = {"date": {"date_histogram": {"field": "date", "calendar_interval": "1M"},
+                         "aggs": {"location": {"geohash_grid": {"field": "station.location", "precision": 2}}}}}
+        body = translate_to_solr_json_dsl(self._with_aggs(aggs), strict=True)
+        facet = body["facet"]["date"]
+        self.assertEqual((facet["type"], facet["gap"]), ("range", "+1MONTH"))
+        self.assertEqual(facet["facet"]["location"]["type"], "heatmap")
+        self.assertEqual(facet["facet"]["location"]["gridLevel"], 2)
+
     def test_other_aggregations_next_to_a_hybrid_query_are_not_translated(self):
-        for aggs in ({"g": {"geohash_grid": {"field": "station.location"}}},
-                     {"h": {"date_histogram": {"field": "date", "calendar_interval": "week"}}},
-                     {"s": {"significant_terms": {"field": "station.id"}}},
-                     {"t": {"terms": {"field": "station.id"}, "aggs": {"g": {"geohash_grid": {"field": "station.location"}}}}}):
+        for aggs in ({"s": {"stats": {"field": "TMAX"}}},
+                     {"c": {"cardinality": {"field": "station.id"}}},
+                     {"g": {"geotile_grid": {"field": "station.location", "precision": 2}}},
+                     {"g": {"geohash_grid": {"field": "station.location"}}},
+                     {"m": {"max": {"field": "TMAX"}, "aggs": {"x": {"min": {"field": "TMIN"}}}}},
+                     {"t": {"terms": {"field": "station.id"}, "aggs": {"c": {"cardinality": {"field": "x"}}}}}):
             with self.assertRaises(UntranslatableError):
                 translate_to_solr_json_dsl(self._with_aggs(aggs), strict=True)
 
