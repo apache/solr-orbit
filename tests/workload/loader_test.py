@@ -762,21 +762,21 @@ class WorkloadPreparationTests(TestCase):
                     "name": "bulk-index-1",
                     "operation-type": "bulk",
                     "corpora": ["http_logs"],
-                    "indices": ["logs-181998"],
+                    "collections": ["logs-181998"],
                     "bulk-size": 500
                 },
                 {
                     "name": "bulk-index-2",
                     "operation-type": "bulk",
                     "corpora": ["http_logs"],
-                    "indices": ["logs-191998"],
+                    "collections": ["logs-191998"],
                     "bulk-size": 500
                 },
                 {
                     "name": "bulk-index-3",
                     "operation-type": "bulk",
                     "corpora": ["http_logs_unparsed"],
-                    "indices": ["logs-201998"],
+                    "collections": ["logs-201998"],
                     "bulk-size": 500
                 },
                 {
@@ -2223,7 +2223,7 @@ class WorkloadRandomizationTests(TestCase):
         default_info = loader.QueryRandomizerWorkloadProcessor.DEFAULT_QUERY_RANDOMIZATION_INFO
         new_value = {"gte": "2015-01-05T00:00:00Z", "lte": "2015-01-09T00:00:00Z", "format": "yyyy-MM-dd"}
         params = {
-            "index": "nyc_taxis",
+            "collection": "nyc_taxis",
             "body": {
                 "query": "dropoff_datetime:[2015-01-01T00:00:00Z TO 2015-01-22T00:00:00Z}",
                 "limit": 0
@@ -2293,7 +2293,7 @@ class WorkloadRandomizationTests(TestCase):
             self.assertEqual(modified_range_2["gte"], expected_values_dict[helper.op_name_1][helper.field_name_2]["gte"])
             self.assertEqual(modified_range_2["format"], expected_values_dict[helper.op_name_1][helper.field_name_2]["format"])
 
-            self.assertEqual(modified_params["index"], helper.index_name)
+            self.assertEqual(modified_params["collection"], helper.index_name)
 
             # Test resulting params for operation 2, which uses a non-default query_randomization_info
             workload = helper.get_simple_workload()
@@ -2307,7 +2307,7 @@ class WorkloadRandomizationTests(TestCase):
 
             self.assertEqual(modified_range_3["top_left"], expected_values_dict[helper.op_name_2][helper.field_name_3]["top_left"])
             self.assertEqual(modified_range_3["bottom_right"], expected_values_dict[helper.op_name_2][helper.field_name_3]["bottom_right"])
-            self.assertEqual(modified_params["index"], helper.index_name)
+            self.assertEqual(modified_params["collection"], helper.index_name)
 
     def test_on_after_load_workload(self):
         cfg = config.Config()
