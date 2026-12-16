@@ -424,7 +424,6 @@ class FileTestRunStoreTests(TestCase):
                             test_procedure=t.default_test_procedure,
                             cluster_config="4gheap",
                             cluster_config_params=None,
-                            plugin_params=None,
                             workload_revision="abc1",
                             cluster_config_revision="abc12333",
                             distribution_version="5.0.0",
@@ -466,7 +465,6 @@ class StatsCalculatorTests(TestCase):
         cfg.add(config.Scope.application, "reporting", "datastore.type", "in-memory")
         cfg.add(config.Scope.application, "builder", "cluster_config.names", ["unittest_cluster_config"])
         cfg.add(config.Scope.application, "builder", "cluster_config.params", {})
-        cfg.add(config.Scope.application, "builder", "plugin.params", {})
         cfg.add(config.Scope.application, "test_run", "user.tag", "")
         cfg.add(config.Scope.application, "test_run", "pipeline", "from-sources")
         cfg.add(config.Scope.application, "workload", "params", {})
@@ -557,7 +555,6 @@ class StatsCalculatorTests(TestCase):
         cfg.add(config.Scope.application, "reporting", "datastore.type", "in-memory")
         cfg.add(config.Scope.application, "builder", "cluster_config.names", ["unittest_cluster_config"])
         cfg.add(config.Scope.application, "builder", "cluster_config.params", {})
-        cfg.add(config.Scope.application, "builder", "plugin.params", {})
         cfg.add(config.Scope.application, "test_run", "user.tag", "")
         cfg.add(config.Scope.application, "test_run", "pipeline", "from-sources")
         cfg.add(config.Scope.application, "workload", "params", {})

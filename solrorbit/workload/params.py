@@ -197,7 +197,7 @@ class ParamSource:
     # Deprecated
     def size(self):
         """
-        OSB has two modes in which it can run:
+        Solr Orbit has two modes in which it can run:
 
         * It will either run an operation for a pre-determined number of times or
         * It can run until the parameter source is exhausted.
@@ -267,7 +267,7 @@ class DeleteCollectionParamSource(ParamSource):
     def __init__(self, workload, params, **kwargs):
         super().__init__(workload, params, **kwargs)
         self.collection_names = []
-        target = params.get("collection") or params.get("index")
+        target = params.get("collection")
         if target:
             self.collection_names = [target] if isinstance(target, str) else list(target)
         elif getattr(workload, "collections", []):
@@ -296,7 +296,7 @@ class CreateCollectionParamSource(ParamSource):
     def __init__(self, workload, params, **kwargs):
         super().__init__(workload, params, **kwargs)
         self.collection_def = {}
-        target = params.get("collection") or params.get("index")
+        target = params.get("collection")
         collections = getattr(workload, "collections", [])
         if target:
             col = next((c for c in collections if c.name == target), None)
@@ -332,13 +332,15 @@ class CreateCollectionParamSource(ParamSource):
         p.update(self.collection_def)
         # Allow operation-level params (typically supplied via --workload-params
         # at template-render time) to override the Collection's topology fields.
-        # Path fields (configset, configset-path) are not overridable here:
-        # the loader has already resolved configset-path to an absolute path
-        # against the workload directory, and the operation template only
-        # carries the unresolved relative form.
+        # The operation's configset-path is overridable, with its configset name, once the loader has resolved it against
+        # the workload directory (a relative one is ignored). A procedure that needs another config set, such as a
+        # sorted index, names it there; the collection's own config set serves every other procedure.
         for key in ("num-shards", "replication-factor", "tlog-replicas", "pull-replicas"):
             if key in self._params:
                 p[key] = self._params[key]
+        if os.path.isabs(str(self._params.get("configset-path", ""))):
+            p["configset-path"] = self._params["configset-path"]
+            p["configset"] = self._params.get("configset", p.get("configset"))
         return p
 
 
@@ -363,7 +365,7 @@ class SearchParamSource(ParamSource):
         profile_metrics_sample_size = params.get("profile-metrics-sample-size", 0)
 
         self.query_params = {
-            "index": target_name,
+            "collection": target_name,
             "type": type_name,
             "cache": request_cache,
             "detailed-results": detailed_results,
@@ -375,7 +377,7 @@ class SearchParamSource(ParamSource):
 
         if not target_name:
             raise exceptions.InvalidSyntax(
-                f"'index' or 'data-stream' is mandatory and is missing for operation '{kwargs.get('operation_name')}'")
+                f"'collection' or 'data-stream' is mandatory and is missing for operation '{kwargs.get('operation_name')}'")
 
         if pages:
             self.query_params["pages"] = pages
@@ -508,7 +510,7 @@ class BulkIndexParamSource(ParamSource):
         for corpus in t.corpora:
             if corpus.name in corpora_names:
                 filtered_corpus = corpus.filter(source_format=workload.Documents.SOURCE_FORMAT_BULK,
-                                                target_collections=params.get("indices"))
+                                                target_collections=params.get("collections"))
                 if filtered_corpus.streaming_ingestion or \
                    filtered_corpus.number_of_documents(source_format=workload.Documents.SOURCE_FORMAT_BULK) > 0:
                     corpora.append(filtered_corpus)
@@ -616,7 +618,7 @@ def get_target(workload, params):
         default_target = workload.collections[0].name
     else:
         default_target = None
-    target_name = params.get("index") or params.get("collection")
+    target_name = params.get("collection")
     if not target_name:
         target_name = params.get("data-stream", default_target)
     return target_name
@@ -740,7 +742,7 @@ def bulk_generator(readers, pipeline, original_params):
         for docs_in_bulk, bulk in batch:
             bulk_id += 1
             bulk_params = {
-                "index": index,
+                "collection": index,
                 "type": type,
                 # For our implementation it's always present. Either the original source file already contains this line or the generator
                 # has added it.
@@ -1174,7 +1176,7 @@ class SolrBulkIndexParamSource(BulkIndexParamSource):
     """
 
     def __init__(self, workload, params, **kwargs):
-        if not params.get("collection") and not params.get("index"):
+        if not params.get("collection"):
             target = get_target(workload, params)
             if target:
                 params = dict(params)
@@ -1184,7 +1186,7 @@ class SolrBulkIndexParamSource(BulkIndexParamSource):
 
 class SolrOptimizeParamSource(ParamSource):
     """
-    Param source for Solr optimize, commit, refresh and paginated-search operations.
+    Param source for Solr optimize, commit, collection-metrics and paginated-search operations.
 
     Resolves the target collection via get_target() when not explicitly specified,
     mirroring Solr Orbit's default-index mechanism.
@@ -1205,6 +1207,6 @@ register_param_source_for_name("solr-search", SolrSearchParamSource)
 register_param_source_for_name("bulk-index", SolrBulkIndexParamSource)
 register_param_source_for_name("optimize", SolrOptimizeParamSource)
 register_param_source_for_name("commit", SolrOptimizeParamSource)
-register_param_source_for_name("refresh", SolrOptimizeParamSource)
+register_param_source_for_name("collection-metrics", SolrOptimizeParamSource)
 register_param_source_for_name("paginated-search", SolrOptimizeParamSource)
 register_param_source_for_name("scroll-search", SolrOptimizeParamSource)

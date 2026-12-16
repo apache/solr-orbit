@@ -404,7 +404,7 @@ class SolrAdminClient:
     # ------------------------------------------------------------------
 
     def raw_request(self, method: str, path: str,
-                    body=None, headers: dict = None) -> requests.Response:
+                    body=None, headers: dict = None, timeout=None) -> requests.Response:
         """
         Send an arbitrary HTTP request to a Solr endpoint.
 
@@ -413,10 +413,11 @@ class SolrAdminClient:
             path:    URL path relative to http://{host}:{port}/ (e.g. "/api/cluster")
             body:    Request body (dict → serialized as JSON, str → sent as-is)
             headers: Additional request headers
+            timeout: Seconds to wait for the response; the client's own timeout when it is not given
         """
         url = f"{self.base_url}{path}"
         req_headers = dict(headers or {})
-        kwargs = {"timeout": self.timeout, "headers": req_headers}
+        kwargs = {"timeout": self.timeout if timeout is None else timeout, "headers": req_headers}
         if isinstance(body, dict):
             kwargs["json"] = body
         elif isinstance(body, str):
@@ -550,8 +551,8 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
     def is_cloud_mode(self) -> bool:
         return self._admin.is_cloud_mode()
 
-    def raw_request(self, method, path, body=None, headers=None):
-        return self._admin.raw_request(method, path, body=body, headers=headers)
+    def raw_request(self, method, path, body=None, headers=None, timeout=None):
+        return self._admin.raw_request(method, path, body=body, headers=headers, timeout=timeout)
 
     def count_documents(self, collection):
         return self._admin.count_documents(collection)
@@ -591,8 +592,16 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
     def commit(self, collection, **kwargs):
         return self._get_pysolr(collection).commit(**kwargs)
 
-    def optimize(self, collection, **kwargs):
-        return self._get_pysolr(collection).optimize(**kwargs)
+    def optimize(self, collection, timeout=None, **kwargs):
+        """Optimize ``collection``. The answer comes when the merge is done, so ``timeout`` (seconds) can be longer than the client's."""
+        solr = self._get_pysolr(collection)
+        if timeout is None:
+            return solr.optimize(**kwargs)
+        previous, solr.timeout = solr.timeout, timeout
+        try:
+            return solr.optimize(**kwargs)
+        finally:
+            solr.timeout = previous
 
 
 class ClientFactory:

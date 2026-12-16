@@ -18,7 +18,7 @@
 {
     "name": "match-all",
     "operation-type": "search",
-    "index": {{ indices | map(attribute='name') | list | join(',') | tojson }},
+    "collection": {{ indices | map(attribute='name') | list | join(',') | tojson }},
     "body": {
         "size": {{match_all_size | default(10)}},
         "query": {
