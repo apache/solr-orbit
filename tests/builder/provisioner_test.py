@@ -288,6 +288,7 @@ class DockerProvisionerTests(TestCase):
             "solr_version": "1.1.0",
             "docker_image": "solr",
             "http_port": 38983,
+            "solr_env": {},
             "mounts": {}
         }, docker.docker_vars(mounts={}))
 
@@ -325,6 +326,19 @@ volumes:
   solr-data1:
 networks:
   solr-net:""" % (data_dir, log_dir, heap_dump_dir), docker_cfg)
+
+    def test_the_heap_and_jvm_options_of_the_cluster_config_reach_the_container(self):
+        c = cluster_config.ClusterConfigInstance("unit-test-cluster-config-instance", None, "/tmp", variables={
+            "docker_image": "solr", "heap_size": "4g", "gc_tune": "-XX:+UseG1GC", "solr_opts": "-ea -Dx=\"y\""})
+        docker = provisioner.DockerProvisioner(cluster_config=c, node_name="n", ip="10.0.0.1", http_port=38983,
+                                               node_root_dir=tempfile.gettempdir(), distribution_version="1.1.0",
+                                               benchmark_root=os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir,
+                                                                           os.pardir, "solrorbit"))
+        rendered = docker._render_template_from_file(docker.docker_vars(mounts={}))
+        self.assertIn('- "SOLR_HEAP=4g"', rendered)
+        self.assertIn('- "GC_TUNE=-XX:+UseG1GC"', rendered)
+        self.assertIn('- "SOLR_OPTS=-ea -Dx=\\"y\\""', rendered)
+        self.assertNotIn("-Xmx512m", rendered)
 
     @mock.patch("uuid.uuid4")
     def test_provisioning_with_variables(self, uuid4):

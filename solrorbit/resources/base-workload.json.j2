@@ -2,18 +2,18 @@
 {
   "version": 2,
   "description": "Tracker-generated workload for {{workload_name}}",
-  "indices": [{% set comma = joiner() %}{% for index in indices %}{{comma()}}
+  "collections": [{% set comma = joiner() %}{% for collection in collections %}{{comma()}}
     {
-      "name": "{{index.name}}",
-      "body": "{{index.filename}}"
+      "name": "{{collection.name}}",
+      "configset-path": "{{collection.configset_path}}"
     }{% endfor %}
   ],
   "corpora": [{% set comma = joiner() %}{% for corpus in corpora %}{{comma()}}
     {
-      "name": "{{corpus.index_name}}",
+      "name": "{{corpus.collection_name}}",
       "documents": [
         {
-          "target-index": "{{corpus.index_name}}",
+          "target-collection": "{{corpus.collection_name}}",
           "source-file": "{{corpus.filename}}",
           "document-count": {{corpus.doc_count}},
           "compressed-bytes": {{corpus.compressed_bytes}},

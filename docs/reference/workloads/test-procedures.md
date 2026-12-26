@@ -13,7 +13,7 @@ Test procedures define named benchmark scenarios within a workload. A workload t
 
 ```json
 {
-  "test-procedures": [
+  "test_procedures": [
     {
       "name": "append-no-conflicts",
       "description": "Index all documents then run searches",

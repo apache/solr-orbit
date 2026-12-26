@@ -33,6 +33,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from solrorbit import client, exceptions
+from solrorbit.worker_coordinator import runner_solr
 from solrorbit.worker_coordinator import runner
 from tests import run_async, as_future
 
@@ -286,7 +287,7 @@ class RawRequestRunnerTests(TestCase):
         mock_resp.status_code = 200
         mock_sc.raw_request.return_value = mock_resp
 
-        r = runner.RawRequest()
+        r = runner_solr.RawRequest()
         result = await r(mock_sc, {"method": "GET", "path": "/api/node/system"})
 
         mock_sc.raw_request.assert_called_once_with("GET", "/api/node/system", None, {})
@@ -302,7 +303,7 @@ class RawRequestRunnerTests(TestCase):
         mock_sc.raw_request.return_value = mock_resp
 
         body = {"query": "*:*"}
-        r = runner.RawRequest()
+        r = runner_solr.RawRequest()
         result = await r(mock_sc, {"method": "POST", "path": "/solr/test/query", "body": body})
 
         mock_sc.raw_request.assert_called_once_with("POST", "/solr/test/query", body, {})
@@ -313,7 +314,7 @@ class RawRequestRunnerTests(TestCase):
         mock_sc = MagicMock()
         mock_sc.raw_request.return_value = MagicMock(status_code=200)
 
-        r = runner.RawRequest()
+        r = runner_solr.RawRequest()
         await r(mock_sc, {"path": "/api/cores"})
 
         mock_sc.raw_request.assert_called_once_with("GET", "/api/cores", None, {})
@@ -324,7 +325,7 @@ class RawRequestRunnerTests(TestCase):
         mock_sc.raw_request.return_value = MagicMock(status_code=200)
 
         headers = {"Accept": "application/json"}
-        r = runner.RawRequest()
+        r = runner_solr.RawRequest()
         await r(mock_sc, {"path": "/api/node/system", "headers": headers})
 
         mock_sc.raw_request.assert_called_once_with("GET", "/api/node/system", None, headers)
@@ -1084,7 +1085,7 @@ class SolrPaginatedSearchTests(TestCase):
     @run_async
     async def test_fetches_every_page_when_pages_is_absent(self):
         sc = self.FakeSolrClient(total_docs=250)
-        r = runner.SolrPaginatedSearch()
+        r = runner_solr.SolrPaginatedSearch()
 
         result = await r(sc, {"collection": "test", "rows": 100})
 
@@ -1094,7 +1095,7 @@ class SolrPaginatedSearchTests(TestCase):
     @run_async
     async def test_stops_after_the_requested_number_of_pages(self):
         sc = self.FakeSolrClient(total_docs=1_000_000)
-        r = runner.SolrPaginatedSearch()
+        r = runner_solr.SolrPaginatedSearch()
 
         result = await r(sc, {"collection": "test", "pages": 25, "results-per-page": 1000})
 
@@ -1104,7 +1105,7 @@ class SolrPaginatedSearchTests(TestCase):
     @run_async
     async def test_results_per_page_sets_the_page_size(self):
         sc = self.FakeSolrClient(total_docs=100)
-        r = runner.SolrPaginatedSearch()
+        r = runner_solr.SolrPaginatedSearch()
 
         await r(sc, {"collection": "test", "results-per-page": 40})
 
@@ -1113,7 +1114,7 @@ class SolrPaginatedSearchTests(TestCase):
     @run_async
     async def test_results_per_page_takes_precedence_over_rows(self):
         sc = self.FakeSolrClient(total_docs=10)
-        r = runner.SolrPaginatedSearch()
+        r = runner_solr.SolrPaginatedSearch()
 
         await r(sc, {"collection": "test", "rows": 5, "results-per-page": 10})
 
@@ -1122,7 +1123,7 @@ class SolrPaginatedSearchTests(TestCase):
     @run_async
     async def test_stops_early_when_the_result_set_is_smaller_than_pages(self):
         sc = self.FakeSolrClient(total_docs=30)
-        r = runner.SolrPaginatedSearch()
+        r = runner_solr.SolrPaginatedSearch()
 
         result = await r(sc, {"collection": "test", "pages": 25, "results-per-page": 100})
 

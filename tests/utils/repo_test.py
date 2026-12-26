@@ -25,6 +25,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import os
 import random
 import unittest.mock as mock
 from unittest import TestCase
@@ -340,3 +341,19 @@ class BenchmarkRepositoryTests(TestCase):
         r.checkout("abcdef123")
 
         checkout.assert_called_with("/benchmark-resources/unit-test", "abcdef123")
+
+
+class ClusterConfigBranchTests(TestCase):
+    def test_a_version_with_a_suffix_or_no_number_selects_a_branch(self):
+        import logging
+        import tempfile
+        with tempfile.TemporaryDirectory() as path:
+            for name in ("main", "1.0", "9.0"):
+                os.makedirs(os.path.join(path, name))
+            selector = repo.BenchmarkRepository.__new__(repo.BenchmarkRepository)
+            selector.logger = logging.getLogger(__name__)
+            self.assertEqual("1.0", selector._select_branch_version("1.5.2", path))  # pylint: disable=protected-access
+            self.assertEqual("9.0", selector._select_branch_version("10.1.0-SNAPSHOT", path))  # pylint: disable=protected-access
+            self.assertEqual("9.0", selector._select_branch_version("9.0.1-rc1", path))  # pylint: disable=protected-access
+            self.assertEqual("main", selector._select_branch_version("main", path))  # pylint: disable=protected-access
+            self.assertEqual("main", selector._select_branch_version(None, path))  # pylint: disable=protected-access

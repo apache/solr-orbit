@@ -90,11 +90,10 @@ The following example shows all the essential elements of a `workload.json` file
       "operation": {
         "name": "match-all",
         "operation-type": "search",
-        "param-source": "solr-search-source",
         "collection": "nyc_taxis",
         "body": {
           "query": "*:*",
-          "rows": 10
+          "limit": 10
         }
       },
       "iterations": 1000,
@@ -279,42 +278,38 @@ example shows a realistic set of Solr Orbit operations from an `nyc_taxis`-style
   {
     "name": "match-all",
     "operation-type": "search",
-    "param-source": "solr-search-source",
     "collection": "nyc_taxis",
     "body": {
       "query": "*:*",
-      "rows": 10
+      "limit": 10
     }
   },
   {
     "name": "range",
     "operation-type": "search",
-    "param-source": "solr-search-source",
     "collection": "nyc_taxis",
     "body": {
       "query": "total_amount:[5 TO 15}",
-      "rows": 10
+      "limit": 10
     }
   },
   {
     "name": "asc-sort-passenger-count",
     "operation-type": "search",
-    "param-source": "solr-search-source",
     "collection": "nyc_taxis",
     "body": {
       "query": "*:*",
       "sort": "passenger_count asc",
-      "rows": 10
+      "limit": 10
     }
   },
   {
     "name": "passenger-count-agg",
     "operation-type": "search",
-    "param-source": "solr-search-source",
     "collection": "nyc_taxis",
     "body": {
       "query": "*:*",
-      "rows": 0,
+      "limit": 0,
       "facet": {
         "passengers": {
           "type": "terms",

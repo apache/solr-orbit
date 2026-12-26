@@ -21,12 +21,24 @@ Operations can be defined inline in a schedule or in a top-level `"operations"` 
       "operation-type": "search",
       "body": {
         "query": "*:*",
-        "rows": 10
+        "limit": 10
       }
     }
   ]
 }
 ```
+
+## How long a request may take
+
+`request-timeout` (seconds) is how long a request of an operation waits for the answer. Without it a request waits for the client's
+timeout (`--client-options=timeout:<seconds>`, 60 by default). It applies to every operation that sends a request: `search`,
+`paginated-search` (for each page), `sampled-search`, `bulk-index`, `commit`, `optimize`, `wait-for-merges` (for each poll),
+`collection-metrics`, `node-metrics`, `raw-request` and `streaming-expression`. It is also the time after which the task counts the
+request as timed out, so an operation that is given more than the client's has to name it. `backup-collection` and
+`restore-collection` take `timeout` instead and are not cut off by the client's.
+
+Each client of a worker has a thread and a connection kept open for its requests (at least 256 of each), and a request is timed in the
+thread that makes it, from its start to the answer, so work the worker does for other clients is not part of it.
 
 ## Built-in operation types
 
@@ -42,10 +54,22 @@ Operations can be defined inline in a schedule or in a top-level `"operations"` 
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `bulk-size` | `500` | Number of documents per batch |
+| `bulk-size` | required | Number of documents per batch |
 | `collection` | (first collection in workload) | Target collection |
 | `corpora` | (all corpora) | Corpus name to index from |
 | `commit` | `false` | If `true`, issue a hard commit to Solr after each batch |
+| `update-handler` | `update` | The Solr update handler the batches are posted to. `update/json/docs` flattens a document that holds objects into one document (`aws.cloudwatch.log_stream`); the collection's update chain must rename the dots to the underscores of its schema, as the converter writes it |
+
+Fields that the corpus writes in another form than Solr reads are named on the operation:
+
+| Parameter | Description |
+|-----------|-------------|
+| `zoneless-date-fields` | Date fields whose values have no time zone; they are read as UTC |
+| `epoch-date-fields` | `{field: "epoch_second" or "epoch_millis"}`: numbers sent as ISO 8601 instants |
+| `geo-point-fields` | Point fields given as an array or object, sent as `"lat,lon"` |
+| `coerce-integer-fields` | Integer fields whose fraction is dropped |
+| `empty-string-fields` | String fields in which an empty string is stored; elsewhere it is left out |
+| `child-chunk` | `{"source", "field", "input"}`: each document gets one child that holds the text of `source`, then updated by itself so that an embedding processor reads it |
 
 ### search
 
@@ -58,8 +82,8 @@ The `search` operation supports two styles.
   "operation-type": "search",
   "body": {
     "query": "*:*",
-    "rows": 10,
-    "fl": "id,title"
+    "limit": 10,
+    "fields": "id,title"
   },
   "collection": "my_collection"
 }
@@ -84,7 +108,7 @@ The `search` operation supports two styles.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `body` | (none) | Full Solr JSON query body ([JSON Request API](https://solr.apache.org/guide/solr/latest/query-guide/json-request-api.html) format). Takes precedence over classic params if both are present |
+| `body` | (none) | Full Solr JSON query body ([JSON Request API](https://solr.apache.org/guide/solr/latest/query-guide/json-request-api.html) format). Takes precedence over classic params if both are present. A body with `params.combiner` set is sent to `/solr/<collection>/combined`, any other to `/query` |
 | `q` | `*:*` | Query string (classic params style) |
 | `fl` | (none) | Field list to return |
 | `rows` | (none) | Number of documents to return |
@@ -99,7 +123,7 @@ The `search` operation supports two styles.
 { "operation-type": "commit" }
 ```
 
-Issues a hard commit to Solr. Also registered as `refresh`.
+Issues a hard commit to Solr.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -112,7 +136,13 @@ Issues a hard commit to Solr. Also registered as `refresh`.
 { "operation-type": "optimize", "max-segments": 1 }
 ```
 
-Issues a force-merge (optimize) to reduce the segment count to `max-segments` (default: 1).
+Issues a force-merge (optimize). Without `max-segments` Solr's merge policy decides how far it merges.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `collection` | (first collection in workload) | Target collection |
+| `max-segments` | (not sent) | Target segment count |
+| `request-timeout` | (the client's) | Seconds to wait for the answer, which comes when the merge is done |
 
 ### wait-for-merges
 
@@ -120,12 +150,12 @@ Issues a force-merge (optimize) to reduce the segment count to `max-segments` (d
 { "operation-type": "wait-for-merges" }
 ```
 
-Polls the Solr node metrics API until no active merge operations remain across any core, or the timeout is reached.
+Polls `COLSTATUS` until no shard leader of any collection reports a running merge, or the timeout is reached.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `collection` | (first collection in workload) | Target collection |
 | `retry-wait-period` | `2.0` | Seconds between polling attempts |
+| `confirm-wait-period` | `1.0` | Seconds after a poll that shows no merge before it is checked again; the wait ends when the second poll shows no merge and the same segments |
 | `max-wait-seconds` | `3600` | Maximum seconds to wait before giving up |
 
 ### collection-metrics
@@ -152,6 +182,26 @@ A `condition` is refused: it compares a value in a JSON document, which the Metr
 
 Requests every metric of the node the client is connected to, `/solr/admin/metrics`, and times the request. Other nodes of a cluster answer on their own address.
 
+### sampled-search
+
+```json
+{ "operation-type": "sampled-search", "sample": { "query": "alternatenames:street", "size": 100 }, "body": { "limit": 0, "facet": { "...": "..." } } }
+```
+
+Computes statistics over a sample of the query's best documents, in two requests. The first asks for the `size` best-scoring documents of `sample.query` (with `sample.filter`, if any); the second runs `body` with its `query` and `filter` replaced by those documents, and with the foreground of a `relatedness()` facet replaced too.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `collection` | (first collection in workload) | Target collection |
+| `unique-key` | `id` | Field that names a document; the sample is read and filtered by it |
+| `sample.query` | `*:*` | Query that picks the sample |
+| `sample.filter` | none | Filters that narrow the sample |
+| `sample.request` | none | A whole JSON request that picks the sample, in place of `sample.query` and `sample.filter`; a combined request is accepted. Its `limit` is `sample.size`, and when it carries a `combiner` each list is asked for `sample.size` documents (`shards.rows`), unless it sets that itself |
+| `sample.size` | required | Number of documents in the sample, for the whole collection |
+| `body` | required | The JSON request that computes the statistics over the sample |
+
+Documents with equal scores come in index order, so which of them make the sample depends on how the index is laid out.
+
 ### paginated-search
 
 ```json
@@ -163,13 +213,14 @@ Requests every metric of the node the client is connected to, `/solr/admin/metri
 }
 ```
 
-Executes a cursor-paginated Solr search using Solr's `cursorMark` deep pagination API. Fetches all result pages and returns the total document count. Also registered as `scroll-search`.
+Executes a cursor-paginated Solr search using Solr's `cursorMark` deep pagination API. Fetches result pages until the last one, or until `pages` pages, and returns the total document count. Also registered as `scroll-search`.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `collection` | (first collection in workload) | Target collection |
 | `q` | `*:*` | Query string |
-| `rows` | `100` | Page size (documents per request) |
+| `results-per-page`, `rows` | `100` | Page size (documents per request) |
+| `pages` | (all) | Number of pages to fetch |
 | `sort` | `id asc` | Sort order — must include a uniqueKey field for cursor pagination to work |
 | `fl` | (none) | Field list to return |
 | `fq` | (none) | Filter query |
@@ -197,6 +248,9 @@ Executes a cursor-paginated Solr search using Solr's `cursorMark` deep paginatio
 | `tlog-replicas` | `0` | Number of TLOG replicas per shard |
 | `pull-replicas` | `0` | Number of pull replicas per shard |
 | `delete-configset-on-error` | `true` | Delete uploaded configset if collection creation fails |
+| `ignore-existing` | `false` | Use a collection of that name that is there already. Without it the run stops |
+
+A `create-collection` task in a test procedure may name its own `configset` and `configset-path`; they replace the collection's, for that procedure only. A procedure that sorts the index uses this to upload a configset whose merge policy sorts it.
 
 ### delete-collection
 
@@ -229,7 +283,7 @@ Executes a cursor-paginated Solr search using Solr's `cursorMark` deep paginatio
 }
 ```
 
-Executes an arbitrary HTTP request against the Solr Admin API (`/api/...` V2 endpoints).
+Executes an arbitrary HTTP request against Solr. A `/stream` or `/sql` answer that carries an `EXCEPTION` tuple fails the task, although its HTTP status is 200.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -237,6 +291,20 @@ Executes an arbitrary HTTP request against the Solr Admin API (`/api/...` V2 end
 | `method` | `GET` | HTTP method: `GET`, `POST`, `DELETE` |
 | `body` | (none) | Request body (JSON object) |
 | `headers` | `{}` | Additional HTTP headers |
+
+### streaming-expression
+
+```json
+{ "operation-type": "streaming-expression", "collection": "my_collection", "expression": "update(target, search(source, q=\"*:*\", fl=\"id\", sort=\"id asc\", qt=\"/export\"))" }
+```
+
+Runs a [streaming expression](https://solr.apache.org/guide/solr/latest/query-guide/streaming-expressions.html) and waits for it to end. An `EXCEPTION` tuple fails the task.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `collection` | (first collection in workload) | Collection the expression is sent to |
+| `expression` | required | The streaming expression |
+| `request-timeout` | (the client's) | Seconds to wait for the answer |
 
 ### sleep
 
@@ -255,9 +323,9 @@ Pauses the schedule for the specified number of seconds. Useful between tasks th
 ```json
 {
   "operation-type": "composite",
-  "operations": [
-    { "operation-type": "bulk-index", "bulk-size": 500 },
-    { "operation-type": "commit" }
+  "requests": [
+    { "operation-type": "raw-request", "path": "/solr/admin/collections?action=CLUSTERSTATUS" },
+    { "stream": [ { "operation-type": "sleep", "duration": 1 } ] }
   ]
 }
 ```
@@ -266,7 +334,7 @@ Groups multiple operations into a single logical unit. Operations within the com
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `operations` | (required) | Array of operation definitions to execute in sequence |
+| `requests` | (required) | Requests to execute in order; a `stream` entry holds requests that run beside the other streams |
 
 ### retry wrapper
 
@@ -291,8 +359,23 @@ Any operation can be wrapped with retry logic by adding retry parameters directl
 | `retry-on-timeout` | `true` | Retry when a timeout error occurs |
 | `retry-on-error` | `false` | Retry when any other error occurs |
 
-## Backup operations
+## Backups
 
-The following backup-related operation types are registered but not yet implemented in this release:
-`create-backup`, `restore-backup`, `create-backup-repository`, `delete-backup-repository`, `wait-for-backup-create`.
-Use `raw-request` to call the [Solr Backup V2 API](https://solr.apache.org/guide/solr/latest/configuration-guide/backups.html) directly.
+### backup-collection, restore-collection
+
+```json
+{ "operation-type": "backup-collection", "collection": "my_collection", "backup-name": "my-backup", "location": "/var/solr/data" }
+```
+
+A [Collections API backup or restore](https://solr.apache.org/guide/solr/latest/deployment-guide/collection-management.html), asked for asynchronously and polled until it is complete, which is the time the task reports.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `collection` | (first collection in workload) | Collection to back up or restore |
+| `backup-name` | required | Name of the backup |
+| `location` | required | A directory the node allows |
+| `timeout` | `3600` | Seconds to wait for the request to complete; the task is not cut off at the client's timeout |
+
+A backup or restore that ends as `failed` or `notfound` fails the task, and the error names the operation and how it ended.
+
+A repository other than the node's default directory is declared in the node's configuration (`solr.xml`), not through a request.

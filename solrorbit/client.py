@@ -28,6 +28,7 @@
 import io
 import logging
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -62,6 +63,15 @@ class CollectionNotFoundError(SolrClientError):
     """Raised when delete_collection() targets a non-existent collection."""
 
 
+def _keep_connections(session, max_connections):
+    """Let ``session`` keep a connection open for each of ``max_connections`` requests at a time. requests keeps 10 to a host and
+    opens a new one, which the timed request then waits for, for each request beyond that."""
+    if max_connections:
+        adapter = requests.adapters.HTTPAdapter(pool_connections=max_connections, pool_maxsize=max_connections)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+
+
 # ---------------------------------------------------------------------------
 # SolrAdminClient
 # ---------------------------------------------------------------------------
@@ -79,7 +89,8 @@ class SolrAdminClient:
 
     def __init__(self, host: str, port: int = 8983,
                  username: str = None, password: str = None,
-                 tls: bool = False, timeout: int = DEFAULT_CLIENT_TIMEOUT):
+                 tls: bool = False, timeout: int = DEFAULT_CLIENT_TIMEOUT, max_connections: int = None):
+        self._max_connections = max_connections
         scheme = "https" if tls else "http"
         self.base_url = f"{scheme}://{host}:{port}"
         self.api_url = f"{self.base_url}/api"
@@ -98,6 +109,7 @@ class SolrAdminClient:
             if self._username and self._password:
                 self._session.auth = (self._username, self._password)
             self._session.headers.update({"Accept": "application/json"})
+            _keep_connections(self._session, self._max_connections)
         return self._session
 
     # ------------------------------------------------------------------
@@ -300,6 +312,20 @@ class SolrAdminClient:
         self._raise_for_solr_error(resp, "CLUSTERSTATUS")
         return resp.json()
 
+    def download_configset(self, collection: str) -> bytes:
+        """Return the config set a collection uses, as the zip file of GET /api/configsets/{name}/files."""
+        status = self.get_clusterstatus().get("cluster", {}).get("collections", {})
+        if collection not in status:
+            raise CollectionNotFoundError(f"Collection '{collection}' does not exist")
+        name = status[collection].get("configName")
+        if not name:
+            raise SolrClientError(f"Collection '{collection}' does not name its config set")
+        path = f"/api/configsets/{urllib.parse.quote(name, safe='')}/files"
+        # the endpoint answers a zip file, and refuses the JSON-only Accept header the session sends by default
+        resp = self._get_session().get(f"{self.base_url}{path}", headers={"Accept": "*/*"}, timeout=self.timeout)
+        self._raise_for_solr_error(resp, f"GET {path}")
+        return resp.content
+
     def get_core_status(self, core_name: str) -> dict:
         """Return Core STATUS for a specific core (leader replica) via V1 Cores API."""
         resp = self._get_session().get(
@@ -404,7 +430,7 @@ class SolrAdminClient:
     # ------------------------------------------------------------------
 
     def raw_request(self, method: str, path: str,
-                    body=None, headers: dict = None) -> requests.Response:
+                    body=None, headers: dict = None, timeout=None) -> requests.Response:
         """
         Send an arbitrary HTTP request to a Solr endpoint.
 
@@ -413,10 +439,11 @@ class SolrAdminClient:
             path:    URL path relative to http://{host}:{port}/ (e.g. "/api/cluster")
             body:    Request body (dict → serialized as JSON, str → sent as-is)
             headers: Additional request headers
+            timeout: Seconds to wait for the response; the client's own timeout when it is not given
         """
         url = f"{self.base_url}{path}"
         req_headers = dict(headers or {})
-        kwargs = {"timeout": self.timeout, "headers": req_headers}
+        kwargs = {"timeout": self.timeout if timeout is None else timeout, "headers": req_headers}
         if isinstance(body, dict):
             kwargs["json"] = body
         elif isinstance(body, str):
@@ -484,7 +511,8 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
             pass
 
     def __init__(self, host="localhost", port=8983, username=None, password=None,
-                 tls=False, timeout=DEFAULT_CLIENT_TIMEOUT):
+                 tls=False, timeout=DEFAULT_CLIENT_TIMEOUT, max_connections=None):
+        self._max_connections = max_connections
         self._host = host
         self._port = port
         self._username = username
@@ -492,7 +520,7 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
         self._tls = tls
         self._timeout = timeout
         self._admin = SolrAdminClient(host=host, port=port, username=username,
-                                      password=password, tls=tls, timeout=timeout)
+                                      password=password, tls=tls, timeout=timeout, max_connections=max_connections)
         self._pysolr_clients = {}  # collection → pysolr.Solr (created lazily)
         self.transport = SolrClient._NoOpTransport()
 
@@ -550,14 +578,17 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
     def is_cloud_mode(self) -> bool:
         return self._admin.is_cloud_mode()
 
-    def raw_request(self, method, path, body=None, headers=None):
-        return self._admin.raw_request(method, path, body=body, headers=headers)
+    def raw_request(self, method, path, body=None, headers=None, timeout=None):
+        return self._admin.raw_request(method, path, body=body, headers=headers, timeout=timeout)
 
     def count_documents(self, collection):
         return self._admin.count_documents(collection)
 
     def get_schema(self, collection):
         return self._admin.get_schema(collection)
+
+    def download_configset(self, collection):
+        return self._admin.download_configset(collection)
 
     # Expose the admin client's internal _get for telemetry devices that
     # need direct access to /api/node/system and similar endpoints.
@@ -576,23 +607,41 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
             url = f"{scheme}://{self._host}:{self._port}/solr/{collection}"
             session = requests.Session()
             session.trust_env = False  # fork-safe on macOS (no CFNetwork proxy detection)
+            _keep_connections(session, self._max_connections)
             if self._username and self._password:
                 session.auth = (self._username, self._password)
-            self._pysolr_clients[collection] = pysolr.Solr(
+
+            class _Solr(pysolr.Solr):
+                def _is_null_value(self, value):
+                    # pysolr also leaves out an empty string; what a field stores is for the caller to decide
+                    return value is None
+
+            self._pysolr_clients[collection] = _Solr(
                 url, timeout=self._timeout, always_commit=False, session=session)
         return self._pysolr_clients[collection]
 
-    def add(self, collection, docs, **kwargs):
-        return self._get_pysolr(collection).add(docs, **kwargs)
+    def _pysolr_for(self, collection: str, timeout=None):
+        """The pysolr client of ``collection``, with ``timeout`` seconds to wait for the answer when that is given. The cached client is
+        shared by every request of the worker, so a request that waits longer or shorter gets a client of its own over the same session."""
+        solr = self._get_pysolr(collection)
+        if timeout is None:
+            return solr
+        return type(solr)(solr.url, timeout=timeout, always_commit=False, session=solr.session)
 
-    def search(self, collection, q, **kwargs):
-        return self._get_pysolr(collection).search(q, **kwargs)
+    # ``timeout`` of each is how many seconds the request may take, where it is not the client's
 
-    def commit(self, collection, **kwargs):
-        return self._get_pysolr(collection).commit(**kwargs)
+    def add(self, collection, docs, timeout=None, **kwargs):
+        return self._pysolr_for(collection, timeout).add(docs, **kwargs)
 
-    def optimize(self, collection, **kwargs):
-        return self._get_pysolr(collection).optimize(**kwargs)
+    def search(self, collection, q, timeout=None, **kwargs):
+        return self._pysolr_for(collection, timeout).search(q, **kwargs)
+
+    def commit(self, collection, timeout=None, **kwargs):
+        return self._pysolr_for(collection, timeout).commit(**kwargs)
+
+    def optimize(self, collection, timeout=None, **kwargs):
+        """Optimize ``collection``. The answer comes when the merge is done, so ``timeout`` (seconds) can be longer than the client's."""
+        return self._pysolr_for(collection, timeout).optimize(**kwargs)
 
 
 class ClientFactory:
@@ -623,6 +672,7 @@ class ClientFactory:
             password=self._client_options.get("basic_auth_password"),
             tls=self._client_options.get("use_ssl", False),
             timeout=self._read_timeout(),
+            max_connections=self._client_options.get("max_connections"),
         )
 
     def _read_timeout(self) -> int:

@@ -175,6 +175,7 @@ class ProcessLauncher:
         # The port the node was provisioned for. Without this Solr starts on its
         # own default and the pid-file lookup below looks in the wrong place.
         env["SOLR_PORT"] = str(node_configuration.http_port)
+        env.update(node_configuration.solr_env)
         t.on_pre_node_start(node_name)
         # Get Solr version for version-specific startup command
         distribution_version = self.cfg.opts("builder", "distribution.version", mandatory=False)
@@ -230,7 +231,6 @@ class ProcessLauncher:
     @staticmethod
     def _start_process(binary_path, env, distribution_version=None):
         os.chdir(binary_path)
-        # Solr uses bin/solr instead of bin/opensearch
         cmd = [io.escape_path(os.path.join(".", "bin", "solr"))]
 
         # Solr startup command varies by version:

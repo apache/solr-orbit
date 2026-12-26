@@ -17,8 +17,8 @@ class TestSyntheticDataGeneratorWithCustomStrategy:
     @pytest.fixture
     def setup_sdg_metadata(self):
         return SyntheticDataGeneratorMetadata(
-            index_name="test-custom-module-sdg",
-            index_mappings_path="path/to/mappings",
+            collection_name="test-custom-module-sdg",
+            opensearch_mappings_path="path/to/mappings",
             custom_config_path="/path/to/config",
             custom_module_path="/path/to/module",
             output_path="/path/to/output",
@@ -109,8 +109,8 @@ class TestSyntheticDataGeneratorWithMappingStrategy:
     @pytest.fixture
     def setup_sdg_metadata(self):
         return SyntheticDataGeneratorMetadata(
-            index_name="test-custom-module-sdg",
-            index_mappings_path="path/to/mappings",
+            collection_name="test-custom-module-sdg",
+            opensearch_mappings_path="path/to/mappings",
             custom_config_path="/path/to/config",
             custom_module_path="/path/to/module",
             output_path="/path/to/output",

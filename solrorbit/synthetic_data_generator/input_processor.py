@@ -22,13 +22,15 @@ def create_sdg_metadata_from_args(cfg) -> SyntheticDataGeneratorMetadata:
     :return: A dataclass that contains configuration and information user provided
     """
     try:
-        index_mappings_path = cfg.opts("synthetic_data_generator", "index_mappings")
+        opensearch_mappings_path = cfg.opts("synthetic_data_generator", "opensearch_mappings")
+        solr_schema_path = cfg.opts("synthetic_data_generator", "solr_schema")
         custom_module_path = cfg.opts("synthetic_data_generator", "custom_module")
         custom_config_path = cfg.opts("synthetic_data_generator", "custom_config")
 
         return SyntheticDataGeneratorMetadata(
-            index_name = cfg.opts("synthetic_data_generator", "index_name"),
-            index_mappings_path = index_mappings_path,
+            collection_name = cfg.opts("synthetic_data_generator", "collection_name"),
+            opensearch_mappings_path = opensearch_mappings_path,
+            solr_schema_path = solr_schema_path,
             custom_module_path = custom_module_path,
             custom_config_path = custom_config_path,
             output_path = cfg.opts("synthetic_data_generator", "output_path"),
@@ -39,15 +41,16 @@ def create_sdg_metadata_from_args(cfg) -> SyntheticDataGeneratorMetadata:
         raise ConfigError("Config error when building SyntheticDataGeneratorMetadata: ", e)
 
 def use_custom_synthetic_data_generator(sdg_metadata: SyntheticDataGeneratorMetadata) -> bool:
-    if sdg_metadata.custom_module_path and not sdg_metadata.index_mappings_path:
+    if sdg_metadata.custom_module_path and not (sdg_metadata.opensearch_mappings_path or sdg_metadata.solr_schema_path):
         logger.info("User is using custom module to generate synthetic data. Custom module is found in this path: [%s]", sdg_metadata.custom_module_path)
         return True
 
     return False
 
 def use_mappings_synthetic_data_generator(sdg_metadata: SyntheticDataGeneratorMetadata) -> bool:
-    if sdg_metadata.index_mappings_path and not sdg_metadata.custom_module_path:
-        logger.info("User is using index mappings to generate synthetic data. Index mappings are found in this path: [%s]", sdg_metadata.index_mappings_path)
+    if (sdg_metadata.opensearch_mappings_path or sdg_metadata.solr_schema_path) and not sdg_metadata.custom_module_path:
+        logger.info("User is using index mappings or a Solr schema to generate synthetic data. They are found in this path: [%s]",
+                    sdg_metadata.opensearch_mappings_path or sdg_metadata.solr_schema_path)
         return True
 
     return False

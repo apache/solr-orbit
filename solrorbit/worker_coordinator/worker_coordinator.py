@@ -31,7 +31,6 @@ import concurrent.futures
 import configparser
 import datetime
 import itertools
-import json
 import logging
 import math
 import multiprocessing
@@ -52,7 +51,6 @@ from solrorbit import actor, config, exceptions, metrics, workload, client, path
 from solrorbit.worker_coordinator import runner, scheduler
 from solrorbit.workload import WorkloadProcessorRegistry, load_workload, load_workload_plugins, ingestion_manager
 from solrorbit.utils import convert, console, net
-from solrorbit.worker_coordinator.errors import parse_error
 ##################################
 #
 # Messages sent between worker_coordinators
@@ -2050,6 +2048,17 @@ class ThroughputCalculator:
         return throughput
 
 
+# requests in flight that a worker is ready for however few clients it drives, since a composite operation runs its streams at once
+MIN_CONCURRENT_REQUESTS = 256
+
+
+def size_executor(loop, clients: int):
+    """Give ``loop`` a thread for every client it drives. A client's request runs in a thread of the loop's default executor, so
+    with fewer threads than clients a request waits in the tool and that wait is reported as time Solr took."""
+    default = min(32, (os.cpu_count() or 1) + 4)  # what asyncio would make
+    loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=max(clients, default, MIN_CONCURRENT_REQUESTS)))
+
+
 class AsyncIoAdapter:
     def __init__(self, cfg, workload, task_allocations, sampler, profile_sampler, cancel, complete, abort_on_error,
                  shared_states=None, feedback_actor=None, error_queue=None, queue_lock=None):
@@ -2100,8 +2109,9 @@ class AsyncIoAdapter:
         # Properly size the internal connection pool to match the number of expected clients but allow the user
         # to override it if needed.
         client_count = len(self.task_allocations)
+        size_executor(asyncio.get_running_loop(), client_count)
         clients = build_clients(self.cfg.opts("client", "hosts").all_hosts,
-                        self.cfg.opts("client", "options").with_max_connections(client_count))
+                        self.cfg.opts("client", "options").with_max_connections(max(client_count, MIN_CONCURRENT_REQUESTS)))
 
         self.logger.info("Task assertions enabled: %s", str(self.assertions_enabled))
         runner.enable_assertions(self.assertions_enabled)
@@ -2236,6 +2246,8 @@ class AsyncExecutor:
                                client_state: bool) -> dict:
         """Execute a request with timing control and error handling."""
         request_timeout = (params or {}).get("request-timeout", None)
+        if request_timeout is None and getattr(runner.unwrap(self.runner), "waits_for_completion", False):
+            request_timeout = float((params or {}).get("timeout", 3600))
         absolute_expected_schedule_time = total_start + expected_scheduled_time
         throughput_throttled = expected_scheduled_time > 0
 
@@ -2262,7 +2274,8 @@ class AsyncExecutor:
                     timeout=self.base_timeout if request_timeout is None else request_timeout
                 )
             except asyncio.TimeoutError:
-                self.logger.error("Client %s request timed out after %s s", self.client_id, self.base_timeout)
+                self.logger.error("Client %s request timed out after %s s", self.client_id,
+                                  self.base_timeout if request_timeout is None else request_timeout)
                 request_meta_data = {"success": False, "error-type": "timeout"}
 
                 # Simulate full timing lifecycle
@@ -2516,17 +2529,8 @@ async def execute_single(runner, clients, params, on_error, redline_enabled=Fals
                     raise exceptions.BenchmarkAssertionError(msg)
 
             if 'error-description' in request_meta_data:
-                try:
-                    error_metadata = json.loads(request_meta_data["error-description"])
-                    # parse error-description metadata
-                    operation_error = parse_error(error_metadata)
-                    if not redline_enabled:
-                        console.error(operation_error.get_error_message())
-                except Exception:
-                    # error-description is not a valid json so we just print it
-                    if not redline_enabled:
-                        console.error(request_meta_data["error-description"])
                 if not redline_enabled:
+                    console.error(request_meta_data["error-description"])
                     logging.getLogger(__name__).error(request_meta_data["error-description"])
     else:
         request_context_holder.on_client_request_start()
