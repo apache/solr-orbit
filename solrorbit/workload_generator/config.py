@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import List
 
 @dataclass
-class Index:
+class Collection:
     name: str = None
     sample_frequency: int = 1
     number_of_docs: int = None
@@ -23,8 +23,8 @@ class CustomWorkload:
     workload_path: str = None
     operations_path: str = None
     test_procedures_path: str = None
-    indices: List[Index] = field(default_factory=list)
-    extracted_indices: List[str] = field(default_factory=list)
-    failed_indices: List[str] = field(default_factory=list)
+    collections: List[Collection] = field(default_factory=list)
+    extracted_collections: List[str] = field(default_factory=list)
+    failed_collections: List[str] = field(default_factory=list)
     corpora: List[dict] = field(default_factory=list)
     queries: List[dict] = field(default_factory=list)

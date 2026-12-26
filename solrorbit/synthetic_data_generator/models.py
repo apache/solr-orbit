@@ -144,6 +144,8 @@ class FieldOverride(BaseModel):
             'generate_date',
             'generate_ip',
             'generate_geo_point',
+            'generate_location',
+            'generate_unique_id',
             'generate_object',
             'generate_nested',
             'generate_knn_vector',
@@ -157,6 +159,7 @@ class FieldOverride(BaseModel):
 class MappingGenerationValuesConfig(BaseModel):
     generator_overrides: Optional[Dict[str, GeneratorParams]] = None
     field_overrides: Optional[Dict[str, FieldOverride]] = None
+    skip_fields: Optional[List[str]] = None  # fields no value is generated for, e.g. ones an update processor fills
 
     # pylint: disable = no-self-argument
     @field_validator('generator_overrides')
@@ -170,7 +173,8 @@ class MappingGenerationValuesConfig(BaseModel):
                 'numeric-field-types': ['byte', 'short', 'integer', 'long', 'float', 'double'],
                 'date-time-field-types': ['date'],
                 'ip-field-types': ['ip'],
-                'geographic-field-types': ['geo_point'],
+                'geographic-field-types': ['geo_point', 'location'],
+                'identifier-field-types': ['unique_id'],
                 'object-field-types': ['object', 'nested'],
                 'vector-field-types': ['knn_vector', 'sparse_vector']
             }
@@ -186,6 +190,14 @@ class MappingGenerationValuesConfig(BaseModel):
         return v
 
     # pylint: disable = no-self-argument
+    @field_validator('skip_fields')
+    def validate_skipped_field_names(cls, v):
+        for field_name in v or []:
+            if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_.]*$', field_name):
+                raise ValueError(f"Invalid Field Name '{field_name}' in skip_fields.")
+        return v
+
+    # pylint: disable = no-self-argument
     @field_validator('field_overrides')
     def validate_field_names(cls, v):
         if v is not None:
@@ -196,8 +208,9 @@ class MappingGenerationValuesConfig(BaseModel):
         return v
 
 class SyntheticDataGeneratorMetadata(BaseModel):
-    index_name: Optional[str] = None
-    index_mappings_path: Optional[str] = None
+    collection_name: Optional[str] = None
+    opensearch_mappings_path: Optional[str] = None
+    solr_schema_path: Optional[str] = None
     custom_module_path: Optional[str] = None
     custom_config_path: Optional[str] = None
     output_path: Optional[str] = None

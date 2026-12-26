@@ -8,7 +8,7 @@ nav_order: 45
 
 Apache Solr Orbit includes telemetry devices for collecting server-side metrics. Six devices are **always enabled** and collect metrics automatically without any flags. One additional device (`disk-io`) runs automatically on provisioned pipelines. Eight further devices can be enabled on demand with `--telemetry`.
 
-Both Solr 9.x (JSON format) and Solr 10.x (Prometheus text format) are supported. Format detection is automatic via the HTTP `Content-Type` header.
+Both Solr 9.x (JSON format) and Solr 10.x (Prometheus text format) are supported. Format detection is automatic via the HTTP `Content-Type` header. The Prometheus names the devices read are those of Solr 10.1; a node that serves other names writes no values for the metrics it does not name. Each device also takes one last sample when the benchmark stops, so counters are read at the end of the run.
 
 ---
 
@@ -31,7 +31,7 @@ Collects JVM statistics from each Solr node via the Solr metrics API.
 | `jvm_gc_old_count` | count | Old-generation GC collection count |
 | `jvm_gc_old_time_ms` | ms | Old-generation GC wall time |
 | `jvm_thread_count` | count | Current JVM thread count |
-| `jvm_thread_peak_count` | count | Peak JVM thread count since startup |
+| `jvm_thread_peak_count` | count | Peak JVM thread count since startup (Solr 9.x only; Solr 10.x does not report it) |
 | `jvm_buffer_pool_direct_bytes` | bytes | Direct byte buffer pool memory used |
 | `jvm_buffer_pool_mapped_bytes` | bytes | Memory-mapped buffer pool memory used |
 
@@ -72,6 +72,7 @@ Collects per-collection document count, segment count, and deleted doc count.
 | `num_deleted_docs` | docs | Number of deleted (soft-deleted) documents |
 | `segment_count` | count | Number of Lucene segments |
 | `index_size_bytes` | bytes | Total index size on disk |
+| `tlog_size_bytes` | bytes | Size of the transaction log (Solr 10.x) |
 
 **Notes:** Collection stats are polled every 30 seconds by default. Override with `--telemetry-params collection-stats-sample-interval:60`. Uses both the Collections API and the Luke request handler (`/admin/luke`) for full statistics.
 
@@ -93,6 +94,7 @@ Collects query latency percentiles and filter cache hit ratio.
 | `query_requests_total` | count | Total `/select` handler request count |
 | `query_errors_total` | count | Total `/select` handler error count |
 | `query_cache_hit_ratio` | ratio | Filter cache hit ratio (0.0–1.0) |
+| `query_avg_latency_ms` | ms | Average `/select` request time (Solr 10.x, which reports sum and count, not percentiles) |
 
 ---
 
@@ -109,6 +111,9 @@ Collects update handler and merge metrics.
 | `indexing_requests_total` | count | Total `/update` handler requests |
 | `indexing_errors_total` | count | Total `/update` handler errors |
 | `indexing_avg_time_ms` | ms | Rolling average `/update` request time |
+| `indexing_docs_added_total` | docs | Documents added since the node started (Solr 10.x) |
+| `index_flushes_total` | count | Index writer flushes since the node started (Solr 10.x) |
+| `indexing_docs_pending_commit` | docs | Documents added and not yet committed (Solr 10.x) |
 | `index_merge_major_running` | count | Currently running major merges |
 | `index_merge_minor_running` | count | Currently running minor merges |
 

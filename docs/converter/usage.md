@@ -21,6 +21,9 @@ solr-orbit convert-workload \
 | `--workload-path` | Path to the source OpenSearch Benchmark workload directory |
 | `--output-path` | Destination directory for the converted workload |
 | `--force` | Overwrite the output directory if it already exists |
+| `--share-common-parts` | Write the setup steps every workload takes to `common_operations/` beside the output directory, as `solr-orbit-workloads` keeps them, and call them from the workload. The workload then loads only with that folder beside it, so copy `common_operations/` with the workloads. A shared file that is there already with other text is left alone, and a folder that holds other files (an OpenSearch Benchmark checkout, for example) is not written into; in both cases the workload keeps its own steps, and `CONVERTED.md` says so |
+| `--workload-params`, `-wp` | Variables the source workload needs to be rendered: a JSON file, a JSON object or `key:value` pairs |
+| `--shape-field-type` | `rpt` (default) or `rptg`: the Solr type of a `geo_shape` field. `rpt` is the prefix-tree type a `geo_point` uses; a line or a polygon can match a few documents that OpenSearch does not. `rptg` (`RptWithGeometrySpatialField`) checks the stored geometry and matched the same documents as OpenSearch; it needs `jts-core` 1.18.0 or older on the server class path with Spatial4j 0.8, the version Solr 10 ships |
 
 ## Output
 
@@ -46,7 +49,7 @@ Summary:
   - operations/default.json: translated 4 aggregations to facets
 
 Items requiring manual review (see CONVERTED.md):
-  - 1 script_score query (not auto-translated)
+  - 1 multi_match query (partially converted)
   - 2 complex nested aggregations
 ```
 

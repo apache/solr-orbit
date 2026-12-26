@@ -1,27 +1,21 @@
 {
     "name": "index-append",
-    "operation-type": "bulk",
+    "operation-type": "bulk-index",
     "bulk-size": {{bulk_size | default(5000)}},
     "ingest-percentage": {{ingest_percentage | default(100)}}
 },
 {
-    "name": "wait-until-merges-finish",
-    "operation-type": "index-stats",
-    "index": "_all",
-    "condition": {
-      "path": "_all.total.merges.current",
-      "expected-value": 0
-    },
-    "retry-until-success": true,
+    "name": "wait-for-merges",
+    "operation-type": "wait-for-merges",
     "include-in-reporting": false
 },
 {%- block queries -%}
 {% for query in custom_queries %}
 {
-  "name": "{{query.name}}",
-  "operation-type": "{{query['operation-type']}}",
-  "index": {{ indices | map(attribute='name') | list | join(',') | tojson }},
-  "body": {{query.body | replace("'", '"') }}
+  "name": {{ query.name | tojson }},
+  "operation-type": {{ query['operation-type'] | tojson }},
+  "collection": {{ collections | map(attribute='name') | list | join(',') | tojson }},
+  "body": {{ query.body | tojson }}
 }{% if not loop.last %},{% endif -%}
 {% endfor %}
 {%- endblock %}

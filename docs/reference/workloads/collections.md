@@ -58,5 +58,5 @@ The `"collections"` array in `workload.json` defines the Solr collections to cre
 
 - When `configset-path` is provided, the directory must contain at minimum `schema.xml` and `solrconfig.xml`.
 - For SolrCloud, the configset is uploaded to ZooKeeper before the collection is created.
-- If the collection already exists when the benchmark starts, it is deleted and recreated so that benchmarks are repeatable.
+- `create-collection` stops the run when a collection of that name is there already, unless the operation sets `ignore-existing`. A collection that Solr refuses to create (a config set that is missing, say) stops the run as well. Put `delete-collection` before it in the procedure, as the shipped workloads do.
 - See the [Apache Solr Reference Guide: Collections API](https://solr.apache.org/guide/solr/latest/deployment-guide/collections-api.html) for background.

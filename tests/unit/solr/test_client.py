@@ -43,6 +43,46 @@ def _make_response(status_code=200, json_data=None, text="", headers=None):
     return resp
 
 
+class TestSolrAdminClientRawRequestTimeout(unittest.TestCase):
+    def _sent_timeout(self, **kwargs):
+        client = SolrAdminClient("localhost", timeout=30)
+        client._session = MagicMock()
+        client.raw_request("POST", "/solr/c/stream", **kwargs)
+        return client._session.request.call_args.kwargs["timeout"]
+
+    def test_the_timeout_of_the_client_is_used_when_the_request_names_none(self):
+        self.assertEqual(30, self._sent_timeout())
+
+    def test_a_request_can_wait_longer_than_the_client_does(self):
+        self.assertEqual(1800, self._sent_timeout(timeout=1800))
+
+
+class TestOptimizeTimeout(unittest.TestCase):
+    """A merge may take longer than the client waits for an answer. The client every request shares keeps its own timeout, since
+    another request may be using it at the same time: the long one gets a client of its own over the same session."""
+
+    def _client(self):
+        from solrorbit.client import SolrClient
+        client = SolrClient(host="h", port=1, timeout=30)
+        return client, client._get_pysolr("c")
+
+    def test_the_merge_gets_a_client_that_waits_as_long_as_it_is_given(self):
+        client, shared = self._client()
+        own = client._pysolr_for("c", 7200)
+        self.assertEqual((7200, 30), (own.timeout, shared.timeout))
+        self.assertIs(shared.session, own.session)
+
+    def test_optimize_waits_for_the_timeout_it_is_given_and_leaves_the_shared_client_alone(self):
+        from unittest.mock import patch
+        client, shared = self._client()
+        seen = []
+        with patch("pysolr.Solr.optimize", lambda solr, **kw: seen.append(solr.timeout)):
+            client.optimize("c", timeout=7200)
+            client.optimize("c")
+        self.assertEqual([7200, 30], seen)
+        self.assertEqual(30, shared.timeout)
+
+
 class TestSolrAdminClientGetVersion(unittest.TestCase):
     def _make_client_with_mock_session(self):
         client = SolrAdminClient("localhost")

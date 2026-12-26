@@ -198,7 +198,7 @@ def test_update_config_object_reads_attributes_that_test_runs_actually_have(aggr
         benchmark_version="1.0.0", benchmark_revision="abc123", environment_name="unit-test",
         test_run_id="test1", test_run_timestamp="20250101T000000Z", pipeline="docker", user_tags={},
         workload="workload1", workload_params={}, test_procedure="test_proc1",
-        cluster_config=["vanilla"], cluster_config_params={"heap_size": "6g"}, plugin_params={},
+        cluster_config=["vanilla"], cluster_config_params={"heap_size": "6g"},
         meta_data={})
 
     aggregator.update_config_object(test_run)

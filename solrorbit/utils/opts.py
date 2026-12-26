@@ -81,7 +81,10 @@ def kv_to_map(kvs):
 
     result = {}
     for kv in kvs:
-        k, v = kv.split(":")
+        if ":" not in kv:
+            raise ValueError("'%s' is not written as key:value" % kv)
+        # split at the first colon only: a value such as -XX:+UseG1GC holds colons of its own
+        k, v = kv.split(":", 1)
         # key is always considered a string, value needs to be converted
         result[k.strip()] = convert(v.strip())
     return result

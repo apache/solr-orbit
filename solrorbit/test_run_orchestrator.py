@@ -242,7 +242,7 @@ class BenchmarkCoordinator:
             if specified_version < min_solr_version:
                 raise exceptions.SystemSetupError(f"Cluster version must be at least [{min_solr_version}] but was [{distribution_version}]")
 
-        # Auto-convert OpenSearch workloads to Solr-native format before loading
+        # An OpenSearch Benchmark workload is refused here, never converted
         self._check_workload_is_solr_native()
 
         self.current_workload = workload.load_workload(self.cfg)

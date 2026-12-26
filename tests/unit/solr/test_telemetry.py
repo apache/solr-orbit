@@ -17,6 +17,7 @@
 
 """Unit tests for Solr telemetry devices (solrorbit/telemetry.py)"""
 
+import os
 import time
 import unittest
 from unittest.mock import MagicMock
@@ -29,7 +30,10 @@ from solrorbit.telemetry import (
     SolrNodeStats,
     SolrQueryStats,
     SolrTelemetryDevice,
+    _by_collection,
+    _parse_prometheus_samples,
     _parse_prometheus_text,
+    _total,
 )
 
 
@@ -45,6 +49,61 @@ def _make_metrics_store():
         side_effect=lambda name, value, **kw: stored.update({name: value})
     )
     return store, stored
+
+
+def _recording_store():
+    """A metrics store that keeps every ``(name, value, meta)`` it is given, in order."""
+    recorded = []
+    store = MagicMock()
+    store.put_value_cluster_level = MagicMock(
+        side_effect=lambda name, value, **kw: recorded.append((name, value, kw.get("meta_data") or {}))
+    )
+    return store, recorded
+
+
+def _values(recorded, name):
+    return [(value, meta) for n, value, meta in recorded if n == name]
+
+
+# What a Solr 10.1.0 node answers on /solr/admin/metrics, reduced to the series the telemetry devices read.
+# It was taken from a node that had run two benchmarks (collections geonames and nyc_taxis, one shard each).
+SOLR_10_METRICS = os.path.join(os.path.dirname(__file__), "data", "solr-10.1-metrics.prom")
+
+
+def _solr_10_metrics():
+    with open(SOLR_10_METRICS) as f:
+        return f.read()
+
+
+# ---------------------------------------------------------------------------
+# _parse_prometheus_samples
+# ---------------------------------------------------------------------------
+
+class TestParsePrometheusSamples(unittest.TestCase):
+    def test_labels_are_kept(self):
+        samples = _parse_prometheus_samples('requests_total{collection="a",handler="/select"} 5\n')
+        self.assertEqual([("requests_total", {"collection": "a", "handler": "/select"}, 5.0)], samples)
+
+    def test_trailing_comma_and_exponent_as_solr_writes_them(self):
+        samples = _parse_prometheus_samples('jvm_memory_used_bytes{jvm_memory_type="heap",} 1.9071296E7\n')
+        self.assertEqual([("jvm_memory_used_bytes", {"jvm_memory_type": "heap"}, 19071296.0)], samples)
+
+    def test_label_value_with_comma_brace_and_space(self):
+        samples = _parse_prometheus_samples('m{pool="CodeHeap \'non-nmethods\'",x="a,b} c"} 2\n')
+        self.assertEqual({"pool": "CodeHeap 'non-nmethods'", "x": "a,b} c"}, samples[0][1])
+
+    def test_no_labels_and_comments(self):
+        samples = _parse_prometheus_samples("# HELP a x\n# TYPE a gauge\na 3\nb{} 4\n")
+        self.assertEqual([("a", {}, 3.0), ("b", {}, 4.0)], samples)
+
+    def test_unparsable_value_is_skipped(self):
+        self.assertEqual([], _parse_prometheus_samples("a{x=\"1\"} not_a_number\n"))
+
+    def test_total_and_by_collection(self):
+        samples = _parse_prometheus_samples(_solr_10_metrics())
+        self.assertEqual(2, len(_by_collection(samples, "solr_core_segments")))
+        self.assertIsNone(_total(samples, "solr_core_segments", collection="no_such_collection"))
+        self.assertGreater(_total(samples, "jvm_memory_used_bytes", jvm_memory_type="heap"), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -115,12 +174,11 @@ class TestBaseClassHelpers(unittest.TestCase):
         self.assertIsInstance(result, dict)
 
     def test_fetch_node_metrics_prometheus(self):
-        text = "jvm_memory_heap_used_bytes 512000\n"
+        text = 'jvm_memory_used_bytes{jvm_memory_type="heap",} 512000\n'
         device = self._make_device(text)
         fmt, result = device._fetch_node_metrics_parsed()
         self.assertEqual("prometheus", fmt)
-        self.assertIn("jvm_memory_heap_used_bytes", result)
-
+        self.assertEqual([("jvm_memory_used_bytes", {"jvm_memory_type": "heap"}, 512000.0)], result)
     def test_get_metric_json_nested(self):
         data = {"a": {"b.c": {"d.e": 42}}}
         result = SolrTelemetryDevice._get_metric_json(data, "a", "b.c", "d.e")
@@ -136,14 +194,6 @@ class TestBaseClassHelpers(unittest.TestCase):
         result = SolrTelemetryDevice._get_metric_json(data, "a", "b", default="fallback")
         self.assertEqual("fallback", result)
 
-    def test_get_metric_prometheus_found(self):
-        data = {"some_metric": 3.14}
-        result = SolrTelemetryDevice._get_metric_prometheus(data, "some_metric")
-        self.assertAlmostEqual(3.14, result)
-
-    def test_get_metric_prometheus_missing(self):
-        result = SolrTelemetryDevice._get_metric_prometheus({}, "missing", default=0.0)
-        self.assertEqual(0.0, result)
 
 
 # ---------------------------------------------------------------------------
@@ -223,24 +273,31 @@ class TestSolrJvmStatsJson(unittest.TestCase):
 
 
 class TestSolrJvmStatsPrometheus(unittest.TestCase):
-    def test_prometheus_heap_extracted(self):
-        store, stored = _make_metrics_store()
-        prometheus_text = (
-            "# HELP jvm_memory_heap_used_bytes JVM heap used\n"
-            "jvm_memory_heap_used_bytes 123456789\n"
-            "jvm_memory_heap_max_bytes 2048000000\n"
-            "jvm_threads_current 30\n"
-            "jvm_threads_peak 45\n"
-        )
+    def test_solr_10_metrics(self):
+        store, recorded = _recording_store()
         client = MagicMock()
-        client.get_node_metrics.return_value = prometheus_text
-        device = SolrJvmStats(client, store)
-        device._collect()
+        client.get_node_metrics.return_value = _solr_10_metrics()
+        SolrJvmStats(client, store)._collect()
 
-        self.assertAlmostEqual(123456789.0, stored["jvm_heap_used_bytes"])
-        self.assertAlmostEqual(2048000000.0, stored["jvm_heap_max_bytes"])
-        self.assertAlmostEqual(30.0, stored["jvm_thread_count"])
-        self.assertAlmostEqual(45.0, stored["jvm_thread_peak_count"])
+        names = {n for n, _, _ in recorded}
+        self.assertTrue({"jvm_heap_used_bytes", "jvm_heap_max_bytes", "jvm_thread_count", "jvm_gc_count", "jvm_gc_time_ms",
+                         "jvm_gc_young_count", "jvm_gc_young_time_ms", "jvm_gc_old_count", "jvm_gc_old_time_ms"} <= names)
+        # young and old collections are a part of the total, the concurrent collector is only in the total
+        total = _values(recorded, "jvm_gc_count")[0][0]
+        self.assertGreater(total, _values(recorded, "jvm_gc_young_count")[0][0] + _values(recorded, "jvm_gc_old_count")[0][0])
+        self.assertGreater(_values(recorded, "jvm_heap_max_bytes")[0][0], _values(recorded, "jvm_heap_used_bytes")[0][0])
+
+    def test_gc_time_is_written_in_milliseconds(self):
+        store, recorded = _recording_store()
+        client = MagicMock()
+        client.get_node_metrics.return_value = (
+            'jvm_gc_duration_seconds_count{jvm_gc_name="G1 Young Generation",} 4\n'
+            'jvm_gc_duration_seconds_sum{jvm_gc_name="G1 Young Generation",} 1.5\n'
+        )
+        SolrJvmStats(client, store)._collect()
+        self.assertEqual([(1500.0, {})], _values(recorded, "jvm_gc_young_time_ms"))
+        self.assertEqual([(4.0, {})], _values(recorded, "jvm_gc_young_count"))
+        self.assertEqual([(0.0, {})], _values(recorded, "jvm_gc_old_count"))
 
 
 # ---------------------------------------------------------------------------
@@ -310,17 +367,12 @@ class TestSolrNodeStats(unittest.TestCase):
         self.assertEqual(1000, stored["node_http_requests_total"])
 
     def test_prometheus_format_node_stats(self):
-        store, stored = _make_metrics_store()
-        prom_text = (
-            "solr_metrics_core_query_requests_total 200\n"
-            "solr_metrics_core_query_errors_total 1\n"
-        )
-        client = self._make_client(system_data={}, metrics_raw=prom_text)
-        client.get_node_metrics.return_value = prom_text
-        device = SolrNodeStats(client, store)
-        device._collect()
+        store, recorded = _recording_store()
+        client = self._make_client(system_data={}, metrics_raw=_solr_10_metrics())
+        client.get_node_metrics.return_value = _solr_10_metrics()
+        SolrNodeStats(client, store)._collect()
 
-        self.assertAlmostEqual(200.0, stored["query_handler_requests_total"])
+        self.assertGreater(_values(recorded, "node_http_requests_total")[0][0], 0)
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +410,29 @@ class TestSolrCollectionStats(unittest.TestCase):
 
         self.assertEqual(5000, stored["num_docs"])
 
+    def test_solr_10_metrics_give_index_size_segments_and_tlog_per_collection(self):
+        store, recorded = _recording_store()
+        luke_resp = MagicMock()
+        luke_resp.json.return_value = {"index": {}}
+        client = MagicMock()
+        client.get_cluster_status.return_value = {"collections": {"geonames": {}, "nyc_taxis": {}}}
+        client.get_node_metrics.return_value = _solr_10_metrics()
+        client._get.return_value = luke_resp
+
+        SolrCollectionStats(client, store)._collect()
+
+        for collection in ("geonames", "nyc_taxis"):
+            meta = {"collection": collection}
+            size = [v for v, m in _values(recorded, "index_size_bytes") if m == meta]
+            self.assertEqual(1, len(size), collection)
+            self.assertGreater(size[0], 0)
+            self.assertEqual(1, len([1 for _, m in _values(recorded, "segment_count") if m == meta]), collection)
+            self.assertEqual(1, len([1 for _, m in _values(recorded, "tlog_size_bytes") if m == meta]), collection)
+        # the index size is the size of the files, in bytes, not the heap that the index uses
+        geonames_size = [v for v, m in _values(recorded, "index_size_bytes") if m == {"collection": "geonames"}][0]
+        samples = _parse_prometheus_samples(_solr_10_metrics())
+        self.assertAlmostEqual(_by_collection(samples, "solr_core_index_size_megabytes")["geonames"] * 1024 * 1024, geonames_size)
+
     def test_deleted_docs_extracted_from_luke(self):
         store, stored = _make_metrics_store()
 
@@ -385,6 +460,18 @@ class TestSolrCollectionStats(unittest.TestCase):
 
         self.assertEqual(10, stored["num_deleted_docs"])
         self.assertEqual(2, stored["segment_count"])
+
+    def test_no_deleted_documents_is_reported_as_zero(self):
+        store, stored = _make_metrics_store()
+        luke_resp = MagicMock()
+        luke_resp.json.return_value = {"index": {"numDocs": 1000, "deletedDocs": 0, "segmentCount": 3}}
+        client = MagicMock()
+        client.get_cluster_status.return_value = {"collections": {"c": {}}}
+        client._get.return_value = luke_resp
+
+        SolrCollectionStats(client, store, collections=["c"])._collect()
+
+        self.assertEqual(0, stored["num_deleted_docs"])
 
     def test_luke_stats_on_error_no_crash(self):
         client = MagicMock()
@@ -433,19 +520,32 @@ class TestSolrQueryStats(unittest.TestCase):
         device._collect()
         self.assertAlmostEqual(200.0, stored["query_latency_p999_ms"])
 
-    def test_prometheus_latency(self):
-        prom_text = (
-            "solr_metrics_core_query_request_times_p50_ms 10.0\n"
-            "solr_metrics_core_query_request_times_p99_ms 55.0\n"
-            "solr_metrics_core_query_requests_total 2000\n"
-        )
-        device, stored = self._device(prom_text)
+    def test_solr_10_metrics(self):
+        device, stored = self._device(_solr_10_metrics())
         device._collect()
 
-        self.assertAlmostEqual(10.0, stored["query_latency_p50_ms"])
-        self.assertAlmostEqual(55.0, stored["query_latency_p99_ms"])
-        self.assertAlmostEqual(2000.0, stored["query_requests_total"])
+        # the reduced node answer has a query on one collection
+        self.assertGreaterEqual(stored["query_requests_total"], 1)
+        self.assertIn("query_avg_latency_ms", stored)
 
+    def test_cache_hit_ratio_is_hits_over_lookups_of_the_filter_cache(self):
+        device, stored = self._device(
+            'solr_core_indexsearcher_cache_lookups_total{collection="c",name="filterCache",result="hit",} 30\n'
+            'solr_core_indexsearcher_cache_lookups_total{collection="c",name="filterCache",result="miss",} 10\n'
+            'solr_core_indexsearcher_cache_lookups_total{collection="c",name="queryResultCache",result="hit",} 0\n'
+            'solr_core_indexsearcher_cache_lookups_total{collection="c",name="queryResultCache",result="miss",} 90\n')
+        device._collect()
+        self.assertAlmostEqual(0.75, stored["query_cache_hit_ratio"])
+
+    def test_queries_and_updates_are_told_apart_by_category(self):
+        device, stored = self._device(
+            'solr_core_requests_total{category="QUERY",collection="c",handler="/select",} 7\n'
+            'solr_core_requests_total{category="UPDATE",collection="c",handler="/update",} 99\n'
+            'solr_core_requests_times_milliseconds_sum{category="QUERY",collection="c",handler="/select",} 70.0\n'
+            'solr_core_requests_times_milliseconds_count{category="QUERY",collection="c",handler="/select",} 7\n')
+        device._collect()
+        self.assertEqual(7, stored["query_requests_total"])
+        self.assertAlmostEqual(10.0, stored["query_avg_latency_ms"])
     def test_missing_metrics_no_error(self):
         device, stored = self._device({})
         device._collect()
@@ -480,19 +580,21 @@ class TestSolrIndexingStats(unittest.TestCase):
         self.assertEqual(0, stored["index_merge_major_running"])
         self.assertEqual(1, stored["index_merge_minor_running"])
 
-    def test_prometheus_indexing_stats(self):
-        prom_text = (
-            "solr_metrics_core_update_requests_total 300\n"
-            "solr_metrics_core_update_errors_total 0\n"
-            "solr_metrics_core_index_merge_major_running 2\n"
-        )
-        device, stored = self._device(prom_text)
+    def test_solr_10_metrics(self):
+        device, stored = self._device(_solr_10_metrics())
         device._collect()
 
-        self.assertAlmostEqual(300.0, stored["indexing_requests_total"])
-        self.assertAlmostEqual(0.0, stored["indexing_errors_total"])
-        self.assertAlmostEqual(2.0, stored["index_merge_major_running"])
+        self.assertGreater(stored["indexing_requests_total"], 0)
+        self.assertGreater(stored["indexing_docs_added_total"], 0)
+        self.assertGreater(stored["index_flushes_total"], 0)
+        self.assertIn("indexing_avg_time_ms", stored)
 
+    def test_docs_added_counts_adds_only(self):
+        device, stored = self._device(
+            'solr_core_update_cumulative_ops{collection="c",ops="adds",} 1000\n'
+            'solr_core_update_cumulative_ops{collection="c",ops="deletes_by_id",} 3\n')
+        device._collect()
+        self.assertEqual(1000, stored["indexing_docs_added_total"])
     def test_missing_core_section_no_error(self):
         device, stored = self._device({"metrics": {}})
         device._collect()
@@ -541,17 +643,19 @@ class TestSolrCacheStats(unittest.TestCase):
         self.assertEqual(5000, stored["cache_hits_total:filterCache"])
         self.assertAlmostEqual(0.96, stored["cache_hit_ratio:filterCache"])
 
-    def test_prometheus_cache_stats(self):
-        prom_text = (
-            "solr_metrics_core_cache_hits_total 13000\n"
-            "solr_metrics_core_cache_evictions_total 110\n"
-        )
-        device, stored = self._device(prom_text)
+    def test_solr_10_metrics_are_reported_per_cache(self):
+        device, stored = self._device(
+            'solr_core_indexsearcher_cache_lookups_total{collection="c",name="filterCache",result="hit",} 30\n'
+            'solr_core_indexsearcher_cache_lookups_total{collection="c",name="filterCache",result="miss",} 10\n'
+            'solr_core_indexsearcher_cache_ops_total{collection="c",name="filterCache",ops="evictions",} 4\n'
+            'solr_core_indexsearcher_cache_ops_total{collection="c",name="documentCache",ops="evictions",} 9\n')
         device._collect()
 
-        self.assertAlmostEqual(13000.0, stored["cache_hits_total:aggregate"])
-        self.assertAlmostEqual(110.0, stored["cache_evictions_total:aggregate"])
-
+        self.assertEqual(30, stored["cache_hits_total:filterCache"])
+        self.assertAlmostEqual(0.75, stored["cache_hit_ratio:filterCache"])
+        self.assertEqual(4, stored["cache_evictions_total:filterCache"])
+        self.assertEqual(9, stored["cache_evictions_total:documentCache"])
+        self.assertNotIn("cache_hits_total:documentCache", stored)
     def test_empty_metrics_no_error(self):
         device, stored = self._device({})
         device._collect()
@@ -581,6 +685,19 @@ class TestTelemetryPollingThread(unittest.TestCase):
         device.on_benchmark_stop()
 
         self.assertFalse(device._thread.is_alive())
+
+    def test_a_last_sample_is_taken_when_the_benchmark_stops(self):
+        client = MagicMock()
+        client.get_node_metrics.return_value = _solr_10_metrics()
+        store, recorded = _recording_store()
+
+        # an interval that is longer than the test: only the sample at the start and the one at the stop can exist
+        device = SolrJvmStats(client, store, sample_interval_s=60)
+        device.on_benchmark_start()
+        time.sleep(0.2)
+        device.on_benchmark_stop()
+
+        self.assertEqual(2, len(_values(recorded, "jvm_gc_young_count")))
 
 
 if __name__ == "__main__":

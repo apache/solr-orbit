@@ -27,6 +27,7 @@
 
 import logging
 import os
+import re
 import sys
 
 from solrorbit import exceptions, config
@@ -151,10 +152,12 @@ class BenchmarkRepository:
         branches.sort(key=lambda b: list(map(int, b.split('.'))), reverse=True)
         self.logger.info("branches: %s", branches)
         convert = lambda s: list(map(int, s.split('.')))
-        if distribution_version is not None:
+        # 10.0.0-SNAPSHOT and 10.1.0-rc1 are the version they precede; a value with no number in it, such as main, is no release
+        numbers = re.match(r"\d+(\.\d+)*", distribution_version or "")
+        if numbers:
             # Return a branch that is less than or equal to the distribution version
             for branch in branches:
-                if convert(distribution_version) >= convert(branch):
+                if convert(numbers.group(0)) >= convert(branch):
                     return branch
 
             raise Exception("Distribution version is less than available Solr versions for cluster-configs.")

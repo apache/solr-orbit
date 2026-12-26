@@ -144,12 +144,12 @@ class ClusterConfigInstanceLoaderTests(TestCase):
     def test_raises_error_on_empty_config_base(self):
         with self.assertRaises(exceptions.SystemSetupError) as ctx:
             cluster_config.load_cluster_config(self.cluster_config_dir, ["empty_cfg_base"])
-        self.assertEqual("At least one config base is required for cluster_config ['empty_cfg_base']", ctx.exception.args[0])
+        self.assertEqual("At least one config base is required for cluster_config ['empty_cfg_base']; name a base such as 'defaults' before the presets", ctx.exception.args[0])
 
     def test_raises_error_on_missing_config_base(self):
         with self.assertRaises(exceptions.SystemSetupError) as ctx:
             cluster_config.load_cluster_config(self.cluster_config_dir, ["missing_cfg_base"])
-        self.assertEqual("At least one config base is required for cluster_config ['missing_cfg_base']", ctx.exception.args[0])
+        self.assertEqual("At least one config base is required for cluster_config ['missing_cfg_base']; name a base such as 'defaults' before the presets", ctx.exception.args[0])
 
     def test_raises_error_if_more_than_one_different_install_hook(self):
         with self.assertRaises(exceptions.SystemSetupError) as ctx:
@@ -157,84 +157,6 @@ class ClusterConfigInstanceLoaderTests(TestCase):
         self.assertEqual(
             "Invalid cluster_config: ['multi_hook']. Multiple bootstrap hooks are forbidden.",
             ctx.exception.args[0])
-
-
-class PluginLoaderTests(TestCase):
-    def __init__(self, args):
-        super().__init__(args)
-        self.loader = None
-
-    def setUp(self):
-        self.loader = cluster_config.PluginLoader(os.path.join(current_dir, "data"))
-
-    def test_lists_plugins(self):
-        self.assertCountEqual(
-            [
-                cluster_config.PluginDescriptor(name="complex-plugin", config="config-a"),
-                cluster_config.PluginDescriptor(name="complex-plugin", config="config-b"),
-                cluster_config.PluginDescriptor(name="my-analysis-plugin", core_plugin=True),
-                cluster_config.PluginDescriptor(name="my-ingest-plugin", core_plugin=True),
-                cluster_config.PluginDescriptor(name="my-core-plugin-with-config", core_plugin=True)
-            ], self.loader.plugins())
-
-    def test_loads_core_plugin(self):
-        self.assertEqual(cluster_config.PluginDescriptor(name="my-analysis-plugin", core_plugin=True, variables={"dbg": True}),
-                         self.loader.load_plugin("my-analysis-plugin", config_names=None, plugin_params={"dbg": True}))
-
-    def test_loads_core_plugin_with_config(self):
-        plugin = self.loader.load_plugin("my-core-plugin-with-config", config_names=None, plugin_params={"dbg": True})
-        self.assertEqual("my-core-plugin-with-config", plugin.name)
-        self.assertTrue(plugin.core_plugin)
-
-        expected_root_path = os.path.join(current_dir, "data", "plugins", "v1", "my_core_plugin_with_config")
-
-        self.assertEqual(expected_root_path, plugin.root_path)
-        self.assertEqual(0, len(plugin.config_paths))
-
-        self.assertEqual({
-            # from plugin params
-            "dbg": True
-        }, plugin.variables)
-
-    def test_cannot_load_plugin_with_missing_config(self):
-        with self.assertRaises(exceptions.SystemSetupError) as ctx:
-            self.loader.load_plugin("my-analysis-plugin", ["missing-config"])
-        self.assertRegex(ctx.exception.args[0], r"Plugin \[my-analysis-plugin\] does not provide configuration \[missing-config\]. List the"
-                                                r" available plugins and configurations with [^\s]+ list cluster-configs "
-                                                r"--distribution-version=VERSION.")
-
-    def test_loads_community_plugin_without_configuration(self):
-        self.assertEqual(cluster_config.PluginDescriptor("my-community-plugin"), self.loader.load_plugin("my-community-plugin", None))
-
-    def test_cannot_load_community_plugin_with_missing_config(self):
-        with self.assertRaises(exceptions.SystemSetupError) as ctx:
-            self.loader.load_plugin("my-community-plugin", "some-configuration")
-        self.assertRegex(ctx.exception.args[0], r"Unknown plugin \[my-community-plugin\]. List the available plugins with [^\s]+ list "
-                                                r"cluster-configs --distribution-version=VERSION.")
-
-    def test_loads_configured_plugin(self):
-        plugin = self.loader.load_plugin("complex-plugin", ["config-a", "config-b"], plugin_params={"dbg": True})
-        self.assertEqual("complex-plugin", plugin.name)
-        self.assertFalse(plugin.core_plugin)
-        self.assertCountEqual(["config-a", "config-b"], plugin.config)
-
-        expected_root_path = os.path.join(current_dir, "data", "plugins", "v1", "complex_plugin")
-
-        self.assertEqual(expected_root_path, plugin.root_path)
-        # order does matter here! We should not swap it
-        self.assertListEqual([
-            os.path.join(expected_root_path, "default", "templates"),
-            os.path.join(expected_root_path, "special", "templates"),
-        ], plugin.config_paths)
-
-        self.assertEqual({
-            "foo": "bar",
-            "baz": "foo",
-            "var": "0",
-            "hello": "true",
-            # from plugin params
-            "dbg": True
-        }, plugin.variables)
 
 
 class BootstrapHookHandlerTests(TestCase):
@@ -262,9 +184,9 @@ class BootstrapHookHandlerTests(TestCase):
             handler.register(self.phase, self.post_install_hook)
 
     def test_loads_module(self):
-        plugin = cluster_config.PluginDescriptor("unittest-plugin")
+        component = cluster_config.ClusterConfigInstance(["unittest"], None, ["unused"])
         hook = BootstrapHookHandlerTests.UnitTestHook()
-        handler = cluster_config.BootstrapHookHandler(plugin, loader_class=BootstrapHookHandlerTests.UnitTestComponentLoader)
+        handler = cluster_config.BootstrapHookHandler(component, loader_class=BootstrapHookHandlerTests.UnitTestComponentLoader)
 
         handler.loader.registration_function = hook
         handler.load()
@@ -275,9 +197,9 @@ class BootstrapHookHandlerTests(TestCase):
         self.assertEqual(hook.call_counter, 2 * 4)
 
     def test_cannot_register_for_unknown_phase(self):
-        plugin = cluster_config.PluginDescriptor("unittest-plugin")
+        component = cluster_config.ClusterConfigInstance(["unittest"], None, ["unused"])
         hook = BootstrapHookHandlerTests.UnitTestHook(phase="this_is_an_unknown_install_phase")
-        handler = cluster_config.BootstrapHookHandler(plugin, loader_class=BootstrapHookHandlerTests.UnitTestComponentLoader)
+        handler = cluster_config.BootstrapHookHandler(component, loader_class=BootstrapHookHandlerTests.UnitTestComponentLoader)
 
         handler.loader.registration_function = hook
         with self.assertRaises(exceptions.SystemSetupError) as ctx:

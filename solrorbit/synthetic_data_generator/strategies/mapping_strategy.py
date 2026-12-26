@@ -137,6 +137,8 @@ class MappingConverter:
             "object": self.generate_object,
             "nested": self.generate_nested,
             "geo_point": self.generate_geo_point,
+            "location": self.generate_location,
+            "unique_id": self.generate_unique_id,
             "knn_vector": self.generate_knn_vector,
             "sparse_vector": self.generate_sparse_vector,
         }
@@ -252,6 +254,17 @@ class MappingConverter:
             "lat": random.uniform(-90, 90),
             "lon": random.uniform(-180, 180)
         }
+
+    def generate_location(self, field_def: Dict[str, Any], **params) -> str:
+        """A point as Solr reads it: a "lat,lon" string."""
+        return f"{random.uniform(-90, 90):.6f},{random.uniform(-180, 180):.6f}"
+
+    def generate_unique_id(self, field_def: Dict[str, Any], **params):
+        """A value no other document gets, for the uniqueKey field: a UUID, or a random integer when the field is numeric."""
+        bits = field_def.get("bits")
+        if bits:
+            return uuid.uuid4().int >> (128 - bits)
+        return str(uuid.uuid4())
 
     def generate_object(self, field_def: Dict[str, Any], **params) -> Dict[str, Any]:
         # This will be replaced by the nested fields generator
@@ -373,6 +386,7 @@ class MappingConverter:
 
         generator_overrides = config.get("generator_overrides", {})
         field_overrides = config.get("field_overrides", {})
+        skip_fields = config.get("skip_fields") or []
 
         try:
             if "mappings" in mapping_dict:
@@ -387,6 +401,8 @@ class MappingConverter:
             # print("generator dict: ", transformed_mapping)
             field_type = field_def.get("type")
             current_field_path = f"{field_path_prefix}.{field_name}" if field_path_prefix else field_name
+            if current_field_path in skip_fields:
+                continue
 
             # Fields with no types provided but have properties field are considered type object by default
             # NOTE: We do not care for multifields. This is more of an ingestion technique
@@ -423,6 +439,9 @@ class MappingConverter:
 
                 transformed_mapping[field_name] = lambda f=field_def, gen=generator_func, p=generator_override_params: gen(f, **p)
 
+            if field_def.get("multi_valued"):
+                single_value = transformed_mapping[field_name]
+                transformed_mapping[field_name] = lambda one=single_value: [one() for _ in range(random.randint(1, 3))]
 
         return transformed_mapping
 
