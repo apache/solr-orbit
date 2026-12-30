@@ -1,0 +1,359 @@
+{
+ "schema": {
+  "copyFields": [
+   {
+    "dest": "admin1_code_raw",
+    "source": "admin1_code"
+   },
+   {
+    "dest": "admin2_code_raw",
+    "source": "admin2_code"
+   },
+   {
+    "dest": "admin3_code_raw",
+    "source": "admin3_code"
+   },
+   {
+    "dest": "admin4_code_raw",
+    "source": "admin4_code"
+   },
+   {
+    "dest": "alternatenames_raw",
+    "source": "alternatenames"
+   },
+   {
+    "dest": "asciiname_raw",
+    "source": "asciiname"
+   },
+   {
+    "dest": "cc2_raw",
+    "source": "cc2"
+   },
+   {
+    "dest": "country_code_raw",
+    "source": "country_code"
+   },
+   {
+    "dest": "dem_raw",
+    "source": "dem"
+   },
+   {
+    "dest": "feature_class_raw",
+    "source": "feature_class"
+   },
+   {
+    "dest": "feature_code_raw",
+    "source": "feature_code"
+   },
+   {
+    "dest": "name_raw",
+    "source": "name"
+   },
+   {
+    "dest": "timezone_raw",
+    "source": "timezone"
+   },
+   {
+    "dest": "_text_",
+    "source": "*"
+   }
+  ],
+  "dynamicFields": [],
+  "fieldTypes": [
+   {
+    "class": "solr.BinaryField",
+    "name": "binary"
+   },
+   {
+    "class": "solr.BoolField",
+    "name": "boolean",
+    "sortMissingLast": true
+   },
+   {
+    "class": "solr.SpatialRecursivePrefixTreeFieldType",
+    "distErrPct": "0.025",
+    "distanceUnits": "kilometers",
+    "geo": "true",
+    "maxDistErr": "0.001",
+    "name": "location_rpt"
+   },
+   {
+    "class": "solr.DatePointField",
+    "docValues": true,
+    "name": "pdate"
+   },
+   {
+    "class": "solr.DoublePointField",
+    "docValues": true,
+    "name": "pdouble"
+   },
+   {
+    "class": "solr.FloatPointField",
+    "docValues": true,
+    "name": "pfloat"
+   },
+   {
+    "class": "solr.IntPointField",
+    "docValues": true,
+    "name": "pint"
+   },
+   {
+    "class": "solr.LongPointField",
+    "docValues": true,
+    "name": "plong"
+   },
+   {
+    "class": "solr.StrField",
+    "docValues": true,
+    "name": "string",
+    "sortMissingLast": true
+   },
+   {
+    "class": "solr.TextField",
+    "multiValued": true,
+    "name": "text_general",
+    "positionIncrementGap": "100"
+   }
+  ],
+  "fields": [
+   {
+    "docValues": false,
+    "indexed": true,
+    "name": "_root_",
+    "stored": false,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "multiValued": true,
+    "name": "_text_",
+    "stored": false,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "_version_",
+    "stored": false,
+    "type": "plong"
+   },
+   {
+    "indexed": true,
+    "name": "admin1_code",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "admin1_code_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "admin2_code",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "admin2_code_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "admin3_code",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "admin3_code_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "admin4_code",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "admin4_code_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "alternatenames",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "alternatenames_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "asciiname",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "asciiname_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "cc2",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "cc2_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "country_code",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "country_code_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "dem",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "dem_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "elevation",
+    "stored": true,
+    "type": "pint"
+   },
+   {
+    "indexed": true,
+    "name": "feature_class",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "feature_class_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "feature_code",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "feature_code_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "geonameid",
+    "stored": true,
+    "type": "plong"
+   },
+   {
+    "indexed": true,
+    "name": "id",
+    "required": true,
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "location",
+    "stored": true,
+    "type": "location_rpt"
+   },
+   {
+    "docValues": true,
+    "indexed": false,
+    "name": "location_lat",
+    "stored": false,
+    "type": "pdouble"
+   },
+   {
+    "docValues": true,
+    "indexed": false,
+    "name": "location_lon",
+    "stored": false,
+    "type": "pdouble"
+   },
+   {
+    "indexed": true,
+    "name": "name",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "name_raw",
+    "stored": true,
+    "type": "string"
+   },
+   {
+    "indexed": true,
+    "name": "population",
+    "stored": true,
+    "type": "plong"
+   },
+   {
+    "indexed": true,
+    "name": "timezone",
+    "stored": true,
+    "type": "text_general"
+   },
+   {
+    "docValues": true,
+    "indexed": true,
+    "name": "timezone_raw",
+    "stored": true,
+    "type": "string"
+   }
+  ],
+  "name": "auto-generated",
+  "uniqueKey": "id",
+  "version": 1.6
+ }
+}

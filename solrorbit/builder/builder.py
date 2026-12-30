@@ -51,7 +51,7 @@ METRIC_FLUSH_INTERVAL_SECONDS = 30
 
 
 def download(cfg):
-    cluster_config, _ = load_cluster_config(cfg, external=False)
+    cluster_config = load_cluster_config(cfg, external=False)
 
     s = supplier.create(cfg, sources=False, cluster_config=cluster_config)
     binaries = s()
@@ -60,7 +60,7 @@ def download(cfg):
 
 def install(cfg):
     root_path = paths.install_root(cfg)
-    cluster_config, plugins = load_cluster_config(cfg, external=False)
+    cluster_config = load_cluster_config(cfg, external=False)
 
     # A non-empty distribution-version is provided
     distribution = bool(cfg.opts("builder", "distribution.version", mandatory=False))
@@ -87,9 +87,6 @@ def install(cfg):
                               node_name=node_name)
         node_config = p.prepare(binary=binary_supplier())
     elif build_type == "docker":
-        if len(plugins) > 0:
-            raise exceptions.SystemSetupError("You cannot specify any plugins for Docker clusters. Please remove "
-                                              "\"--plugins\" and try again.")
         p = provisioner.docker(
             cfg=cfg, cluster_config=cluster_config,
             ip=ip, http_port=http_port, target_root=root_path, node_name=node_name)
@@ -377,7 +374,7 @@ class BuilderActor(actor.BenchmarkActor):
         self.logger.info("Received signal from test run orchestrator to start engine.")
         self.test_run_orchestrator = sender
         self.cfg = msg.cfg
-        self.cluster_config, _ = load_cluster_config(self.cfg, msg.external)
+        self.cluster_config = load_cluster_config(self.cfg, msg.external)
         # TODO: This is implicitly set by #load_cluster_config() - can we gather this elsewhere?
         self.cluster_config_revision = self.cfg.opts("builder", "repository.revision")
 
@@ -631,22 +628,18 @@ class NodeBuilderActor(actor.BenchmarkActor):
 #####################################################
 
 def load_cluster_config(cfg, external):
-    # externally provisioned clusters do not support cluster_configs / plugins
+    # externally provisioned clusters do not support cluster_configs
     if external:
         cluster_config = None
-        plugins = []
     else:
         cluster_config_path = cc.cluster_config_path(cfg)
         cluster_config = cc.load_cluster_config(
             cluster_config_path,
             cfg.opts("builder", "cluster_config.names"),
             cfg.opts("builder", "cluster_config.params"))
-        plugins = cc.load_plugins(cluster_config_path,
-                                    cfg.opts("builder", "cluster_config.plugins", mandatory=False),
-                                    cfg.opts("builder", "plugin.params", mandatory=False))
         # Store cluster_config_instance in config for TestRun to access (for result metadata)
         cfg.add(config.Scope.applicationOverride, "builder", "cluster_config.instance", cluster_config)
-    return cluster_config, plugins
+    return cluster_config
 
 
 def create(cfg, metrics_store, node_ip, node_http_port, all_node_ips, all_node_ids, sources=False, distribution=False,
@@ -654,7 +647,7 @@ def create(cfg, metrics_store, node_ip, node_http_port, all_node_ips, all_node_i
     test_run_root_path = paths.test_run_root(cfg)
     node_ids = cfg.opts("provisioning", "node.ids", mandatory=False)
     node_name_prefix = cfg.opts("provisioning", "node.name.prefix")
-    cluster_config, plugins = load_cluster_config(cfg, external)
+    cluster_config = load_cluster_config(cfg, external)
 
     if sources or distribution:
         s = supplier.create(cfg, sources, cluster_config)
@@ -669,9 +662,6 @@ def create(cfg, metrics_store, node_ip, node_http_port, all_node_ips, all_node_i
     elif external:
         raise exceptions.BenchmarkAssertionError("Externally provisioned clusters should not need to be managed by Solr Orbit's builder")
     elif docker:
-        if len(plugins) > 0:
-            raise exceptions.SystemSetupError("You cannot specify any plugins for Docker clusters. Please remove "
-                                              "\"--plugin-params\" and try again.")
         s = lambda: None
         p = []
         for node_id in node_ids:

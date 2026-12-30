@@ -70,7 +70,7 @@ DEFAULT_HTTP_PORT = 8983
 
 class NodeConfiguration:
     def __init__(self, build_type, cluster_config_runtime_jdks, ip, node_name, node_root_path, binary_path, data_paths,
-                 http_port=DEFAULT_HTTP_PORT):
+                 http_port=DEFAULT_HTTP_PORT, solr_env=None):
         self.build_type = build_type
         self.cluster_config_runtime_jdks = cluster_config_runtime_jdks
         self.ip = ip
@@ -81,6 +81,8 @@ class NodeConfiguration:
         # The port the node was provisioned for. Without it the launcher cannot
         # start Solr anywhere but its built-in default.
         self.http_port = int(http_port)
+        # SOLR_HEAP, GC_TUNE and SOLR_OPTS of the cluster config, for the start command to apply.
+        self.solr_env = dict(solr_env or {})
 
     def as_dict(self):
         return {
@@ -91,7 +93,8 @@ class NodeConfiguration:
             "node-root-path": self.node_root_path,
             "binary-path": self.binary_path,
             "data-paths": self.data_paths,
-            "http-port": self.http_port
+            "http-port": self.http_port,
+            "solr-env": self.solr_env
         }
 
     @staticmethod
@@ -100,7 +103,7 @@ class NodeConfiguration:
             d["build-type"], d["cluster-config-instance-runtime-jdks"], d["ip"],
             d["node-name"], d["node-root-path"], d["binary-path"], d["data-paths"],
             # Tolerate a node-config.json written before this field existed.
-            d.get("http-port", DEFAULT_HTTP_PORT))
+            d.get("http-port", DEFAULT_HTTP_PORT), d.get("solr-env"))
 
 
 def save_node_configuration(path, n):
@@ -192,7 +195,7 @@ class BareProvisioner:
 
     def prepare(self, binary):
         self.os_installer.install(binary["solr"])
-        # we need to immediately delete it as plugins may copy their configuration during installation.
+        # we need to immediately delete it
         self.os_installer.delete_pre_bundled_configuration()
 
         # determine after installation because some variables will depend on the install directory
@@ -207,7 +210,8 @@ class BareProvisioner:
         return NodeConfiguration("tar", self.os_installer.cluster_config.mandatory_var("runtime.jdk"),
                                  self.os_installer.node_ip, self.os_installer.node_name,
                                  self.os_installer.node_root_dir, self.os_installer.os_home_path,
-                                 self.os_installer.data_paths, self.os_installer.http_port)
+                                 self.os_installer.data_paths, self.os_installer.http_port,
+                                 self.os_installer.cluster_config.solr_env())
 
     def _provisioner_variables(self):
         provisioner_vars = {}
@@ -250,8 +254,7 @@ class NodeInstaller:
         self.data_paths = self._data_paths()
 
     def delete_pre_bundled_configuration(self):
-        # Solr doesn't have a pre-bundled config directory like OpenSearch
-        # Configuration is managed through configsets in server/solr/configsets/
+        # Solr has no pre-bundled config directory. Configuration is managed through configsets in server/solr/configsets/
         config_path = os.path.join(self.os_home_path, "config")
         if os.path.exists(config_path):
             self.logger.info("Deleting pre-bundled configuration at [%s]", config_path)
@@ -276,9 +279,9 @@ class NodeInstaller:
             "data_paths": self.data_paths,
             "log_path": self.node_log_dir,
             "heap_dump_path": self.heap_dump_dir,
-            # this is the node's IP address as specified by the user when invoking OSB
+            # this is the node's IP address as specified by the user when invoking Solr Orbit
             "node_ip": self.node_ip,
-            # this is the IP address that the node will be bound to. OSB will bind to the node's IP address (but not to 0.0.0.0). The
+            # this is the IP address that the node will be bound to. Solr Orbit will bind to the node's IP address (but not to 0.0.0.0). The
             "network_host": network_host,
             "http_port": str(self.http_port),
             "zookeeper_port": str(self.http_port + 1000),
@@ -390,7 +393,7 @@ class DockerProvisioner:
 
         return NodeConfiguration("docker", self.cluster_config.mandatory_var("runtime.jdk"),
                                  self.node_ip, self.node_name, self.node_root_dir, self.binary_path,
-                                 self.data_paths, self.http_port)
+                                 self.data_paths, self.http_port, self.cluster_config.solr_env())
 
     def docker_vars(self, mounts):
         # Determine Docker image based on version type
@@ -410,6 +413,7 @@ class DockerProvisioner:
             "solr_data_dir": self.data_paths[0],
             "solr_log_dir": self.node_log_dir,
             "solr_heap_dump_dir": self.heap_dump_dir,
+            "solr_env": self.cluster_config.solr_env(),
             "mounts": mounts
         }
         self._add_if_defined_for_cluster_config(v, "docker_mem_limit")

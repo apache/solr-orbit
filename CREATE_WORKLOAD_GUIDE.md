@@ -19,10 +19,10 @@ A workload is a JSON file with the following structure:
       "replication-factor": 1
     }
   ],
-  "challenges": [
+  "test_procedures": [
     {
       "name": "default",
-      "description": "Default challenge",
+      "description": "Default test procedure",
       "schedule": [
         {"operation": {"operation-type": "delete-collection", "ignore-missing": true}},
         {"operation": {"operation-type": "create-collection"}},
@@ -52,19 +52,12 @@ utility to translate it to Solr format:
 
 ```bash
 solr-orbit convert-workload \
-  --input osb-workload.json \
-  --output solr-workload.json
+  --workload-path=/path/to/osb-workload \
+  --output-path=/path/to/solr-workload
 ```
 
-The tool will:
-- Rename `indices` → `collections`
-- Translate `bulk` → `bulk-index`, `force-merge` → `optimize`,
-  `create-index` → `create-collection`, `delete-index` → `delete-collection`
-- Rename the `index` operation parameter → `collection`
-- Mark unsupported operations with a `_migration_todo` note — **no operation
-  is ever silently dropped**
-
-Review the output file and resolve any `_migration_todo` items before running.
+It translates the whole workload directory: collections and config sets, operations, queries and test procedures. What has no Solr
+form is left out and listed with its reason in `CONVERTED.md`, next to the converted workload. See `docs/converter/` for what converts.
 
 ## Supported operation types
 

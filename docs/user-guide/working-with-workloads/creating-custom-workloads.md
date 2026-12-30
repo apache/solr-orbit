@@ -63,7 +63,7 @@ my-benchmark/
       "operation": {
         "name": "my-search",
         "operation-type": "search",
-        "body": { "query": "*:*", "rows": 10 }
+        "body": { "query": "*:*", "limit": 10 }
       },
       "clients": 1,
       "iterations": 100
@@ -177,7 +177,7 @@ solr-orbit run \
 
 ## Adding multiple test procedures
 
-Replace the top-level `schedule` with a `test-procedures` array to define named test
+Replace the top-level `schedule` with a `test_procedures` array to define named test
 procedures that can be selected at run time with `--test-procedure`:
 
 ```json
@@ -185,7 +185,7 @@ procedures that can be selected at run time with `--test-procedure`:
   "description": "My custom benchmark",
   "collections": [ ... ],
   "corpora": [ ... ],
-  "test-procedures": [
+  "test_procedures": [
     {
       "name": "index-only",
       "description": "Index all documents without running any queries.",
@@ -206,7 +206,7 @@ procedures that can be selected at run time with `--test-procedure`:
           "operation": {
             "name": "match-all",
             "operation-type": "search",
-            "body": { "query": "*:*", "rows": 10 }
+            "body": { "query": "*:*", "limit": 10 }
           },
           "iterations": 1000,
           "target-throughput": 50
@@ -246,7 +246,7 @@ them from `workload.json` using the `benchmark.collect()` Jinja2 macro:
   "operations": [
     {{ benchmark.collect(parts="operations/*.json") }}
   ],
-  "test-procedures": [
+  "test_procedures": [
     {{ benchmark.collect(parts="test_procedures/*.json") }}
   ]
 }
@@ -282,7 +282,7 @@ use a Jinja2 {% raw %}`{% include %}`{% endraw %} statement:
   "operations": [
     {% include "operations/default.json" %}
   ],
-  "test-procedures": [
+  "test_procedures": [
     {% include "test_procedures/default.json" %}
   ]
 }

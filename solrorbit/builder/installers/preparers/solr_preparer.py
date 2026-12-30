@@ -66,7 +66,7 @@ class SolrPreparer(Preparer):
         self._extract_solr(host, node, binary)
         self._update_node_binary_path(node)
         self._set_node_data_paths(node)
-        # we need to immediately delete the prebundled config files as plugins may copy their configuration during installation.
+        # we need to immediately delete the prebundled config files
         self._delete_prebundled_config_files(host, node)
 
     def _prepare_directories(self, host, node):
@@ -96,9 +96,9 @@ class SolrPreparer(Preparer):
             "data_paths": node.data_paths[0],
             "log_path": node.log_path,
             "heap_dump_path": node.heap_dump_path,
-            # this is the node's IP address as specified by the user when invoking OSB
+            # this is the node's IP address as specified by the user when invoking Solr Orbit
             "node_ip": host.address,
-            # this is the IP address that the node will be bound to. OSB will bind to the node's IP address (but not to 0.0.0.0). The
+            # this is the IP address that the node will be bound to. Solr Orbit will bind to the node's IP address (but not to 0.0.0.0). The
             "network_host": host.address,
             "http_port": str(node.port),
             "zookeeper_port": str(node.port + 1000),

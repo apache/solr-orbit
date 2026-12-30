@@ -23,7 +23,8 @@ CustomGenerationValues:
     - MultipleChoices
 
 MappingGenerationValues:
-  # For users who want more granular control over how data is generated when providing an OpenSearch mapping
+  # For users who want more granular control over how data is generated when providing an index mapping or a Solr schema
+  # skip_fields: [location_lat, location_lon]   # no value is generated for these, e.g. because an update processor fills them
   generator_overrides:
     # Overrides all instances of generators with these settings. Specify type and params
     integer:
@@ -41,7 +42,6 @@ MappingGenerationValues:
     date:
       start_date: "2020-01-01"
       end_date: "2023-01-01"
-      format: "yyyy-mm-dd"
     text:
       must_include: ["lorem", "ipsum"]
     keyword:

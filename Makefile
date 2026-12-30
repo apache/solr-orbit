@@ -28,8 +28,8 @@ check-java:
 	    echo "Java installation issues for running integration tests" >&2; \
 	    exit 1; \
 	fi
-	@if test `java --version | sed -n 's/[^0-9]*\([0-9]*\).*./\1/p;q'` != 17; then \
-	    echo "NOTE: Java version 17 required to have all integration tests pass" >&2; \
+	@if test `java --version | sed -n 's/[^0-9]*\([0-9]*\).*./\1/p;q'` != 21; then \
+	    echo "NOTE: Java version 21 required to have all integration tests pass" >&2; \
 	fi
 
 develop: check-uv

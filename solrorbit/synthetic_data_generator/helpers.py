@@ -17,6 +17,7 @@ import pickle
 import yaml
 
 from solrorbit.utils import console
+from solrorbit.synthetic_data_generator.solr_schema import mappings_from_solr_schema
 from solrorbit import exceptions
 from solrorbit.synthetic_data_generator.strategies.strategy import DataGenerationStrategy
 from solrorbit.synthetic_data_generator.models import SyntheticDataGeneratorMetadata, SDGConfig, GB_TO_BYTES
@@ -47,12 +48,26 @@ def load_mapping(mapping_file_path):
 
     return mapping_dict
 
-def check_for_existing_files(output_path: str, index_name: str):
+def load_solr_schema(schema_file_path):
+    """
+    Loads a Solr schema (the Schema API response, or the file create-workload writes) and describes its fields
+    in the form the mapping strategy generates documents from.
+
+    Args:
+        schema_file_path (str): Path to the Solr schema JSON file
+
+    Returns:
+        mapping as dict
+    """
+    with open(schema_file_path, "r") as f:
+        return mappings_from_solr_schema(json.load(f))
+
+def check_for_existing_files(output_path: str, collection_name: str):
     VALID_OPTIONS = ['y', 'yes', 'n', 'no']
     ALTERNATIVES_FOR_YES = ['y', 'yes']
 
     logger = logging.getLogger(__name__)
-    existing_files_found = existing_files_found_in_output_dir(output_path, index_name)
+    existing_files_found = existing_files_found_in_output_dir(output_path, collection_name)
     if existing_files_found:
         user_decision = input(f"Files with the same expected names were found in the output directory {output_path}. " + \
                                 "Would you like to remove them (so that SDG does not append to them)? (y/n): ")
@@ -68,11 +83,11 @@ def check_for_existing_files(output_path: str, index_name: str):
             logger.info("Keeping files at: %s", output_path)
             console.println(f"Keeping files at: {output_path}\n")
 
-def existing_files_found_in_output_dir(output_path: str, index_name: str) -> bool:
+def existing_files_found_in_output_dir(output_path: str, collection_name: str) -> bool:
     existing_files = []
 
     for file in os.listdir(output_path):
-        if (file.startswith(index_name) and file.endswith(".json")) or (file.startswith(index_name) and file.endswith('_record.json')):
+        if (file.startswith(collection_name) and file.endswith(".json")) or (file.startswith(collection_name) and file.endswith('_record.json')):
             existing_files.append(os.path.join(output_path, file))
 
     return existing_files
@@ -167,7 +182,7 @@ def build_record(sdg_metadata: SyntheticDataGeneratorMetadata, total_time_to_gen
         total_dataset_size_in_bytes += file["file_size_bytes"]
 
     record = {
-        "index-name": sdg_metadata.index_name,
+        "collection-name": sdg_metadata.collection_name,
         "output_path": sdg_metadata.output_path,
         "total-docs-written": total_docs_written,
         "total-dataset-size": total_dataset_size_in_bytes,
@@ -178,7 +193,7 @@ def build_record(sdg_metadata: SyntheticDataGeneratorMetadata, total_time_to_gen
     return record
 
 def write_record(sdg_metadata: SyntheticDataGeneratorMetadata, record):
-    path = os.path.join(sdg_metadata.output_path, f"{sdg_metadata.index_name}_record.json")
+    path = os.path.join(sdg_metadata.output_path, f"{sdg_metadata.collection_name}_record.json")
     with open(path, 'w') as file:
         json.dump(record, file, indent=2)
 

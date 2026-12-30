@@ -30,8 +30,7 @@ import it
 @it.random_benchmark_config
 def test_sources(cfg):
     port = it.free_port()
-    # analysis-extras is Solr's home for the ICU analysis components that the
-    # OpenSearch analysis-icu plugin provided, so this keeps the test's intent:
+    # analysis-extras is the Solr module with the ICU analysis components:
     # build from source with an extra module enabled.
     assert it.run_test(cfg, f"--pipeline=from-sources --revision=latest "
                         f"--workload=geonames --test-mode "

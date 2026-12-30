@@ -28,6 +28,7 @@
 import logging
 import socket
 
+import psutil
 import thespian.actors
 import thespian.system.messages.status
 
@@ -213,9 +214,32 @@ def use_offline_actor_system():
     __SYSTEM_BASE = "multiprocQueueBase"
 
 
+def _stop_processes_started_since(pids_before):
+    """
+    Stop the processes of an actor system that did not come up. Its admin process can be running although it never
+    confirmed the startup: it would then outlive this process and keep its port, so that the shutdown check times
+    out and the next benchmark refuses to start. The admin detaches itself with a second fork, so it is not a child
+    of this process; it is recognised as a copy of this process, with the same command line, that did not exist before.
+    """
+    command_line = psutil.Process().cmdline()
+    started = []
+    for process in psutil.process_iter():
+        if process.pid in pids_before:
+            continue
+        try:
+            if process.cmdline() == command_line:
+                process.kill()
+                started.append(process)
+        except psutil.Error:
+            # it ended in the meantime, or belongs to another user
+            pass
+    psutil.wait_procs(started, timeout=5)
+
+
 def bootstrap_actor_system(try_join=False, prefer_local_only=False, local_ip=None, coordinator_ip=None):
     logger = logging.getLogger(__name__)
     system_base = __SYSTEM_BASE
+    pids_before = set(psutil.pids())
     try:
         if try_join:
             if actor_system_already_running():
@@ -259,4 +283,5 @@ def bootstrap_actor_system(try_join=False, prefer_local_only=False, local_ip=Non
                                            capabilities=capabilities)
     except thespian.actors.ActorSystemException:
         logger.exception("Could not initialize internal actor system.")
+        _stop_processes_started_since(pids_before)
         raise
