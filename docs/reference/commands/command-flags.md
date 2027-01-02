@@ -98,7 +98,6 @@ Accepted by all subcommands.
 | `--revision` | string | — | Source code revision for the `from-sources` pipeline |
 | `--runtime-jdk` | integer | — | Major JDK version to use for provisioned Solr nodes (e.g., `21`) |
 | `--solr-modules` | string | — | Comma-separated Solr modules to enable (e.g., `extraction`) |
-| `--plugin-params` | string | — | Comma-separated `key:value` pairs passed to all configured plugins |
 | `--cluster-config-params` | string | — | Comma-separated `key:value` variable overrides for the cluster config |
 | `--cluster-config-repository` | string | — | Git URL for a custom cluster-config repository |
 | `--cluster-config-revision` | string | — | Git revision of the cluster-config repository |
@@ -196,3 +195,4 @@ Solr is pure Java — no OS- or architecture-specific variants exist.
 | `--workload-path` | Path to the source (OpenSearch Benchmark format) workload directory |
 | `--output-path` | Destination directory for the converted workload |
 | `--force` | Overwrite the output directory if it already exists |
+| `--shape-field-type` | `rpt` (default) or `rptg`: the Solr type of a `geo_shape` field. `rpt` is the prefix-tree type a `geo_point` uses; a line or a polygon can match a few documents that OpenSearch does not. `rptg` (`RptWithGeometrySpatialField`) checks the stored geometry and matched the same documents as OpenSearch; it needs `jts-core` 1.18.0 or older on the server class path with Spatial4j 0.8, the version Solr 10 ships |

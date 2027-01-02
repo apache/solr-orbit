@@ -38,6 +38,13 @@ class ConfigHelperFunctionTests(TestCase):
         self.assertEqual(["a", "b", "c", "d"], opts.csv_to_list("    a,b,c   , d"))
         self.assertEqual(["a-;d", "b", "c", "d"], opts.csv_to_list("    a-;d    ,b,c   , d"))
 
+    def test_kv_to_map_keeps_the_colons_of_a_value(self):
+        self.assertEqual({"solr_opts": "-XX:+UseG1GC"}, opts.kv_to_map(["solr_opts:-XX:+UseG1GC"]))
+        self.assertEqual({"gc_tune": "-XX:+UseG1GC -XX:MaxGCPauseMillis=100"},
+                         opts.kv_to_map(["gc_tune:-XX:+UseG1GC -XX:MaxGCPauseMillis=100"]))
+        with self.assertRaises(ValueError):
+            opts.kv_to_map(["no-colon"])
+
     def test_kv_to_map(self):
         self.assertEqual({}, opts.kv_to_map([]))
         # explicit treatment as string

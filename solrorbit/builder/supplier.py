@@ -37,7 +37,7 @@ from solrorbit import exceptions, paths, PROGRAM_NAME
 from solrorbit.exceptions import BuildError, SystemSetupError
 from solrorbit.utils import git, io, process, net, jvm, convert
 
-# e.g. my-plugin:current - we cannot simply use String#split(":") as this would not work for timestamp-based revisions
+# e.g. solr:current - we cannot simply use String#split(":") as this would not work for timestamp-based revisions
 REVISION_PATTERN = r"(\w.*?):(.*)"
 
 
@@ -137,7 +137,6 @@ def _supply_requirements(sources, revisions, distribution_version):
         # no revision given or explicitly specified that it's from a distribution -> must use a distribution
         supply_requirements["solr"] = ("distribution", _required_version(distribution_version), False)
 
-    # Solr does not support plugin installation via the benchmark tool
     return supply_requirements
 
 
@@ -253,8 +252,8 @@ class CachedSourceSupplier:
     def fetch(self):
         # Can we already resolve the artifact without fetching the source tree at all? This is the case when a specific
         # revision (instead of a meta-revision like "current") is provided and the artifact is already cached. This is
-        # also needed if an external process pushes artifacts to OSB's cache which might have been built from a
-        # fork. In that case the provided commit hash would not be present in any case in the main OS repo.
+        # also needed if an external process pushes artifacts to Solr Orbit's cache which might have been built from a
+        # fork. In that case the provided commit hash would not be present in any case in the main Solr repo.
         maybe_an_artifact = os.path.join(self.distributions_root, self.file_name)
         if os.path.exists(maybe_an_artifact):
             self.cached_path = maybe_an_artifact
@@ -276,7 +275,7 @@ class CachedSourceSupplier:
         else:
             self.source_supplier.add(binaries)
             original_path = self.file_resolver.to_file_system_path(binaries[self.file_resolver.artifact_key])
-            # this can be None if the OpenSearch does not reside in a git repo and the user has only
+            # this can be None if the Solr source tree does not reside in a git repo and the user has only
             # copied all source files. In that case, we cannot resolve a revision hash and thus we cannot cache.
             if self.cached_path:
                 try:
@@ -375,7 +374,7 @@ def _extract_revisions(revision):
         r = revisions[0]
         if r.startswith("solr:"):
             r = r[len("solr:"):]
-        # may as well be just a single plugin
+        # may as well be just a single component
         m = re.match(REVISION_PATTERN, r)
         if m:
             return {
@@ -410,7 +409,7 @@ class SourceRepository:
         self.logger = logging.getLogger(__name__)
 
     def fetch(self, revision):
-        # if and only if we want to benchmark the current revision, OSB may skip repo initialization (if it is already present)
+        # if and only if we want to benchmark the current revision, Solr Orbit may skip repo initialization (if it is already present)
         self._try_init(may_skip_init=revision == "current")
         return self._update(revision)
 
@@ -434,7 +433,7 @@ class SourceRepository:
         elif revision == "current":
             self.logger.info("Skip fetching sources for %s.", self.name)
         elif self.has_remote() and revision.startswith("@"):
-            # convert timestamp annotated for OSB to something git understands -> we strip leading and trailing " and the @.
+            # convert timestamp annotated by Solr Orbit to something git understands -> we strip leading and trailing " and the @.
             git_ts_revision = revision[1:]
             self.logger.info("Fetching from remote and checking out revision with timestamp [%s] for %s.", git_ts_revision, self.name)
             git.pull_ts(self.src_dir, git_ts_revision)
@@ -524,13 +523,6 @@ class DistributionRepository:
     def file_name(self):
         url = self.download_url
         return url[url.rfind("/") + 1:]
-
-    def plugin_download_url(self, plugin_name):
-        # cluster_config repo
-        default_key = "plugin_{}_{}_url".format(plugin_name, self.name)
-        # benchmark.ini
-        override_key = "plugin.{}.{}.url".format(plugin_name, self.name)
-        return self._url_for(override_key, default_key, mandatory=False)
 
     def _url_for(self, user_defined_key, default_key, mandatory=True):
         try:

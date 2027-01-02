@@ -242,7 +242,7 @@ class BenchmarkCoordinator:
             if specified_version < min_solr_version:
                 raise exceptions.SystemSetupError(f"Cluster version must be at least [{min_solr_version}] but was [{distribution_version}]")
 
-        # Auto-convert OpenSearch workloads to Solr-native format before loading
+        # An OpenSearch Benchmark workload is refused here, never converted
         self._check_workload_is_solr_native()
 
         self.current_workload = workload.load_workload(self.cfg)
@@ -402,7 +402,10 @@ def _check_cloud_mode(cfg):
         host = parts[0]
         port = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 8983
 
-    client = SolrAdminClient(host=host, port=port)
+    configured_options = cfg.opts("client", "options", mandatory=False)
+    options = configured_options.default if configured_options else {}
+    client = SolrAdminClient(host=host, port=port, username=options.get("basic_auth_user"),
+                             password=options.get("basic_auth_password"), tls=options.get("use_ssl", False))
     try:
         if not client.is_cloud_mode():
             raise exceptions.SystemSetupError(

@@ -22,8 +22,8 @@ DEFAULT_GENERATION_SETTINGS = {
 
 @dataclass
 class SyntheticDataGeneratorMetadata:
-    index_name: Optional[str] = None
-    index_mappings_path: Optional[str] = None
+    collection_name: Optional[str] = None
+    opensearch_mappings_path: Optional[str] = None
     custom_module_path: Optional[str] = None
     custom_config_path: Optional[str] = None
     output_path: Optional[str] = None

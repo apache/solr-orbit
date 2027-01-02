@@ -31,7 +31,6 @@ solr-orbit install [OPTIONS]
 |--------|---------|-------------|
 | `--runtime-jdk` | — | Major JDK version to use (e.g., `21`) |
 | `--solr-modules` | — | Comma-separated Solr modules to enable (e.g., `extraction`) |
-| `--plugin-params` | — | Comma-separated `key:value` pairs passed to all configured plugins |
 
 ### Cluster configuration
 
